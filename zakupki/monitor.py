@@ -40,6 +40,8 @@ IMPORT_LIMIT = 5 * 1024 * 1024
 XLSX_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 LOCK = threading.Lock()
 OPTIONS = {}
+TARGET_TYPES = {"buy": "Лимит закупки", "gap_amount": "Разница с конкурентом, BYN",
+                "gap_percent": "Разница с конкурентом, %"}
 LAST_ERROR = ""
 URL_KEYS = ("competitor_url", "catalog_url")
 MODEL_LETTERS = str.maketrans("авексмнортху", "abekcmhoptxy")
@@ -66,7 +68,8 @@ def initialize():
         db.executescript("""
             PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS watch (
-                item TEXT PRIMARY KEY, name TEXT NOT NULL, target INTEGER
+                item TEXT PRIMARY KEY, name TEXT NOT NULL, target INTEGER,
+                target_type TEXT NOT NULL DEFAULT 'buy'
             );
             CREATE TABLE IF NOT EXISTS sources (
                 id TEXT PRIMARY KEY, name TEXT NOT NULL,
@@ -108,6 +111,8 @@ def initialize():
                 item TEXT PRIMARY KEY, brand TEXT NOT NULL, category TEXT NOT NULL
             );
         """)
+        if not any(row["name"] == "target_type" for row in db.execute("PRAGMA table_info(watch)")):
+            db.execute("ALTER TABLE watch ADD COLUMN target_type TEXT NOT NULL DEFAULT 'buy'")
 
 
 def money(value):
@@ -339,7 +344,7 @@ def results(db):
             JOIN suppliers hs ON hs.id=h.source
             WHERE t.captured>=? AND h.stock>0 AND h.cost IS NOT NULL
         )
-        SELECT w.item, w.target, w.name AS custom_name,
+        SELECT w.item, w.target, w.target_type, w.name AS custom_name,
           coalesce(nullif(nullif(w.name,'ID ' || w.item),''), p.name, l.title,
                    'Название не указано') AS name,
           min(CASE WHEN s.id IS NOT NULL AND o.stock>0 THEN o.cost END) AS buy,
@@ -388,11 +393,19 @@ def results(db):
 def decision(row):
     if row["buy"] is None:
         return "", 0
-    if row["target"] and row["buy"] <= row["target"]:
-        return "Цель достигнута", 1
-    tolerance = int(OPTIONS.get("target_tolerance_percent", 5))
-    if row["target"] and row["buy"] * 100 <= row["target"] * (100 + tolerance):
-        return "Цена близка к цели", 2
+    target, mode = row["target"], row["target_type"]
+    if target is not None:
+        if mode == "buy":
+            if row["buy"] <= target:
+                return "Цель достигнута", 1
+            tolerance = int(OPTIONS.get("target_tolerance_percent", 5))
+            if row["buy"] * 100 <= target * (100 + tolerance):
+                return "Цена близка к цели", 2
+        elif row["market"] and row["market"] > 0:
+            gap = row["market"] - row["buy"]
+            if (mode == "gap_amount" and gap >= target
+                    or mode == "gap_percent" and gap * 10000 >= target * row["market"]):
+                return "Цель достигнута", 1
     if row["market"] and 100 * (row["market"] - row["buy"]) >= int(
         OPTIONS.get("min_gap_percent", 15)
     ) * row["market"]:
@@ -402,6 +415,18 @@ def decision(row):
 
 def amount(value):
     return "—" if value is None else f"{Decimal(value) / 100:.2f}"
+
+
+def target_label(row):
+    if row["target"] is None:
+        return "—"
+    value = amount(row["target"])
+    currency = OPTIONS.get("currency", "BYN")
+    if row["target_type"] == "gap_percent":
+        return f"Разница ≥ {value}%"
+    if row["target_type"] == "gap_amount":
+        return f"Разница ≥ {value} {currency}"
+    return f"Закупка ≤ {value} {currency}"
 
 
 def competitor_gap(row):
@@ -545,12 +570,15 @@ def send_due():
         candidates = [row for row in results(db) if decision(row)[1]]
     if candidates:
         candidates.sort(key=lambda row: (
-            decision(row)[1], -(row["market"] or row["target"] or 0) + row["buy"]
+            decision(row)[1],
+            row["buy"] - (row["market"] or (row["target"] if row["target_type"] == "buy" else 0) or 0)
         ))
         lines = [f"К закупке · {OPTIONS.get('currency', 'BYN')}"]
         footer = f"Всего позиций: {len(candidates)}. Полный список в приложении."
         for row in candidates[:15]:
             details = [f"Закупка {amount(row['buy'])} · {row['buy_supplier'][:80]}", decision(row)[0]]
+            if row["target"] is not None:
+                details.append(f"Цель · {target_label(row)}")
             if row["previous_buy"] is not None and row["previous_buy"] != row["buy"]:
                 change = Decimal(row["buy"] - row["previous_buy"]) / 100
                 details.append(f"Изменение закупки {change:+.2f} (было {amount(row['previous_buy'])})")
@@ -944,7 +972,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         cards.append(f'<tr><td><a href="{esc(detail)}#product-details">{esc(row["name"])}</a>'
                      f'{subtitle}</td>'
                      f'<td>{buy}</td><td>{low}</td><td>{market}</td>'
-                     f'<td>{amount(row["target"])}</td><td>{status}</td><td class="note">{note}</td><td>{action}</td></tr>')
+                     f'<td>{esc(target_label(row))}</td><td>{status}</td><td class="note">{note}</td><td>{action}</td></tr>')
     roles = {"unassigned": "Автоматически", "supplier": "Поставщик", "ignored": "Не учитывать"}
     source_forms = []
     for source in sources:
@@ -987,19 +1015,25 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     edit = ""
     if selected:
         target = amount(selected["target"]) if selected["target"] is not None else ""
+        target_options = "".join(
+            f'<option value="{mode}"{" selected" if mode == selected["target_type"] else ""}>{label}</option>'
+            for mode, label in TARGET_TYPES.items())
         name = selected["custom_name"]
         if name == f"ID {item}":
             name = ""
         edit = render_form("watch", f'<input type="hidden" name="item" value="{esc(item)}">'
                     f'<label>Название<input name="name" maxlength="120" value="{esc(name)}"></label>'
-                    f'<label>Целевая цена закупки<input name="target" inputmode="decimal" value="{target}"></label>'
+                    f'<label>Тип цели<select name="target_type">{target_options}</select></label>'
+                    f'<label>Значение цели<input name="target" inputmode="decimal" value="{target}"></label>'
                     f'<label>Комментарий<textarea name="note" maxlength="500" rows="2">{esc(selected["note"])}</textarea></label>'
                     '<button>Сохранить изменения</button>', "fields")
         model_link = esc("?" + urllib.parse.urlencode({"item": item, "choose": "1"}) + "#market-model")
         model_title = selected["market_title"] or (
             "Нет модели в CSV" if selected["market_marked_missing"] else "Модель не привязана")
         model_action = "Изменить модель конкурента" if selected["market_title"] else "Выбрать модель конкурента"
-        edit += f'<p>Модель у конкурентов · {esc(model_title)} <a href="{model_link}">{model_action}</a></p>'
+        edit += ('<p class="sub">Процент считается от минимальной цены включённых конкурентов. '
+                 'Чтобы убрать цель, оставьте значение пустым.</p>'
+                 f'<p>Модель у конкурентов · {esc(model_title)} <a href="{model_link}">{model_action}</a></p>')
     elif item:
         edit = render_form("add", f'<input type="hidden" name="item" value="{esc(item)}">'
                     f'{"" if known else name_input}<button>Добавить к отслеживанию</button>', "fields")
@@ -1318,7 +1352,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise FormError("Название должно быть не длиннее 120 символов.")
                 if not name and not db.execute("SELECT 1 FROM product_names WHERE item=?", (item,)).fetchone():
                     raise FormError("Для этого ID нет названия в каталоге. Введите название товара.")
-                return db.execute("INSERT OR IGNORE INTO watch VALUES(?,?,NULL)", (item, name)).rowcount == 1
+                return db.execute("INSERT OR IGNORE INTO watch(item,name) VALUES(?,?)", (item, name)).rowcount == 1
             elif action in {"model_bind", "model_clear", "model_missing"}:
                 if not db.execute("SELECT 1 FROM watch WHERE item=?", (item,)).fetchone():
                     raise FormError("Сначала добавьте товар к отслеживанию.")
@@ -1337,12 +1371,17 @@ class Handler(BaseHTTPRequestHandler):
             elif action == "watch":
                 name = data.get("name", "").strip()
                 target = data.get("target", "").strip()
+                target_type = data.get("target_type", "buy")
+                value = money(target)
                 note = data.get("note")
                 if note is not None and len(note.strip()) > 500:
                     raise FormError("Комментарий должен быть не длиннее 500 символов.")
-                if len(name) > 120 or (target and money(target) is None):
-                    raise FormError("Проверьте название и закупочный лимит.")
-                db.execute("REPLACE INTO watch VALUES(?,?,?)", (item, name, money(target)))
+                if len(name) > 120 or target_type not in TARGET_TYPES or (target and value is None):
+                    raise FormError("Проверьте название, тип и значение цели.")
+                if target_type == "gap_percent" and value is not None and value > 10000:
+                    raise FormError("Процент цели должен быть не больше 100.")
+                db.execute("REPLACE INTO watch(item,name,target,target_type) VALUES(?,?,?,?)",
+                           (item, name, value, target_type))
                 if note is not None:
                     db.execute("REPLACE INTO watch_notes VALUES(?,?)", (item, note.strip()))
             else:

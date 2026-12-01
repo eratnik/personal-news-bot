@@ -395,9 +395,12 @@ def decision(row):
         return "", 0
     target, mode = row["target"], row["target_type"]
     if target is not None:
+        reached = "Цель достигнута"
+        if row["low_90"] is not None and row["buy"] > row["low_90"]:
+            reached = "Цель достигнута, за 90 дней было дешевле"
         if mode == "buy":
             if row["buy"] <= target:
-                return "Цель достигнута", 1
+                return reached, 1
             tolerance = int(OPTIONS.get("target_tolerance_percent", 5))
             if row["buy"] * 100 <= target * (100 + tolerance):
                 return "Цена близка к цели", 2
@@ -405,7 +408,7 @@ def decision(row):
             gap = row["market"] - row["buy"]
             if (mode == "gap_amount" and gap >= target
                     or mode == "gap_percent" and gap * 10000 >= target * row["market"]):
-                return "Цель достигнута", 1
+                return reached, 1
     if row["market"] and 100 * (row["market"] - row["buy"]) >= int(
         OPTIONS.get("min_gap_percent", 15)
     ) * row["market"]:
@@ -449,18 +452,30 @@ def low_price_date(row):
 def price_charts(db, item, market_title):
     cutoff = int(time.time()) - 90 * 86400
     purchase = db.execute("""
-        SELECT date(t.captured,'unixepoch','+3 hours') AS day, min(o.cost) AS price
+        WITH prices AS (
+        SELECT date(t.captured,'unixepoch','+3 hours') AS day, o.cost AS price, s.name AS source
         FROM offers o JOIN snapshots t ON t.id=o.snapshot JOIN sources s ON s.id=o.source
         WHERE o.item=? AND t.captured>=? AND o.stock>0 AND o.cost IS NOT NULL
           AND s.role IN ('supplier','unassigned')
           AND s.name NOT LIKE 'Парсер%' AND s.name NOT LIKE 'парсер%'
-        GROUP BY day ORDER BY day
+        ), ranked AS (
+            SELECT *, min(price) OVER (PARTITION BY day) AS minimum FROM prices
+        )
+        SELECT day, price, group_concat(source, ', ') AS sources
+        FROM (SELECT DISTINCT day, price, source FROM ranked WHERE price=minimum ORDER BY day, source)
+        GROUP BY day, price ORDER BY day
         """, (item, cutoff)).fetchall()
     market = db.execute("""
-        SELECT date(m.observed,'unixepoch','+3 hours') AS day, min(m.price) AS price
+        WITH prices AS (
+        SELECT date(m.observed,'unixepoch','+3 hours') AS day, m.price, m.shop AS source
         FROM market_history m WHERE m.title=? AND m.observed>=?
           AND NOT EXISTS (SELECT 1 FROM hidden_market_shops h WHERE h.shop=m.shop)
-        GROUP BY day ORDER BY day
+        ), ranked AS (
+            SELECT *, min(price) OVER (PARTITION BY day) AS minimum FROM prices
+        )
+        SELECT day, price, group_concat(source, ', ') AS sources
+        FROM (SELECT DISTINCT day, price, source FROM ranked WHERE price=minimum ORDER BY day, source)
+        GROUP BY day, price ORDER BY day
         """, (market_title, cutoff)).fetchall() if market_title else []
     return ('<div class="price-charts">'
             + price_chart(purchase, "Минимальная закупка за 90 дней", "Лучшая цена в наличии за день",
@@ -492,11 +507,12 @@ def price_chart(rows, title, caption, empty):
         points.append((x, y))
         date = day.strftime("%d.%m.%Y")
         label = f"{date} · {price} {currency}"
+        sources = esc(row["sources"])
         edge = " chart-start" if x < 20 else " chart-end" if x > 80 else ""
         labels.append(f'<span class="chart-point{edge}" style="left:{x:.3f}%;top:{y:.3f}%" '
-                      f'tabindex="0" role="img" aria-label="{label}">'
-                      f'<span class="chart-tooltip" aria-hidden="true">{label}</span></span>')
-        values.append(f'<li>{date} · {price}</li>')
+                      f'tabindex="0" role="img" aria-label="{label} · {sources}">'
+                      f'<span class="chart-tooltip" aria-hidden="true">{label}<br>{sources}</span></span>')
+        values.append(f'<li>{label} · {sources}</li>')
     segments = []
     for (x, y), (next_x, next_y) in zip(points, points[1:]):
         dx, dy = next_x - x, (next_y - y) / 2  # The chart is twice as wide as it is tall.
@@ -1166,7 +1182,8 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     .chart-point::before{{content:"";position:absolute;inset:-5px}}
     .chart-point:hover,.chart-point:focus{{z-index:1;outline:2px solid #126451;outline-offset:2px}}
     .chart-tooltip{{display:none;position:absolute;bottom:calc(100% + 8px);left:50%;
-      transform:translateX(-50%);white-space:nowrap;pointer-events:none;background:#182d28;
+      transform:translateX(-50%);width:max-content;max-width:min(16rem,70vw);overflow-wrap:anywhere;
+      pointer-events:none;background:#182d28;
       color:white;border-radius:6px;padding:5px 8px;font-size:13px;font-variant-numeric:tabular-nums}}
     .chart-point:hover .chart-tooltip,.chart-point:focus .chart-tooltip{{display:block}}
     .chart-start .chart-tooltip{{left:0;transform:none}}

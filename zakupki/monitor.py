@@ -396,7 +396,7 @@ def decision(row):
     if row["market"] and 100 * (row["market"] - row["buy"]) >= int(
         OPTIONS.get("min_gap_percent", 15)
     ) * row["market"]:
-        return "Разница с ценой конкурента", 3
+        return "Потенциально хороший заработок", 3
     return "", 0
 
 
@@ -421,18 +421,36 @@ def low_price_date(row):
     return datetime.fromtimestamp(row["low_captured"] + 3 * 3600, timezone.utc).strftime("%d.%m.%Y")
 
 
-def purchase_chart(db, item):
-    rows = db.execute("""
+def price_charts(db, item, market_title):
+    cutoff = int(time.time()) - 90 * 86400
+    purchase = db.execute("""
         SELECT date(t.captured,'unixepoch','+3 hours') AS day, min(o.cost) AS price
         FROM offers o JOIN snapshots t ON t.id=o.snapshot JOIN sources s ON s.id=o.source
         WHERE o.item=? AND t.captured>=? AND o.stock>0 AND o.cost IS NOT NULL
           AND s.role IN ('supplier','unassigned')
           AND s.name NOT LIKE 'Парсер%' AND s.name NOT LIKE 'парсер%'
         GROUP BY day ORDER BY day
-        """, (item, int(time.time()) - 90 * 86400)).fetchall()
-    heading = '<h3>Минимальная закупка за 90 дней</h3>'
+        """, (item, cutoff)).fetchall()
+    market = db.execute("""
+        SELECT date(m.observed,'unixepoch','+3 hours') AS day, min(m.price) AS price
+        FROM market_history m WHERE m.title=? AND m.observed>=?
+          AND NOT EXISTS (SELECT 1 FROM hidden_market_shops h WHERE h.shop=m.shop)
+        GROUP BY day ORDER BY day
+        """, (market_title, cutoff)).fetchall() if market_title else []
+    return ('<div class="price-charts">'
+            + price_chart(purchase, "Минимальная закупка за 90 дней", "Лучшая цена в наличии за день",
+                          "Пока нет цен с подтверждённым остатком.")
+            + price_chart(market, "Минимальная цена конкурентов за 90 дней", "Лучшая цена магазинов за день",
+                          "Пока нет истории цен выбранных магазинов." if market_title else
+                          "Привяжите модель конкурента, чтобы увидеть её историю.")
+            + '</div>')
+
+
+def price_chart(rows, title, caption, empty):
+    heading = f'<h3>{title}</h3>'
     if not rows:
-        return heading + '<p class="sub">Пока нет цен с подтверждённым остатком.</p>'
+        return f'<div>{heading}<p class="sub">{empty}</p></div>'
+    currency = esc(OPTIONS.get("currency", "BYN"))
     low = min(row["price"] for row in rows)
     high = max(row["price"] for row in rows)
     first = datetime.fromisoformat(rows[0]["day"])
@@ -448,8 +466,11 @@ def purchase_chart(db, item):
         y = 50 if high == low else 100 * (high - row["price"]) / (high - low)
         points.append((x, y))
         date = day.strftime("%d.%m.%Y")
-        labels.append(f'<span class="chart-point" style="left:{x:.3f}%;top:{y:.3f}%" '
-                      f'title="{date} · {price}"></span>')
+        label = f"{date} · {price} {currency}"
+        edge = " chart-start" if x < 20 else " chart-end" if x > 80 else ""
+        labels.append(f'<span class="chart-point{edge}" style="left:{x:.3f}%;top:{y:.3f}%" '
+                      f'tabindex="0" role="img" aria-label="{label}">'
+                      f'<span class="chart-tooltip" aria-hidden="true">{label}</span></span>')
         values.append(f'<li>{date} · {price}</li>')
     segments = []
     for (x, y), (next_x, next_y) in zip(points, points[1:]):
@@ -459,13 +480,12 @@ def purchase_chart(db, item):
         gap = " chart-gap" if dx > 100 / max(span, 1) + 0.00001 else ""
         segments.append(f'<span class="chart-line{gap}" style="left:{x:.3f}%;top:{y:.3f}%;'
                         f'width:{width:.3f}%;transform:rotate({angle:.3f}deg)"></span>')
-    currency = esc(OPTIONS.get("currency", "BYN"))
     limits = f'{amount(low)} {currency}' if low == high else f'{amount(low)}–{amount(high)} {currency}'
-    return (f'{heading}<p class="sub">Лучшая цена в наличии за день · {limits}</p>'
-            f'<div class="purchase-chart" aria-hidden="true">{"".join(segments + labels)}</div>'
+    return (f'<div>{heading}<p class="sub">{caption} · {limits}</p>'
+            f'<div class="purchase-chart">{"".join(segments + labels)}</div>'
             f'<div class="chart-dates" aria-hidden="true"><span>{first:%d.%m.%Y}</span>'
             f'<span>{last.strftime("%d.%m.%Y") if span else ""}</span></div>'
-            f'<details class="chart-values"><summary>Цены по дням</summary><ul>{"".join(values)}</ul></details>')
+            f'<details class="chart-values"><summary>Цены по дням</summary><ul>{"".join(values)}</ul></details></div>')
 
 
 def purchase_trend(current, previous):
@@ -860,7 +880,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
             s.name, o.retail, o.cost, o.stock FROM offers o JOIN snapshots t ON t.id=o.snapshot
             JOIN sources s ON s.id=o.source WHERE o.item=? ORDER BY o.snapshot DESC, s.name LIMIT 200
             """, (item,)).fetchall() if item else []
-        chart = purchase_chart(db, item) if item and not choosing else ""
+        chart = price_charts(db, item, selected["market_title"] if selected else None) if item and not choosing else ""
     refreshed = datetime.fromtimestamp(checked, timezone.utc).strftime("%d.%m.%Y %H:%M UTC") if checked else "ожидается"
     market_time = "источник не настроен" if editor else "укажите ссылку в разделе «Источники данных»"
     if OPTIONS.get("competitor_url"):
@@ -1100,6 +1120,8 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     .model-option{{display:grid;grid-template-columns:auto 1fr auto;gap:12px;align-items:center;
       padding:10px;border-bottom:1px solid #edf1ef;cursor:pointer}}
     .model-option input{{width:auto;margin:0}} .model-actions{{display:flex;flex-wrap:wrap;gap:12px;margin-top:12px}}
+    .price-charts{{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,22rem),1fr));
+      gap:24px;align-items:start}}
     .purchase-chart{{position:relative;aspect-ratio:2;max-width:36rem;
       margin:12px 4px 8px;background:repeating-linear-gradient(to bottom,#dce6e3 0 1px,transparent 1px 25%);
       box-shadow:inset 0 -1px #dce6e3}}
@@ -1107,6 +1129,14 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     .chart-line{{height:2px;transform-origin:left center;margin-top:-1px;pointer-events:none}}
     .chart-gap{{background:repeating-linear-gradient(to right,#126451 0 4px,transparent 4px 8px)}}
     .chart-point{{width:7px;height:7px;border-radius:50%;transform:translate(-50%,-50%)}}
+    .chart-point::before{{content:"";position:absolute;inset:-5px}}
+    .chart-point:hover,.chart-point:focus{{z-index:1;outline:2px solid #126451;outline-offset:2px}}
+    .chart-tooltip{{display:none;position:absolute;bottom:calc(100% + 8px);left:50%;
+      transform:translateX(-50%);white-space:nowrap;pointer-events:none;background:#182d28;
+      color:white;border-radius:6px;padding:5px 8px;font-size:13px;font-variant-numeric:tabular-nums}}
+    .chart-point:hover .chart-tooltip,.chart-point:focus .chart-tooltip{{display:block}}
+    .chart-start .chart-tooltip{{left:0;transform:none}}
+    .chart-end .chart-tooltip{{left:auto;right:0;transform:none}}
     .chart-dates{{display:flex;justify-content:space-between;max-width:36rem;color:#526761;font-size:14px}}
     .chart-values{{padding:10px 14px;margin-top:10px}}
     </style><main><header><div><h1><a href="?">Монитор закупок</a></h1><p>ShopManager · {refreshed}<br>

@@ -973,6 +973,10 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     item = query.get("item", [""])[0][:120]
     choosing = query.get("choose") == ["1"]
     managing_shops = not editor and not item and query.get("shops") == ["1"]
+    adding_product = not (item or managing_shops) and (
+        query.get("add") == ["1"] or "q" in query or addition is not None
+        or "import_result" in query or "add_error" in query
+    )
     model_term = query.get("model_q", [""])[0].strip()[:120]
     with database() as db:
         checked = state(db, "checked")
@@ -1028,7 +1032,8 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
             add_feedback = (f'<p class="add-feedback" role="status"><strong>{label}.</strong> '
                             f'<a href="{esc(link)}">{esc(added["name"])} · ID {esc(added_item)}</a></p>')
     cards = []
-    visible_rows, watch_filters = watch_view(rows, query) if not (item or managing_shops) else ([], {})
+    on_dashboard = not (item or managing_shops or adding_product)
+    visible_rows, watch_filters = watch_view(rows, query) if on_dashboard else ([], {})
     controls = watch_controls(rows, watch_filters) if rows and watch_filters else ""
     for row in visible_rows:
         reason, signal = decision(row)
@@ -1156,6 +1161,9 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                          f'<input type="hidden" name="model_q" value="{esc(model_term)}">')
     if managing_shops:
         sync_context += '<input type="hidden" name="shops" value="1">'
+    if adding_product:
+        sync_context += (f'<input type="hidden" name="add" value="1">'
+                         f'<input type="hidden" name="q" value="{esc(search)}">')
     sync_button = (render_form("logout", '<button class="quiet">Выйти</button>') if editor
                    else render_form("sync", sync_context + '<button class="quiet">Обновить цены</button>'))
     chooser = model_chooser(selected, market_models, model_term, market_checked, render_form) if choosing and selected else ""
@@ -1189,20 +1197,30 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                          '<p>Скрытые магазины исключаются из сравнения, истории в карточках и сводок.</p>'
                          + ("".join(shop_forms) or "<p>Список появится после загрузки CSV конкурентов.</p>")
                          + "</section>")
-    dashboard = f"""
-    <section id="watchlist"><h2>Список наблюдения · {len(visible_rows)} из {len(rows)}</h2>{controls}{table}</section>
+    dashboard = (f'<section id="watchlist"><h2>Список наблюдения · {len(visible_rows)} из {len(rows)}</h2>'
+                 f'{controls}{table}</section>{administration}')
+    add_page = f"""
     <section><h2>Добавить товар</h2>{add_feedback}{form_problem}
     <p>Если название есть в каталоге, достаточно ID. Для остальных товаров укажите название при добавлении.</p>
     {add}
-    <form method="get" class="search"><label>Поиск ID в последней выгрузке<input name="q" value="{esc(search)}"></label>
+    <form method="get" class="search"><input type="hidden" name="add" value="1">
+    <label>Поиск ID в последней выгрузке<input name="q" value="{esc(search)}"></label>
     <button class="quiet">Найти</button></form>
     {"<ul class='matches'>" + "".join(search_results) + "</ul>" if search_results else ("<p>Совпадений нет</p>" if search else "")}
-    {upload}</section>{administration}"""
-    navigation = '<p><a href="?#watchlist">← К списку наблюдения</a></p>' if item or managing_shops else ""
+    {upload}</section>"""
+    navigation = "" if on_dashboard else '<p><a href="?#watchlist">← К списку наблюдения</a></p>'
     if choosing and selected:
         card_url = esc("?" + urllib.parse.urlencode({"item": item}) + "#product-details")
         navigation = f'<p><a href="{card_url}">← К карточке товара</a></p>'
-    shops_link = '<br><a href="?shops=1">Настроить магазины</a>' if not (editor or item or managing_shops) else ""
+    shops_link = '<br><a href="?shops=1">Настроить магазины</a>' if on_dashboard and not editor else ""
+    add_link = '<a class="primary-link" href="?add=1">Добавить товар</a>' if on_dashboard else ""
+    content = dashboard
+    if item:
+        content = chooser or history
+    elif managing_shops:
+        content = shop_settings
+    elif adding_product:
+        content = add_page
     return f"""<!doctype html><html lang="ru"><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <title>Монитор закупок</title><style>
@@ -1218,6 +1236,10 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     textarea{{display:block;width:100%;margin-top:5px;resize:vertical}}
     input{{display:block;width:100%;margin-top:5px}} button{{background:#124c3c;color:white;border-color:#124c3c;cursor:pointer}}
     .quiet{{color:#124c3c;background:white;border-color:#a9bcb5}} a{{color:#075840;font-weight:600}}
+    .header-actions{{display:flex;align-items:center;gap:12px;flex-wrap:wrap}}
+    .primary-link{{background:#124c3c;color:white;border:1px solid #124c3c;border-radius:8px;
+      padding:9px 12px;text-decoration:none}}
+    .primary-link:hover{{background:#075840}}
     .table{{overflow:auto}} table{{border-collapse:collapse;width:100%;text-align:left}}
     td,th{{border-bottom:1px solid #edf1ef;padding:11px;white-space:nowrap}} th{{font-size:14px}}
     summary{{cursor:pointer;font-weight:650}} .error{{color:#9b2828}}
@@ -1272,9 +1294,10 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     .chart-dates{{display:flex;justify-content:space-between;max-width:36rem;color:#526761;font-size:14px}}
     .chart-values{{padding:10px 14px;margin-top:10px}}
     </style><main><header><div><h1><a href="?">Монитор закупок</a></h1><p>ShopManager · {refreshed}<br>
-    Конкуренты · {market_time} · {currency}{shops_link}</p></div>{sync_button}</header>
+    Конкуренты · {market_time} · {currency}{shops_link}</p></div>
+    <div class="header-actions">{add_link}{sync_button}</div></header>
     {navigation}{problem}{form_problem if item else ""}
-    {(chooser or history) if item else (shop_settings if managing_shops else dashboard)}
+    {content}
     </main></html>"""
 
 
@@ -1336,7 +1359,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(403)
                 return
             if action == "sync":
-                query = {key: [data[key]] for key in ("item", "choose", "model_q", "shops") if key in data}
+                query = {key: [data[key]] for key in ("item", "choose", "model_q", "shops", "add", "q")
+                         if key in data}
                 if not LOCK.acquire(blocking=False):
                     self.render(query, "Уже выполняется фоновая задача.", 409)
                     return

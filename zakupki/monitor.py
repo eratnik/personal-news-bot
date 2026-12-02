@@ -453,22 +453,49 @@ def low_price_date(row):
     return datetime.fromtimestamp(row["low_captured"] + 3 * 3600, timezone.utc).strftime("%d.%m.%Y")
 
 
-def price_charts(db, item, market_title):
-    cutoff = int(time.time()) - 90 * 86400
-    purchase = db.execute("""
-        WITH prices AS (
-        SELECT date(t.captured,'unixepoch','+3 hours') AS day, o.cost AS price, s.name AS source
+def purchase_history(db, item, cutoff):
+    rows = db.execute("""
+        SELECT date(t.captured,'unixepoch','+3 hours') AS day,
+               time(t.captured,'unixepoch','+3 hours') AS stamp, s.name, o.retail, o.cost, o.stock,
+               (o.stock>0 AND o.cost IS NOT NULL AND s.role IN ('supplier','unassigned')
+                AND s.name NOT LIKE 'Парсер%' AND s.name NOT LIKE 'парсер%') AS eligible
         FROM offers o JOIN snapshots t ON t.id=o.snapshot JOIN sources s ON s.id=o.source
-        WHERE o.item=? AND t.captured>=? AND o.stock>0 AND o.cost IS NOT NULL
-          AND s.role IN ('supplier','unassigned')
-          AND s.name NOT LIKE 'Парсер%' AND s.name NOT LIKE 'парсер%'
-        ), ranked AS (
-            SELECT *, min(price) OVER (PARTITION BY day) AS minimum FROM prices
-        )
-        SELECT day, price, group_concat(source, ', ') AS sources
-        FROM (SELECT DISTINCT day, price, source FROM ranked WHERE price=minimum ORDER BY day, source)
-        GROUP BY day, price ORDER BY day
-        """, (item, cutoff)).fetchall()
+        WHERE o.item=? AND t.captured>=?
+        ORDER BY t.captured DESC, t.id DESC, s.name, s.id
+        """, (item, cutoff))
+    days = {}
+    for row in rows:
+        days.setdefault(row["day"], []).append(row)
+    history = []
+    for day, entries in days.items():
+        minimum = min((row["cost"] for row in entries if row["eligible"]), default=None)
+        sources = sorted({row["name"] for row in entries if row["eligible"] and row["cost"] == minimum})
+        history.append({"day": day, "price": minimum, "sources": ", ".join(sources), "entries": entries})
+    return history
+
+
+def purchase_history_view(history):
+    if not history:
+        return '<h3>История поставщиков за 90 дней</h3><p class="sub">Пока нет записей.</p>'
+    currency = esc(OPTIONS.get("currency", "BYN"))
+    groups = []
+    for day in history:
+        date = datetime.fromisoformat(day["day"]).strftime("%d.%m.%Y")
+        minimum = (f'{amount(day["price"])} {currency} · {esc(day["sources"])}' if day["price"] is not None
+                   else "Нет закупочной цены в наличии")
+        entries = "".join(f'<tr><td>{esc(row["stamp"])}</td><td>{esc(row["name"])}</td>'
+                          f'<td>{amount(row["retail"])}</td><td>{amount(row["cost"])}</td>'
+                          f'<td>{esc(row["stock"] if row["stock"] is not None else "—")}</td></tr>'
+                          for row in day["entries"])
+        groups.append(f'<details class="supplier-day"><summary>{date} · {minimum}</summary>'
+                      '<div class="table"><table><thead><tr><th>Время (Минск)</th><th>Источник</th>'
+                      '<th>Цена</th><th>Закупка</th><th>Остаток</th></tr></thead>'
+                      f'<tbody>{entries}</tbody></table></div></details>')
+    return '<h3>История поставщиков за 90 дней</h3>' + "".join(groups)
+
+
+def price_charts(db, history, market_title, cutoff):
+    purchase = [day for day in reversed(history) if day["price"] is not None]
     market = db.execute("""
         WITH prices AS (
         SELECT date(m.observed,'unixepoch','+3 hours') AS day, m.price, m.shop AS source
@@ -1047,11 +1074,9 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         """, (latest, search, search, search, search, search)).fetchall() if search else []
         known = db.execute("SELECT name FROM product_names WHERE item=?", (item,)).fetchone() if item else None
         sources = [] if editor else db.execute("SELECT * FROM sources ORDER BY name").fetchall()
-        details = db.execute("""SELECT datetime(t.captured,'unixepoch','+3 hours') AS stamp,
-            s.name, o.retail, o.cost, o.stock FROM offers o JOIN snapshots t ON t.id=o.snapshot
-            JOIN sources s ON s.id=o.source WHERE o.item=? ORDER BY o.snapshot DESC, s.name LIMIT 200
-            """, (item,)).fetchall() if item else []
-        chart = price_charts(db, item, selected["market_title"] if selected else None) if item and not choosing else ""
+        cutoff = int(time.time()) - 90 * 86400
+        details = purchase_history(db, item, cutoff) if item and not choosing else []
+        chart = price_charts(db, details, selected["market_title"] if selected else None, cutoff) if item and not choosing else ""
     refreshed = datetime.fromtimestamp(checked, timezone.utc).strftime("%d.%m.%Y %H:%M UTC") if checked else "ожидается"
     market_time = "источник не настроен" if editor else "укажите ссылку в разделе «Источники данных»"
     if OPTIONS.get("competitor_url"):
@@ -1155,15 +1180,10 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                     f'{"" if known else name_input}<button>Добавить к отслеживанию</button>', "fields")
     history = ""
     if item:
-        history_rows = "".join(f'<tr><td>{esc(row["stamp"])}</td><td>{esc(row["name"])}</td>'
-                               f'<td>{amount(row["retail"])}</td><td>{amount(row["cost"])}</td>'
-                               f'<td>{esc(row["stock"] if row["stock"] is not None else "—")}</td></tr>'
-                               for row in details)
         heading = selected["name"] if selected else (known["name"] if known else f"Товар {item}")
         summary = product_summary(selected) if selected else ""
-        history = f'<section id="product-details"><h2>{esc(heading)}</h2><p class="sub">ID {esc(item)}</p>{summary}{edit}{chart}<h3>История цен</h3><div class="table"><table><thead><tr><th>Минск</th>'
-        history += '<th>Источник</th><th>Цена</th><th>Закупка</th><th>Остаток</th></tr></thead>'
-        history += f'<tbody>{history_rows}</tbody></table></div></section>'
+        history = (f'<section id="product-details"><h2>{esc(heading)}</h2><p class="sub">ID {esc(item)}</p>'
+                   f'{summary}{edit}{chart}{purchase_history_view(details)}</section>')
         if market_rows:
             prices = "".join(f'<tr><td>{esc(row["stamp"])}</td><td>{esc(row["shop"])}</td>'
                              f'<td>{amount(row["price"])}</td></tr>' for row in market_rows)
@@ -1313,6 +1333,8 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     .chart-end .chart-tooltip{{left:auto;right:0;transform:none}}
     .chart-dates{{display:flex;justify-content:space-between;max-width:36rem;color:#526761;font-size:14px}}
     .chart-values{{padding:10px 14px;margin-top:10px}}
+    .supplier-day{{margin-top:8px;padding:10px 14px}}
+    .supplier-day[open] .table{{margin-top:8px}}
     </style><main><header><div><h1><a href="?">Монитор закупок</a></h1><p>ShopManager · {refreshed}<br>
     Конкуренты · {market_time} · {currency}{shops_link}</p></div>
     <div class="header-actions">{add_link}{sync_button}</div></header>

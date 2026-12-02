@@ -1,5 +1,5 @@
 name: Монитор закупок
-version: "0.1.24"
+version: "0.1.25"
 slug: zakupki
 description: История цен и сводки по закупкам
 arch:
@@ -37,6 +37,9 @@ schema:
   target_tolerance_percent: int(0,100)
   telegram_token: password?
   telegram_chat: str?
+  goal_telegram_token: password?
+  goal_telegram_chat: str?
+  goal_app_url: str?
   smtp_host: str?
   smtp_port: port?
   smtp_user: str?

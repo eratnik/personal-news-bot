@@ -86,6 +86,10 @@ def initialize():
             ) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS offers_item ON offers(item, snapshot);
             CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value INTEGER);
+            CREATE TABLE IF NOT EXISTS goal_alerts (
+                chat TEXT NOT NULL, item TEXT NOT NULL, target_type TEXT NOT NULL, target INTEGER NOT NULL,
+                PRIMARY KEY(chat,item)
+            );
             CREATE TABLE IF NOT EXISTS market_links (item TEXT PRIMARY KEY, title TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS market_missing (item TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS market (
@@ -539,15 +543,19 @@ def purchase_trend(current, previous):
             f'title="{esc(label)}">{arrow}</span>')
 
 
+def send_telegram(token, chat, message):
+    payload = json.dumps({"chat_id": chat, "text": message,
+                          "link_preview_options": {"is_disabled": True}}).encode()
+    request = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage",
+        data=payload, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=20) as response:
+        if not json.load(response).get("ok"):
+            raise ValueError("Telegram delivery rejected")
+
+
 def deliver(message):
     if OPTIONS.get("telegram_token") and OPTIONS.get("telegram_chat"):
-        token = OPTIONS["telegram_token"]
-        payload = json.dumps({"chat_id": OPTIONS["telegram_chat"], "text": message}).encode()
-        request = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage",
-            data=payload, headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(request, timeout=20) as response:
-            if not json.load(response).get("ok"):
-                raise ValueError("Telegram delivery rejected")
+        send_telegram(OPTIONS["telegram_token"], OPTIONS["telegram_chat"], message)
     elif OPTIONS.get("smtp_host") and OPTIONS.get("email_to"):
         email = EmailMessage()
         email["Subject"] = "Сводка закупок"
@@ -566,6 +574,46 @@ def deliver(message):
 def state(db, key):
     row = db.execute("SELECT value FROM state WHERE key=?", (key,)).fetchone()
     return row[0] if row else 0
+
+
+def send_goal_alerts():
+    token = OPTIONS.get("goal_telegram_token")
+    chat = str(OPTIONS.get("goal_telegram_chat") or "").strip()
+    url = (OPTIONS.get("goal_app_url") or "").strip()
+    if not (token and chat and url):
+        return
+    app = urllib.parse.urlsplit(url)
+    if app.scheme != "https" or not app.hostname or app.username or app.password or app.query or app.fragment:
+        raise ValueError("Invalid goal application URL")
+    with database() as db:
+        if time.time() - state(db, "checked") > 2 * int(OPTIONS.get("poll_hours", 6)) * 3600:
+            return
+        rows = results(db)
+        sent = {row["item"]: (row["target_type"], row["target"]) for row in db.execute(
+            "SELECT item,target_type,target FROM goal_alerts WHERE chat=?", (chat,))}
+    for row in rows:
+        item = row["item"]
+        target_type, target = row["target_type"], row["target"]
+        if target is not None and (row["buy"] is None or (target_type != "buy" and row["market"] is None)):
+            continue
+        reason, priority = decision(row)
+        if priority != 1:
+            if item in sent:
+                with database() as db:
+                    db.execute("DELETE FROM goal_alerts WHERE chat=? AND item=?", (chat, item))
+            continue
+        if sent.get(item) == (target_type, target):
+            continue
+        link = urllib.parse.urlunsplit(app._replace(query=urllib.parse.urlencode({"item": item})))
+        currency = OPTIONS.get("currency", "BYN")
+        lines = [reason, f'{row["name"]} · ID {item}', f'Цель · {target_label(row)}',
+                 f'Закупка {amount(row["buy"])} {currency} · {row["buy_supplier"]}']
+        if row["note"]:
+            lines.append(f'Комментарий · {row["note"]}')
+        lines.append(link)
+        send_telegram(token, chat, "\n".join(lines))
+        with database() as db:
+            db.execute("REPLACE INTO goal_alerts VALUES(?,?,?,?)", (chat, item, target_type, target))
 
 
 def send_due():
@@ -617,6 +665,7 @@ def send_due():
 def worker():
     global LAST_ERROR
     last_attempt = 0
+    last_alert_failure = 0
     while True:
         try:
             with LOCK:
@@ -630,6 +679,12 @@ def worker():
                         and now - min(checked) >= int(OPTIONS.get("poll_hours", 6)) * 3600):
                     last_attempt = now
                     LAST_ERROR = sync()
+                if time.time() - last_alert_failure >= 300:
+                    try:
+                        send_goal_alerts()
+                    except Exception as exc:
+                        print(f"Telegram alerts: {type(exc).__name__}", flush=True)
+                        last_alert_failure = time.time()
                 send_due()
         except Exception as exc:
             LAST_ERROR = f"Ошибка фоновой задачи ({type(exc).__name__})"
@@ -1271,7 +1326,9 @@ class Handler(BaseHTTPRequestHandler):
                 query = {"q": [data["q"]]} if data.get("q") else {}
                 self.render(query, addition=(data["item"].strip(), created))
             elif action == "watch":
-                self.render({"item": [data["item"].strip()]})
+                self.send_response(303)
+                self.send_header("Location", "?")
+                self.end_headers()
             elif action in {"model_bind", "model_clear", "model_missing"}:
                 self.render({"item": [data["item"].strip()], "choose": ["1"],
                              "model_q": [data.get("model_q", "")]})
@@ -1356,6 +1413,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise FormError("Введите ID товара длиной до 120 символов.")
             if action == "remove":
                 db.execute("DELETE FROM watch WHERE item=?", (item,))
+                db.execute("DELETE FROM goal_alerts WHERE item=?", (item,))
                 db.execute("DELETE FROM market_links WHERE item=?", (item,))
                 db.execute("DELETE FROM market_missing WHERE item=?", (item,))
                 db.execute("DELETE FROM watch_notes WHERE item=?", (item,))

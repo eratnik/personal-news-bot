@@ -967,6 +967,48 @@ def watch_controls(rows, filters):
             '<div class="fields watch-submit"><button>Применить</button><a href="?#watchlist">Сбросить</a></div></form>')
 
 
+def watch_metrics(row):
+    reason, signal = decision(row)
+    buy = amount(row["buy"]) + purchase_trend(row["buy"], row["previous_buy"])
+    if row["buy"] is None and row["unavailable_buy"] is not None:
+        buy = amount(row["unavailable_buy"]) + '<span class="sub">Остаток не подтверждён</span>'
+    elif row["buy"] is None:
+        buy = '<span class="sub">Нет закупочной цены</span>'
+    if row["buy_supplier"]:
+        buy += f'<span class="sub">{esc(row["buy_supplier"])}</span>'
+    low = amount(row["low_90"])
+    if row["low_90"] is not None:
+        context = f'{low_price_date(row)} · {row["low_supplier"]}'
+        if row["buy"] == row["low_90"]:
+            context = f'Сейчас на минимуме · {context}'
+        elif row["buy"] is not None:
+            context += f' · сейчас +{amount(row["buy"] - row["low_90"])}'
+        low += f'<span class="sub">{esc(context)}</span>'
+    if row["market"] is not None:
+        shops = esc(", ".join(row["market_shops"]))
+        market = f'{amount(row["market"])}<span class="sub market-shops">{shops}</span>'
+        gap = competitor_gap(row)
+        if gap:
+            market += f'<span class="sub">{esc(gap)}</span>'
+    elif row["market_title"]:
+        market = '<span class="sub">Нет актуальной цены</span>'
+    elif row["market_marked_missing"]:
+        market = '<span class="sub">Нет модели в CSV</span>'
+    else:
+        market = '<span class="sub">Модель не привязана</span>'
+    status = f'<span class="signal signal-{signal}">{esc(reason)}</span>' if signal else "—"
+    return buy, low, market, esc(target_label(row)), status
+
+
+def product_summary(row):
+    labels = ("Закупка", "Мин. за 90 дней", "Конкуренты", "Цель", "Сигнал", "Комментарий")
+    note = esc(row["note"] or "—")
+    metrics = zip(labels, (*watch_metrics(row), note))
+    return ('<dl class="product-summary">' + "".join(
+        f'<div><dt>{label}</dt><dd>{value}</dd></div>' for label, value in metrics
+    ) + '</dl>')
+
+
 def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     render_form = partial(form, token=csrf_token)
     search = query.get("q", [""])[0].strip()[:120]
@@ -1036,45 +1078,17 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     visible_rows, watch_filters = watch_view(rows, query) if on_dashboard else ([], {})
     controls = watch_controls(rows, watch_filters) if rows and watch_filters else ""
     for row in visible_rows:
-        reason, signal = decision(row)
         action = render_form("remove", f'<input type="hidden" name="item" value="{esc(row["item"])}">'
                       f'<button class="quiet" aria-label="Убрать из списка: {esc(row["name"])}">Убрать</button>')
         detail = "?" + urllib.parse.urlencode({"item": row["item"]})
         identifier = f'ID {row["item"]}'
         subtitle = f'<span class="sub">{esc(identifier)}</span>'
-        buy = amount(row["buy"]) + purchase_trend(row["buy"], row["previous_buy"])
-        if row["buy"] is None and row["unavailable_buy"] is not None:
-            buy = amount(row["unavailable_buy"]) + '<span class="sub">Остаток не подтверждён</span>'
-        elif row["buy"] is None:
-            buy = '<span class="sub">Нет закупочной цены</span>'
-        if row["buy_supplier"]:
-            buy += f'<span class="sub">{esc(row["buy_supplier"])}</span>'
-        low = amount(row["low_90"])
-        if row["low_90"] is not None:
-            context = f'{low_price_date(row)} · {row["low_supplier"]}'
-            if row["buy"] == row["low_90"]:
-                context = f'Сейчас на минимуме · {context}'
-            elif row["buy"] is not None:
-                context += f' · сейчас +{amount(row["buy"] - row["low_90"])}'
-            low += f'<span class="sub">{esc(context)}</span>'
-        if row["market"] is not None:
-            shops = esc(", ".join(row["market_shops"]))
-            market = f'{amount(row["market"])}<span class="sub market-shops">{shops}</span>'
-            gap = competitor_gap(row)
-            if gap:
-                market += f'<span class="sub">{esc(gap)}</span>'
-        elif row["market_title"]:
-            market = '<span class="sub">Нет актуальной цены</span>'
-        elif row["market_marked_missing"]:
-            market = '<span class="sub">Нет модели в CSV</span>'
-        else:
-            market = '<span class="sub">Модель не привязана</span>'
-        status = f'<span class="signal signal-{signal}">{esc(reason)}</span>' if signal else "—"
+        buy, low, market, target, status = watch_metrics(row)
         note = f'<a href="{esc(detail)}#product-details">{esc(row["note"] or "Добавить комментарий")}</a>'
         cards.append(f'<tr><td><a href="{esc(detail)}#product-details">{esc(row["name"])}</a>'
                      f'{subtitle}</td>'
                      f'<td>{buy}</td><td>{low}</td><td>{market}</td>'
-                     f'<td>{esc(target_label(row))}</td><td>{status}</td><td class="note">{note}</td><td>{action}</td></tr>')
+                     f'<td>{target}</td><td>{status}</td><td class="note">{note}</td><td>{action}</td></tr>')
     roles = {"unassigned": "Автоматически", "supplier": "Поставщик", "ignored": "Не учитывать"}
     source_forms = []
     for source in sources:
@@ -1146,7 +1160,8 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                                f'<td>{esc(row["stock"] if row["stock"] is not None else "—")}</td></tr>'
                                for row in details)
         heading = selected["name"] if selected else (known["name"] if known else f"Товар {item}")
-        history = f'<section id="product-details"><h2>{esc(heading)}</h2>{edit}{chart}<h3>История цен</h3><div class="table"><table><thead><tr><th>Минск</th>'
+        summary = product_summary(selected) if selected else ""
+        history = f'<section id="product-details"><h2>{esc(heading)}</h2><p class="sub">ID {esc(item)}</p>{summary}{edit}{chart}<h3>История цен</h3><div class="table"><table><thead><tr><th>Минск</th>'
         history += '<th>Источник</th><th>Цена</th><th>Закупка</th><th>Остаток</th></tr></thead>'
         history += f'<tbody>{history_rows}</tbody></table></div></section>'
         if market_rows:
@@ -1236,6 +1251,11 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     textarea{{display:block;width:100%;margin-top:5px;resize:vertical}}
     input{{display:block;width:100%;margin-top:5px}} button{{background:#124c3c;color:white;border-color:#124c3c;cursor:pointer}}
     .quiet{{color:#124c3c;background:white;border-color:#a9bcb5}} a{{color:#075840;font-weight:600}}
+    .product-summary{{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,170px),1fr));
+      gap:1px;margin:16px 0 20px;background:#dce6e3;border:1px solid #dce6e3;border-radius:8px;overflow:hidden}}
+    .product-summary div{{padding:10px 12px;background:#f7faf9;overflow-wrap:anywhere}}
+    .product-summary dt{{font-size:14px;font-weight:650;margin-bottom:5px}}
+    .product-summary dd{{margin:0;white-space:pre-line}}
     .header-actions{{display:flex;align-items:center;gap:12px;flex-wrap:wrap}}
     .primary-link{{background:#124c3c;color:white;border:1px solid #124c3c;border-radius:8px;
       padding:9px 12px;text-decoration:none}}

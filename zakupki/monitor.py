@@ -543,14 +543,39 @@ def purchase_trend(current, previous):
             f'title="{esc(label)}">{arrow}</span>')
 
 
+class TelegramDeliveryError(ValueError):
+    pass
+
+
 def send_telegram(token, chat, message):
     payload = json.dumps({"chat_id": chat, "text": message,
                           "link_preview_options": {"is_disabled": True}}).encode()
     request = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage",
         data=payload, headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(request, timeout=20) as response:
-        if not json.load(response).get("ok"):
-            raise ValueError("Telegram delivery rejected")
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            if not json.load(response).get("ok"):
+                raise TelegramDeliveryError("Telegram отклонил сообщение.")
+    except urllib.error.HTTPError as exc:
+        with exc:
+            try:
+                body = json.loads(exc.read(8192))
+                description = str(body.get("description", "")).lower()
+                parameters = body.get("parameters") or {}
+            except (ValueError, AttributeError):
+                description, parameters = "", {}
+        hint = ""
+        if exc.code in (401, 404):
+            hint = "Проверьте токен бота."
+        elif isinstance(parameters, dict) and isinstance(parameters.get("migrate_to_chat_id"), int):
+            hint = f'Группа стала супергруппой. Новый ID: {parameters["migrate_to_chat_id"]}.'
+        elif "chat not found" in description:
+            hint = "Проверьте ID группы и участие бота в ней."
+        elif exc.code == 403 or "not enough rights" in description:
+            hint = "Проверьте участие бота в группе и право отправлять сообщения."
+        elif exc.code == 429:
+            hint = "Telegram ограничил частоту отправки. Приложение повторит попытку позже."
+        raise TelegramDeliveryError(f"HTTP {exc.code}. {hint}".strip()) from None
 
 
 def deliver(message):
@@ -683,7 +708,8 @@ def worker():
                     try:
                         send_goal_alerts()
                     except Exception as exc:
-                        print(f"Telegram alerts: {type(exc).__name__}", flush=True)
+                        detail = str(exc) if isinstance(exc, TelegramDeliveryError) else type(exc).__name__
+                        print(f"Telegram alerts: {detail}", flush=True)
                         last_alert_failure = time.time()
                 send_due()
         except Exception as exc:

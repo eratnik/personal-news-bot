@@ -82,10 +82,10 @@ class Rule:
 
 
 def calculate_price(base: Decimal, rules: list[Rule], context: dict[str, str],
-                    min_margin: Decimal = D('0'), floor: Decimal = D('0'),
+                    min_margin: Optional[Decimal] = None, floor: Decimal = D('0'),
                     sale_vat: Decimal = D('0'), step: Decimal = D('0.01')):
     """Return final price including sale VAT and selected rule; reject ambiguity."""
-    if base < 0 or not D('0') <= min_margin < D('1') or sale_vat < 0 or floor < 0 or step <= 0:
+    if base < 0 or (min_margin is not None and not D('0') <= min_margin < D('1')) or sale_vat < 0 or floor < 0 or step <= 0:
         raise ValueError('Некорректные параметры расчёта')
     candidates = [r for r in rules if r.matches(base, context)]
     if not candidates:
@@ -97,6 +97,8 @@ def calculate_price(base: Decimal, rules: list[Rule], context: dict[str, str],
     if len({r.price(base) for r in best}) != 1:
         raise ValueError('Конфликт равнозначных правил цены')
     rule = min(best, key=lambda r: r.id)
-    net = max(rule.price(base), base / (D('1') - min_margin), floor)
+    net = max(rule.price(base), floor)
+    if min_margin is not None:
+        net = max(net, base / (D('1') - min_margin))
     gross = net * (D('1') + sale_vat)
     return (gross / step).to_integral_value(rounding=ROUND_CEILING) * step, rule

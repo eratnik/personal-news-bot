@@ -92,7 +92,7 @@ def prepare_profile(profile_id):
             diagnostics.append(PublicationDiagnostic(publication=publication, product_id=product_id,
                                                       offer_id=offer_id, reason=reason))
         has_cost = selected is not None
-        if selected is None and profile.allow_sale_without_cost and profile.minimum_margin == 0:
+        if selected is None and profile.allow_sale_without_cost and profile.minimum_margin is None:
             sale_candidates = [PricingOffer(id=o.id, supplier_id=o.source_id, priority=source_priorities.get(o.source_id, o.source.priority),
                                price=o.price, quantity=(Decimal('1') if o.quantity is None and o.stock_status == 'available'
                                and profile.show_unquantified_available else o.quantity),

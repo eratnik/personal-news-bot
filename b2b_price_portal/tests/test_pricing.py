@@ -27,6 +27,12 @@ class PricingTests(unittest.TestCase):
         price, _ = calculate_price(D('100'), [Rule(1, 0)], {}, floor=D('100.01'), step=D('.05'))
         self.assertEqual(price, D('100.05'))
 
+    def test_optional_margin_distinguishes_unset_from_zero(self):
+        rules = [Rule(1, 0, fixed=D('80'))]
+        self.assertEqual(calculate_price(D('100'), rules, {})[0], D('80'))
+        self.assertEqual(calculate_price(D('100'), rules, {}, min_margin=D('0'))[0], D('100'))
+        self.assertEqual(calculate_price(D('100'), rules, {}, min_margin=D('.2'))[0], D('125'))
+
     def test_missing_rate_and_stale_are_excluded(self):
         offers = [Offer(1, 1, 0, D('1'), D('1'), rate_to_byn=None),
                   Offer(2, 2, 0, D('1'), D('1'), fresh=False)]

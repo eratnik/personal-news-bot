@@ -258,7 +258,8 @@ class PriceProfile(models.Model):
     markup = models.DecimalField('Наценка, доля', max_digits=7, decimal_places=4, default=0)
     maximum_age_hours = models.PositiveIntegerField('Возраст публикации, часов', default=24)
     strict_priority = models.BooleanField('Строгий приоритет поставщика', default=False)
-    minimum_margin = models.DecimalField('Минимальная маржа, доля', max_digits=6, decimal_places=4, default=0)
+    minimum_margin = models.DecimalField('Минимальная маржа, доля', max_digits=6, decimal_places=4,
+        null=True, blank=True, default=None, help_text='Пустое значение отключает контроль; 0 запрещает цену ниже себестоимости.')
     sale_vat = models.DecimalField('НДС продажи, доля', max_digits=6, decimal_places=4, default=0)
     rounding_step = models.DecimalField('Шаг округления', max_digits=9, decimal_places=4, default='0.01')
     minimum_price = models.DecimalField('Минимальная цена без НДС', max_digits=18, decimal_places=4, default=0)
@@ -487,7 +488,7 @@ class Publication(models.Model):
     published_at = models.DateTimeField(null=True, blank=True)
     currency = models.CharField(max_length=3, default='BYN')
     sale_vat = models.DecimalField(max_digits=6, decimal_places=4, default=0)
-    minimum_margin = models.DecimalField(max_digits=6, decimal_places=4, default=0)
+    minimum_margin = models.DecimalField(max_digits=6, decimal_places=4, null=True, blank=True, default=None)
     rounding_step = models.DecimalField(max_digits=9, decimal_places=4, default='0.01')
     customer_content_hash = models.CharField(max_length=64, blank=True, editable=False)
 

@@ -828,6 +828,17 @@ class PricingAcceptanceTests(TestCase):
         PriceOverride.objects.create(profile=profile, product=product, price=150)
         self.assertEqual(publish_profile(profile.pk).lines.get().price, Decimal('150'))
 
+    def test_fixed_price_below_cost_requires_explicit_margin_control_to_raise_it(self):
+        product = Product.objects.create(code='P', manufacturer='A', article='P', name='Товар')
+        source = Source.objects.create(name='Закупка', supplier='S')
+        Offer.objects.create(source=source, product=product, source_code='P', price=100, quantity=1)
+        profile = PriceProfile.objects.create(name='Опт')
+        PriceOverride.objects.create(profile=profile, product=product, price=80)
+        self.assertEqual(publish_profile(profile.pk).lines.get().price, Decimal('80'))
+        profile.minimum_margin = Decimal('0')
+        profile.save()
+        self.assertEqual(publish_profile(profile.pk).lines.get().price, Decimal('100'))
+
     def test_explicit_sale_only_profile_never_records_sale_as_cost(self):
         product = Product.objects.create(code='1', manufacturer='A', article='1', name='Товар')
         sale = Source.objects.create(name='Продажа', supplier='S', price_purpose='sale')
@@ -838,6 +849,10 @@ class PricingAcceptanceTests(TestCase):
         line = publish_profile(profile.pk).lines.get()
         self.assertIsNone(line.purchase_base)
         self.assertEqual(line.price, Decimal('180'))
+        profile.minimum_margin = Decimal('0')
+        profile.save()
+        with self.assertRaisesRegex(ValueError, 'Нет допустимых'):
+            publish_profile(profile.pk)
         profile.minimum_margin = Decimal('.2')
         profile.save()
         with self.assertRaisesRegex(ValueError, 'Нет допустимых'):

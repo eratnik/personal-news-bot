@@ -206,6 +206,25 @@ class ImportSnapshotTests(TestCase):
         bad, _ = stage_configured(self.source, template, content.replace('Цена'.encode(), 'Другая'.encode()))
         self.assertEqual(bad.status, 'error')
 
+    def test_explicit_composite_key_disambiguates_repeated_supplier_code(self):
+        self.source.row_change_limit = Decimal('1')
+        self.source.save()
+        template = SourceTemplate.objects.create(source=self.source, name='Составной', version=1, file_type='csv',
+            columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3, 'article': 4},
+            source_key_columns=[0, 4], default_manufacturer='A',
+            expected_headers={'0':'code', '1':'name', '2':'price', '3':'stock', '4':'article'})
+        content = b'code;name;price;stock;article\n001;first;100;2;001\n001;second;110;3;002\n'
+        run, _ = stage_configured(self.source, template, content)
+        self.assertEqual(run.errors, [])
+        self.assertTrue(run.auto_safe_structure)
+        self.assertEqual([row['sku'] for row in run.rows], ['["001","001"]', '["001","002"]'])
+        apply_snapshot(run.pk)
+        self.assertEqual(Offer.objects.get(source_code='["001","001"]').product, self.product)
+        self.assertEqual(Offer.objects.get(source_code='["001","002"]').product, self.old)
+        missing, _ = stage_configured(self.source, template, content.replace(b';002\n', b';\n'))
+        self.assertEqual(missing.status, 'error')
+        self.assertTrue(any('Составной ключ' in error['error'] for error in missing.errors))
+
     @patch('inventory.import_service.download_https')
     def test_identical_url_only_refreshes_current_applied_snapshot(self, download):
         template = SourceTemplate.objects.create(source=self.source, name='CSV', version=1, file_type='csv',

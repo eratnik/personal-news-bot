@@ -2,6 +2,7 @@
 from decimal import Decimal, InvalidOperation
 from datetime import date, datetime
 import re
+import json
 from .tabular import TableConfig, rows_from_csv, rows_from_xls, rows_from_xlsx
 
 
@@ -42,6 +43,11 @@ def validate_headers(data, template):
         if index >= len(values) or str(values[index] or '').strip().casefold() != expected.strip().casefold():
             raise ValueError(f'Изменился обязательный заголовок: строка {row}, колонка {index}')
     required = {template.columns.get('sku'), template.columns.get('name')}
+    if template.source_key_columns:
+        if (not isinstance(template.source_key_columns, list) or
+                any(type(index) is not int or index < 0 for index in template.source_key_columns)):
+            raise ValueError('Некорректные колонки составного ключа')
+        required.update(template.source_key_columns)
     if template.price_variants:
         for variant in template.price_variants:
             required.update((variant.get('price'), variant.get('stock')))
@@ -135,6 +141,11 @@ def parse_configured(data, template, *, allow_empty_variant=False):
     required = ('sku', 'name', 'price', 'stock')
     if any(not isinstance(columns.get(key), int) or columns[key] < 0 for key in required):
         raise ValueError('Настройте обязательные колонки')
+    key_columns = template.source_key_columns
+    if key_columns and (not isinstance(key_columns, list) or not 2 <= len(key_columns) <= 4 or
+            any(type(index) is not int or index < 0 for index in key_columns) or
+            len(set(key_columns)) != len(key_columns) or key_columns[0] != columns['sku']):
+        raise ValueError('Настройте от двух до четырёх разных колонок ключа, начиная с кода')
     if template.mode == 'delta' and (not isinstance(columns.get('operation'), int) or columns['operation'] < 0):
         raise ValueError('Для дельты настройте колонку операции')
     cfg = TableConfig(sheet=template.sheet, first_row=template.first_row,
@@ -158,7 +169,18 @@ def parse_configured(data, template, *, allow_empty_variant=False):
             sku = values[columns['sku']]
             if not isinstance(sku, str) or not sku.strip():
                 raise ValueError('Код должен быть непустым текстом')
-            sku = sku.strip()
+            original_sku = sku.strip()
+            if key_columns:
+                parts = []
+                for index in key_columns:
+                    if index >= len(values) or not isinstance(values[index], str) or not values[index].strip():
+                        raise ValueError('Составной ключ требует заполненные текстовые значения')
+                    parts.append(values[index].strip())
+                sku = json.dumps(parts, ensure_ascii=False, separators=(',', ':'))
+            else:
+                sku = original_sku
+            if len(sku) > 200:
+                raise ValueError('Код источника превышает 200 символов')
             if sku in seen:
                 raise ValueError('Повторяющийся код')
             seen.add(sku)
@@ -207,7 +229,7 @@ def parse_configured(data, template, *, allow_empty_variant=False):
                     raise ValueError(f'{name}: ожидается текст, числовой идентификатор не принимается')
                 return value.strip()
             manufacturer = text_column('manufacturer', template.default_manufacturer)
-            article = text_column('article', sku)
+            article = text_column('article', original_sku)
             gtin = text_column('gtin')
             category = text_column('category', current_category)
             if template.units_per_price <= 0:

@@ -191,6 +191,8 @@ class SourceTemplate(models.Model):
         choices=[('', 'Нет'), ('space', 'Пробел'), (',', 'Запятая'), ('.', 'Точка')])
     # Zero-based column numbers; sku, name, price and stock are required.
     columns = models.JSONField('Номера колонок', default=dict, help_text='Например: {"sku":0,"name":1,"price":2,"stock":3}; нумерация с нуля')
+    source_key_columns = models.JSONField('Колонки составного ключа', default=list, blank=True,
+        help_text='Необязательно: номера текстовых колонок с нуля, начиная с колонки кода, например [0,7]')
     category_header_rows = models.BooleanField('Строки-разделы с одним названием', default=False,
         help_text='Строка, содержащая только название, задаёт категорию для следующих товаров')
     stock_values = models.JSONField('Значения наличия', default=dict, blank=True, help_text='Например: {"есть":"available", "нет":0}')

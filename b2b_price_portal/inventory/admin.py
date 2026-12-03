@@ -6,8 +6,9 @@ from django.shortcuts import get_object_or_404, redirect
 from django.template.response import TemplateResponse
 from django.urls import path, reverse
 from django.utils.html import format_html
-from .import_service import MAX_BYTES, apply_snapshot, stage_xls
-from .models import Category, CustomerOrder, ImportRun, Offer, Organisation, PriceProfile, Product, Publication, RegistrationRequest, Source, SourceMatch
+from .import_service import MAX_BYTES, apply_snapshot, check_url, stage_configured, stage_xls
+from .models import Category, CustomerOrder, Delivery, DownloadToken, ExchangeRate, ImportRun, Mailbox, MailFilter, MailMessage, MailRecipient, Offer, Organisation, PriceOverride, PriceProfile, PriceRule, Product, Publication, RegistrationRequest, Source, SourceMatch, SourceTemplate
+from .delivery import issue_token, queue_delivery
 from .sales import publish_profile
 
 
@@ -48,12 +49,30 @@ class OfferAdmin(admin.ModelAdmin):
 
 admin.site.register(Category)
 class UploadForm(forms.Form):
-    file = forms.FileField(label='Файл собственного прайса XLS')
+    file = forms.FileField(label='Файл прайса')
+    template = forms.ModelChoiceField(label='Шаблон', queryset=SourceTemplate.objects.none(), required=False,
+                                      help_text='Если не выбран, используется шаблон собственного XLS.')
+
+    def __init__(self, *args, source, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields['template'].queryset = SourceTemplate.objects.filter(source=source)
 
 
 @admin.register(Source)
 class SourceAdmin(admin.ModelAdmin):
     list_display = ('name', 'supplier', 'active', 'upload_link')
+    actions = ['fetch_url']
+
+    @admin.action(description='Проверить URL и загрузить файл')
+    def fetch_url(self, request, queryset):
+        if not request.user.has_perm('inventory.add_importrun'):
+            raise PermissionDenied
+        for source in queryset:
+            try:
+                run, created = check_url(source)
+                self.message_user(request, f'{source}: загрузка {run.pk}, статус {run.status}', messages.SUCCESS)
+            except Exception:
+                self.message_user(request, f'{source}: не удалось получить или проверить файл', messages.ERROR)
 
     def get_urls(self):
         return [path('<int:source_id>/upload/', self.admin_site.admin_view(self.upload),
@@ -68,14 +87,16 @@ class SourceAdmin(admin.ModelAdmin):
         source = get_object_or_404(Source, pk=source_id)
         if not self.has_change_permission(request, source) or not request.user.has_perm('inventory.add_importrun'):
             raise PermissionDenied
-        form = UploadForm(request.POST or None, request.FILES or None)
+        form = UploadForm(request.POST or None, request.FILES or None, source=source)
         if request.method == 'POST' and form.is_valid():
             file = form.cleaned_data['file']
             if file.size > MAX_BYTES:
                 form.add_error('file', 'Файл превышает 10 МиБ')
             else:
                 try:
-                    run, created = stage_xls(source, file.read())
+                    template = form.cleaned_data['template']
+                    run, created = (stage_configured(source, template, file.read()) if template
+                                    else stage_xls(source, file.read()))
                     self.message_user(request, 'Файл проверен' if created else 'Этот файл уже загружен')
                     return redirect('admin:inventory_importrun_change', run.pk)
                 except ValueError as exc:
@@ -88,7 +109,8 @@ class SourceAdmin(admin.ModelAdmin):
 @admin.register(ImportRun)
 class ImportRunAdmin(admin.ModelAdmin):
     list_display = ('id', 'source', 'created_at', 'status', 'applied_at')
-    readonly_fields = ('source', 'created_at', 'content_hash', 'template_version', 'rows', 'errors', 'status', 'applied_at')
+    readonly_fields = ('source', 'created_at', 'content_hash', 'template_version', 'template',
+                       'template_fingerprint', 'template_config', 'rows', 'errors', 'status', 'applied_at')
     exclude = ('original',)
     actions = ['apply_selected']
 
@@ -111,6 +133,20 @@ class ImportRunAdmin(admin.ModelAdmin):
 
 
 admin.site.register(SourceMatch)
+admin.site.register(SourceTemplate)
+admin.site.register(Mailbox)
+admin.site.register(MailFilter)
+
+
+@admin.register(MailMessage)
+class MailMessageAdmin(admin.ModelAdmin):
+    list_display = ('mailbox', 'uid', 'created_at', 'status', 'detail', 'import_run')
+    readonly_fields = ('mailbox', 'uidvalidity', 'uid', 'created_at', 'status', 'detail', 'import_run')
+    def has_add_permission(self, request): return False
+    def has_delete_permission(self, request, obj=None): return False
+admin.site.register(ExchangeRate)
+admin.site.register(PriceRule)
+admin.site.register(PriceOverride)
 
 
 @admin.register(PriceProfile)
@@ -145,7 +181,68 @@ class CustomerOrderAdmin(admin.ModelAdmin):
     def has_delete_permission(self, request, obj=None): return False
 
 
-admin.site.register(Organisation)
+@admin.register(Organisation)
+class OrganisationAdmin(admin.ModelAdmin):
+    list_display = ('name', 'profile', 'active')
+    actions = ['new_link']
+
+    @admin.action(description='Выпустить персональную ссылку (30 дней)')
+    def new_link(self, request, queryset):
+        if queryset.count() != 1:
+            self.message_user(request, 'Выберите одну организацию', messages.ERROR)
+            return
+        from datetime import timedelta
+        from django.utils import timezone
+        org = queryset.first()
+        from django.conf import settings
+        base = getattr(settings, 'B2B_PUBLIC_URL', '')
+        if not base.startswith('https://'):
+            self.message_user(request, 'Не настроен публичный HTTPS-адрес', messages.ERROR)
+            return
+        token = issue_token(org, timezone.now() + timedelta(days=30))
+        response = TemplateResponse(request, 'admin/inventory/token.html', {
+            **self.admin_site.each_context(request), 'title': 'Персональная ссылка',
+            'url': base.rstrip('/') + reverse('token_download', args=[token]), 'opts': self.model._meta})
+        response['Cache-Control'] = 'no-store'
+        return response
+
+
+@admin.register(DownloadToken)
+class DownloadTokenAdmin(admin.ModelAdmin):
+    list_display = ('id', 'organisation', 'created_at', 'expires_at', 'revoked_at')
+    readonly_fields = ('organisation', 'digest', 'created_at', 'expires_at', 'revoked_at')
+    actions = ['revoke']
+    def has_add_permission(self, request): return False
+    def has_delete_permission(self, request, obj=None): return False
+    @admin.action(description='Отозвать ссылки')
+    def revoke(self, request, queryset):
+        from django.utils import timezone
+        queryset.filter(revoked_at__isnull=True).update(revoked_at=timezone.now())
+
+
+@admin.register(MailRecipient)
+class MailRecipientAdmin(admin.ModelAdmin):
+    list_display = ('organisation', 'email', 'mode', 'active')
+    actions = ['queue_latest']
+
+    @admin.action(description='Поставить актуальный прайс в очередь')
+    def queue_latest(self, request, queryset):
+        if not request.user.has_perm('inventory.add_delivery'):
+            raise PermissionDenied
+        from django.utils import timezone
+        now = timezone.now()
+        for recipient in queryset.select_related('organisation__profile'):
+            publication = recipient.organisation.profile.publications.order_by('-id').first()
+            if publication:
+                queue_delivery(recipient, publication, now)
+
+
+@admin.register(Delivery)
+class DeliveryAdmin(admin.ModelAdmin):
+    list_display = ('id', 'recipient', 'publication', 'scheduled_for', 'status', 'attempts', 'updated_at')
+    readonly_fields = ('recipient', 'publication', 'scheduled_for', 'status', 'attempts', 'updated_at', 'error')
+    def has_add_permission(self, request): return False
+    def has_delete_permission(self, request, obj=None): return False
 
 
 @admin.register(RegistrationRequest)

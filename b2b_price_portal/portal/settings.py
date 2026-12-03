@@ -34,3 +34,4 @@ STATIC_URL = 'static/'
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 LOGIN_URL = '/buyer/login/'
 LOGIN_REDIRECT_URL = '/buyer/'
+B2B_PUBLIC_URL = os.environ.get('B2B_PUBLIC_URL', '')

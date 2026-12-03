@@ -8,7 +8,7 @@ from django.http import Http404, HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_http_methods, require_POST
-from export import PublishedRow, customer_xlsx
+from .delivery import publication_xlsx, resolve_token
 from .models import CustomerOrder, Organisation, RegistrationRequest
 from .sales import place_order
 
@@ -72,6 +72,10 @@ def catalog(request, org_id):
 @login_required
 def download(request, org_id):
     org = buyer_org(request, org_id)
+    return download_for_org(org)
+
+
+def download_for_org(org):
     publication = latest_publication(org)
     if not publication:
         raise Http404
@@ -79,12 +83,18 @@ def download(request, org_id):
     from datetime import timedelta
     if publication.created_at < timezone.now() - timedelta(hours=org.profile.maximum_age_hours):
         return HttpResponse('Прайс устарел. Обратитесь к менеджеру.', status=409)
-    rows = [PublishedRow(x.sku, x.category, x.name, x.price, x.quantity, x.expected_date)
-            for x in publication.lines.all().iterator()]
-    response = HttpResponse(customer_xlsx(rows), content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    response = HttpResponse(publication_xlsx(publication), content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
     response['Content-Disposition'] = 'attachment; filename="price.xlsx"'
     response['X-Robots-Tag'] = 'noindex, nofollow'
     return response
+
+
+@never_cache
+def token_download(request, token):
+    org = resolve_token(token)
+    if not org:
+        raise Http404
+    return download_for_org(org)
 
 
 @never_cache

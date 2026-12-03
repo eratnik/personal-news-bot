@@ -4,6 +4,7 @@ from django.contrib.auth import views as auth_views
 from inventory import views
 
 urlpatterns = [
+    path('price/<str:token>/', views.token_download, name='token_download'),
     path('buyer/', views.buyer_index, name='buyer_index'),
     path('buyer/login/', auth_views.LoginView.as_view(template_name='inventory/login.html'), name='login'),
     path('buyer/register/', views.register, name='buyer_register'),

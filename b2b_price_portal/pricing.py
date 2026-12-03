@@ -90,8 +90,10 @@ def calculate_price(base: Decimal, rules: list[Rule], context: dict[str, str],
     candidates = [r for r in rules if r.matches(base, context)]
     if not candidates:
         raise ValueError('Нет подходящего правила цены')
-    rank = max((r.priority, len(r.filters)) for r in candidates)
-    best = [r for r in candidates if (r.priority, len(r.filters)) == rank]
+    def rank_of(rule):
+        return (rule.priority, len(rule.filters) + int(rule.lower is not None or rule.upper is not None))
+    rank = max(rank_of(r) for r in candidates)
+    best = [r for r in candidates if rank_of(r) == rank]
     if len({r.price(base) for r in best}) != 1:
         raise ValueError('Конфликт равнозначных правил цены')
     rule = min(best, key=lambda r: r.id)

@@ -36,6 +36,13 @@ class Source(models.Model):
     supplier = models.CharField('Поставщик', max_length=200)
     active = models.BooleanField('Активен', default=True)
     max_age_hours = models.PositiveIntegerField('Предельный возраст, часов', default=24)
+    priority = models.PositiveIntegerField('Приоритет (меньше — выше)', default=100)
+    url = models.URLField('Адрес HTTPS', blank=True, max_length=2048)
+    allowed_hosts = models.JSONField('Разрешённые хосты', default=list, blank=True)
+    last_successful_url_check = models.DateTimeField(null=True, blank=True)
+    url_template = models.ForeignKey('SourceTemplate', null=True, blank=True, on_delete=models.PROTECT,
+                                     related_name='+')
+    scheduled_time = models.TimeField('Ежедневная проверка', null=True, blank=True)
 
     class Meta:
         verbose_name = 'Источник'
@@ -51,6 +58,8 @@ class Offer(models.Model):
     price = models.DecimalField('Цена', max_digits=18, decimal_places=4)
     currency = models.CharField('Валюта', max_length=3, default='BYN')
     vat_included = models.BooleanField('Цена включает НДС', default=False)
+    vat_rate = models.DecimalField('Ставка НДС, доля', max_digits=6, decimal_places=4, null=True, blank=True)
+    units_per_price = models.DecimalField('Единиц в цене', max_digits=12, decimal_places=3, default=1)
     quantity = models.DecimalField('Количество', max_digits=18, decimal_places=3, null=True, blank=True)
     available = models.BooleanField('В текущем снимке', default=True)
     expected_date = models.DateField('Ориентировочная дата поступления', null=True, blank=True)
@@ -77,11 +86,39 @@ class SourceMatch(models.Model):
     def __str__(self): return f'{self.source}: {self.source_code} → {self.product}'
 
 
+class SourceTemplate(models.Model):
+    source = models.ForeignKey(Source, on_delete=models.PROTECT, related_name='templates')
+    name = models.CharField(max_length=150)
+    version = models.PositiveIntegerField()
+    file_type = models.CharField(max_length=5, choices=[('csv', 'CSV'), ('xlsx', 'XLSX')])
+    sheet = models.PositiveIntegerField(default=0)
+    first_row = models.PositiveIntegerField(default=2)
+    encoding = models.CharField(max_length=20, choices=[('utf-8-sig', 'UTF-8'), ('cp1251', 'Windows-1251')], default='utf-8-sig')
+    delimiter = models.CharField(max_length=1, default=';')
+    # Zero-based column numbers; sku, name, price and stock are required.
+    columns = models.JSONField(default=dict)
+    stock_values = models.JSONField(default=dict, blank=True)
+    range_lower_bound = models.BooleanField(default=False)
+    currency = models.CharField(max_length=3, default='BYN')
+    vat_included = models.BooleanField(default=False)
+    vat_rate = models.DecimalField(max_digits=6, decimal_places=4, null=True, blank=True)
+
+    class Meta:
+        verbose_name = 'Шаблон прайса'
+        verbose_name_plural = 'Шаблоны прайсов'
+        constraints = [models.UniqueConstraint(fields=['source', 'name', 'version'], name='source_template_version_unique')]
+
+    def __str__(self): return f'{self.source}: {self.name} v{self.version}'
+
+
 class ImportRun(models.Model):
     source = models.ForeignKey(Source, on_delete=models.PROTECT)
     created_at = models.DateTimeField(auto_now_add=True)
     content_hash = models.CharField(max_length=64)
     template_version = models.PositiveIntegerField(default=1)
+    template = models.ForeignKey(SourceTemplate, null=True, blank=True, on_delete=models.PROTECT)
+    template_fingerprint = models.CharField(max_length=64, default='own-v1')
+    template_config = models.JSONField(default=dict)
     original = models.BinaryField()
     rows = models.JSONField(default=list)
     errors = models.JSONField(default=list)
@@ -92,20 +129,66 @@ class ImportRun(models.Model):
     class Meta:
         verbose_name = 'Загрузка прайса'
         verbose_name_plural = 'Загрузки прайсов'
-        constraints = [models.UniqueConstraint(fields=['source', 'content_hash', 'template_version'],
-                                               name='source_hash_template_unique')]
+        constraints = [models.UniqueConstraint(fields=['source', 'content_hash', 'template_fingerprint'],
+                                               name='source_hash_config_unique')]
 
 
 class PriceProfile(models.Model):
     name = models.CharField('Название', max_length=200, unique=True)
     markup = models.DecimalField('Наценка, доля', max_digits=7, decimal_places=4, default=0)
     maximum_age_hours = models.PositiveIntegerField('Возраст публикации, часов', default=24)
+    strict_priority = models.BooleanField('Строгий приоритет поставщика', default=False)
+    minimum_margin = models.DecimalField('Минимальная маржа, доля', max_digits=6, decimal_places=4, default=0)
+    sale_vat = models.DecimalField('НДС продажи, доля', max_digits=6, decimal_places=4, default=0)
+    rounding_step = models.DecimalField('Шаг округления', max_digits=9, decimal_places=4, default='0.01')
 
     class Meta:
         verbose_name = 'Профиль цен'
         verbose_name_plural = 'Профили цен'
 
     def __str__(self): return self.name
+
+
+class ExchangeRate(models.Model):
+    currency = models.CharField(max_length=3)
+    date = models.DateField()
+    rate = models.DecimalField(max_digits=18, decimal_places=8)
+
+    class Meta:
+        verbose_name = 'Курс валюты к BYN'
+        verbose_name_plural = 'Курсы валют к BYN'
+        constraints = [models.UniqueConstraint(fields=['currency', 'date'], name='currency_rate_date_unique')]
+
+
+class PriceRule(models.Model):
+    profile = models.ForeignKey(PriceProfile, on_delete=models.PROTECT, related_name='rules')
+    priority = models.IntegerField(default=0)
+    source = models.ForeignKey(Source, null=True, blank=True, on_delete=models.PROTECT)
+    product = models.ForeignKey(Product, null=True, blank=True, on_delete=models.PROTECT)
+    category = models.ForeignKey(Category, null=True, blank=True, on_delete=models.PROTECT)
+    manufacturer = models.CharField(max_length=200, blank=True)
+    lower = models.DecimalField(max_digits=18, decimal_places=4, null=True, blank=True)
+    upper = models.DecimalField(max_digits=18, decimal_places=4, null=True, blank=True)
+    percent = models.DecimalField(max_digits=9, decimal_places=4, default=0)
+    addend = models.DecimalField(max_digits=18, decimal_places=4, default=0)
+    fixed = models.DecimalField(max_digits=18, decimal_places=4, null=True, blank=True)
+    active_from = models.DateTimeField(null=True, blank=True)
+    active_until = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        verbose_name = 'Правило цены'
+        verbose_name_plural = 'Правила цен'
+
+
+class PriceOverride(models.Model):
+    profile = models.ForeignKey(PriceProfile, on_delete=models.PROTECT, related_name='overrides')
+    product = models.ForeignKey(Product, on_delete=models.PROTECT)
+    price = models.DecimalField(max_digits=18, decimal_places=4)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['profile', 'product'], name='profile_product_override_unique')]
+        verbose_name = 'Индивидуальная цена товара'
+        verbose_name_plural = 'Индивидуальные цены товаров'
 
 
 class Organisation(models.Model):
@@ -132,6 +215,116 @@ class RegistrationRequest(models.Model):
         verbose_name_plural = 'Заявки на регистрацию'
 
 
+class DownloadToken(models.Model):
+    organisation = models.ForeignKey(Organisation, on_delete=models.PROTECT, related_name='download_tokens')
+    digest = models.CharField(max_length=64, unique=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField(null=True, blank=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        verbose_name = 'Ссылка на прайс'
+        verbose_name_plural = 'Ссылки на прайс'
+
+
+class MailRecipient(models.Model):
+    organisation = models.ForeignKey(Organisation, on_delete=models.PROTECT, related_name='recipients')
+    email = models.EmailField()
+    mode = models.CharField(max_length=12, choices=[('attachment', 'Вложение'), ('link', 'Ссылка')])
+    active = models.BooleanField(default=True)
+    skip_identical = models.BooleanField(default=True)
+    scheduled_time = models.TimeField(null=True, blank=True)
+
+    class Meta:
+        verbose_name = 'Получатель прайса'
+        verbose_name_plural = 'Получатели прайса'
+
+
+class Delivery(models.Model):
+    recipient = models.ForeignKey(MailRecipient, on_delete=models.PROTECT)
+    publication = models.ForeignKey('Publication', on_delete=models.PROTECT)
+    scheduled_for = models.DateTimeField()
+    status = models.CharField(max_length=20, choices=[('pending', 'Ожидает'), ('sending', 'Отправляется'),
+                              ('sent', 'Отправлено'), ('review', 'Требуется проверка'), ('failed', 'Ошибка')], default='pending')
+    attempts = models.PositiveIntegerField(default=0)
+    updated_at = models.DateTimeField(auto_now=True)
+    error = models.CharField(max_length=250, blank=True)
+
+    class Meta:
+        verbose_name = 'Доставка прайса'
+        verbose_name_plural = 'Доставка прайсов'
+        constraints = [models.UniqueConstraint(fields=['recipient', 'publication', 'scheduled_for'],
+                                               name='delivery_schedule_unique')]
+
+
+class SourceJob(models.Model):
+    source = models.ForeignKey(Source, on_delete=models.PROTECT)
+    scheduled_for = models.DateTimeField()
+    status = models.CharField(max_length=12, default='pending')
+    error = models.CharField(max_length=250, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['source', 'scheduled_for'], name='source_schedule_unique')]
+
+
+class Mailbox(models.Model):
+    name = models.CharField(max_length=150)
+    host = models.CharField(max_length=255)
+    port = models.PositiveIntegerField(default=993)
+    username = models.CharField(max_length=255)
+    password_env = models.CharField(max_length=100, help_text='Имя переменной окружения с паролем')
+    folder = models.CharField(max_length=200, default='INBOX')
+    active = models.BooleanField(default=True)
+    scheduled_time = models.TimeField(null=True, blank=True)
+
+    class Meta:
+        verbose_name = 'Почтовый ящик'
+        verbose_name_plural = 'Почтовые ящики'
+
+    def __str__(self): return self.name
+
+
+class MailFilter(models.Model):
+    mailbox = models.ForeignKey(Mailbox, on_delete=models.PROTECT, related_name='filters')
+    source = models.ForeignKey(Source, on_delete=models.PROTECT)
+    template = models.ForeignKey(SourceTemplate, null=True, blank=True, on_delete=models.PROTECT)
+    sender = models.EmailField(blank=True)
+    subject_contains = models.CharField(max_length=200, blank=True)
+    filename_contains = models.CharField(max_length=200, blank=True)
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        verbose_name = 'Правило входящей почты'
+        verbose_name_plural = 'Правила входящей почты'
+
+
+class MailMessage(models.Model):
+    mailbox = models.ForeignKey(Mailbox, on_delete=models.PROTECT)
+    uidvalidity = models.CharField(max_length=64)
+    uid = models.CharField(max_length=64)
+    created_at = models.DateTimeField(auto_now_add=True)
+    status = models.CharField(max_length=30)
+    detail = models.CharField(max_length=250, blank=True)
+    import_run = models.ForeignKey(ImportRun, null=True, blank=True, on_delete=models.PROTECT)
+
+    class Meta:
+        verbose_name = 'Журнал почты'
+        verbose_name_plural = 'Журнал почты'
+        constraints = [models.UniqueConstraint(fields=['mailbox', 'uidvalidity', 'uid'], name='mail_uid_unique')]
+
+
+class MailJob(models.Model):
+    mailbox = models.ForeignKey(Mailbox, on_delete=models.PROTECT)
+    scheduled_for = models.DateTimeField()
+    status = models.CharField(max_length=12, default='pending')
+    error = models.CharField(max_length=250, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['mailbox', 'scheduled_for'], name='mail_schedule_unique')]
+
+
 class Publication(models.Model):
     profile = models.ForeignKey(PriceProfile, on_delete=models.PROTECT, related_name='publications')
     created_at = models.DateTimeField(auto_now_add=True)
@@ -147,6 +340,9 @@ class PublicationLine(models.Model):
     product = models.ForeignKey(Product, on_delete=models.PROTECT)
     offer = models.ForeignKey(Offer, on_delete=models.PROTECT)
     offer_updated_at = models.DateTimeField()
+    purchase_base = models.DecimalField(max_digits=18, decimal_places=4, default=0)
+    exchange_rate = models.DecimalField(max_digits=18, decimal_places=8, default=1)
+    pricing_rule = models.ForeignKey(PriceRule, null=True, on_delete=models.PROTECT)
     sku = models.CharField(max_length=100)
     category = models.CharField(max_length=200, blank=True)
     name = models.CharField(max_length=500)
@@ -156,6 +352,13 @@ class PublicationLine(models.Model):
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=['publication', 'product'], name='publication_product_unique')]
+
+
+class PublicationDiagnostic(models.Model):
+    publication = models.ForeignKey(Publication, on_delete=models.PROTECT, related_name='diagnostics')
+    product = models.ForeignKey(Product, on_delete=models.PROTECT)
+    offer = models.ForeignKey(Offer, on_delete=models.PROTECT)
+    reason = models.CharField(max_length=250)
 
 
 class CustomerOrder(models.Model):

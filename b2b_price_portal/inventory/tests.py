@@ -1,10 +1,12 @@
 from django.contrib.auth import get_user_model
 from django.test import TestCase
 from django.urls import reverse
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from decimal import Decimal
-from .import_service import apply_snapshot, stage_xls
-from .models import Category, CustomerOrder, ImportRun, Offer, Organisation, PriceProfile, Product, Source, SourceMatch
+from .import_service import apply_snapshot, check_url, stage_configured, stage_xls
+from .models import Category, CustomerOrder, DownloadToken, ImportRun, Mailbox, MailFilter, MailMessage, MailRecipient, Offer, Organisation, PriceProfile, PriceRule, Product, Source, SourceMatch, SourceTemplate
+from .delivery import deliver, issue_token, queue_delivery
+from .incoming_mail import process_message
 from .sales import place_order, publish_profile
 
 
@@ -74,6 +76,41 @@ class ImportSnapshotTests(TestCase):
         self.assertTrue(old.available)
         self.assertEqual(old.price, Decimal('100'))
 
+    def test_configured_csv_and_template_version(self):
+        template = SourceTemplate.objects.create(source=self.source, name='CSV', version=1, file_type='csv',
+                    encoding='cp1251', columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3},
+                    stock_values={'есть': 'available'}, range_lower_bound=True)
+        data = 'код;имя;цена;остаток\n001;Товар;12,50;10+\n'.encode('cp1251')
+        run, created = stage_configured(self.source, template, data)
+        self.assertTrue(created)
+        self.assertEqual(run.errors, [])
+        self.assertEqual(run.rows[0]['sku'], '001')
+        self.assertEqual(run.rows[0]['stock'], '10')
+        self.assertFalse(stage_configured(self.source, template, data)[1])
+        template.range_lower_bound = False
+        template.save()
+        second, created = stage_configured(self.source, template, data)
+        self.assertTrue(created)
+        self.assertIsNone(second.rows[0]['stock'])
+
+    @patch('inventory.import_service.download_https')
+    def test_identical_url_only_refreshes_current_applied_snapshot(self, download):
+        template = SourceTemplate.objects.create(source=self.source, name='CSV', version=1, file_type='csv',
+                    columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3})
+        self.source.url = 'https://example.test/price.csv'
+        self.source.url_template = template
+        self.source.allowed_hosts = ['example.test']
+        self.source.save()
+        SourceMatch.objects.create(source=self.source, source_code='001', product=self.product)
+        download.return_value = b'code;name;price;stock\n001;test;100;2\n'
+        run, _ = check_url(self.source)
+        self.source.refresh_from_db()
+        self.assertIsNone(self.source.last_successful_url_check)
+        apply_snapshot(run.pk)
+        check_url(self.source)
+        self.source.refresh_from_db()
+        self.assertIsNotNone(self.source.last_successful_url_check)
+
 
 class PublicationOrderTests(TestCase):
     def setUp(self):
@@ -133,3 +170,116 @@ class RegistrationTests(TestCase):
         self.assertFalse(user.is_active)
         self.assertEqual(user.registrationrequest.organisation_name, 'Компания')
         self.assertFalse(self.client.login(username='newbuyer', password='long-enough-pass-123'))
+
+
+class PricingAcceptanceTests(TestCase):
+    def test_vat_availability_priority_and_margin(self):
+        product = Product.objects.create(code='001', manufacturer='A', article='001', name='Товар')
+        first = Source.objects.create(name='S1', supplier='S1', priority=0)
+        second = Source.objects.create(name='S2', supplier='S2', priority=1)
+        third = Source.objects.create(name='S3', supplier='S3', priority=2)
+        Offer.objects.create(source=first, product=product, source_code='1', price=100, quantity=3)
+        Offer.objects.create(source=second, product=product, source_code='1', price=96, quantity=0)
+        Offer.objects.create(source=third, product=product, source_code='1', price=114, quantity=2,
+                             vat_included=True, vat_rate=Decimal('.2'))
+        profile = PriceProfile.objects.create(name='Опт', markup=Decimal('.15'))
+        publication = publish_profile(profile.id)
+        self.assertEqual(publication.lines.get().purchase_base, Decimal('95'))
+        self.assertEqual(publication.lines.get().offer.source, third)
+        self.assertEqual(publication.diagnostics.count(), 2)
+        profile.strict_priority = True
+        profile.minimum_margin = Decimal('.2')
+        profile.save()
+        line = publish_profile(profile.id).lines.get()
+        self.assertEqual(line.offer.source, first)
+        self.assertEqual(line.price, Decimal('125'))
+
+    def test_rule_conflict_rolls_back_publication(self):
+        product = Product.objects.create(code='1', manufacturer='A', article='1', name='Товар')
+        source = Source.objects.create(name='S', supplier='S')
+        Offer.objects.create(source=source, product=product, source_code='1', price=100, quantity=1)
+        profile = PriceProfile.objects.create(name='Опт')
+        PriceRule.objects.create(profile=profile, priority=1, percent=Decimal('.1'))
+        PriceRule.objects.create(profile=profile, priority=1, percent=Decimal('.2'))
+        with self.assertRaisesRegex(ValueError, 'Конфликт'):
+            publish_profile(profile.pk)
+        self.assertEqual(profile.publications.count(), 0)
+
+
+class DeliveryTests(TestCase):
+    def setUp(self):
+        source = Source.objects.create(name='S', supplier='Секретный поставщик')
+        product = Product.objects.create(code='001', manufacturer='A', article='001', name='Товар')
+        Offer.objects.create(source=source, product=product, source_code='1', price=100, quantity=1)
+        self.profile = PriceProfile.objects.create(name='Опт')
+        self.org = Organisation.objects.create(name='Покупатель', profile=self.profile)
+        self.publication = publish_profile(self.profile.pk)
+
+    def test_personal_link_revocation(self):
+        from django.utils import timezone
+        token = issue_token(self.org)
+        url = reverse('token_download', args=[token])
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('no-store', response['Cache-Control'])
+        self.assertIn('noindex', response['X-Robots-Tag'])
+        DownloadToken.objects.update(revoked_at=timezone.now())
+        self.assertEqual(self.client.get(url).status_code, 404)
+
+    @patch.dict('os.environ', {'B2B_SMTP_HOST': 'smtp.example', 'B2B_SMTP_FROM': 'from@example.test'})
+    @patch('inventory.delivery.smtplib.SMTP')
+    def test_attachment_comes_from_published_rows_and_is_deduplicated(self, smtp_class):
+        from django.utils import timezone
+        from io import BytesIO
+        from openpyxl import load_workbook
+        smtp = MagicMock()
+        smtp.send_message.return_value = {}
+        smtp_class.return_value = smtp
+        recipient = MailRecipient.objects.create(organisation=self.org, email='buyer@example.test', mode='attachment')
+        scheduled = timezone.now()
+        job, created = queue_delivery(recipient, self.publication, scheduled)
+        self.assertTrue(created)
+        self.assertFalse(queue_delivery(recipient, self.publication, scheduled)[1])
+        deliver(job.pk)
+        job.refresh_from_db()
+        self.assertEqual(job.status, 'sent')
+        message = smtp.send_message.call_args.args[0]
+        attachment = next(message.iter_attachments())
+        sheet = load_workbook(BytesIO(attachment.get_payload(decode=True))).active
+        self.assertEqual(sheet['A2'].value, '001')
+        self.assertEqual(sheet['D2'].value, 100)
+        self.assertNotIn('Секретный поставщик', str(list(sheet.values)))
+        self.assertIsNone(queue_delivery(recipient, self.publication, timezone.now())[0])
+
+
+class IncomingMailTests(TestCase):
+    def setUp(self):
+        self.source = Source.objects.create(name='Прайс', supplier='Компания')
+        self.template = SourceTemplate.objects.create(source=self.source, name='CSV', version=1, file_type='csv',
+                         columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3})
+        self.mailbox = Mailbox.objects.create(name='Почта', host='imap.example.test', username='u', password_env='TEST_PASSWORD')
+        MailFilter.objects.create(mailbox=self.mailbox, source=self.source, template=self.template,
+                                  sender='supplier@example.test', subject_contains='прайс')
+
+    def message(self, attachments=1):
+        from email.message import EmailMessage
+        message = EmailMessage()
+        message['From'] = 'supplier@example.test'
+        message['Subject'] = 'Прайс поставщика'
+        for i in range(attachments):
+            message.add_attachment(b'code;name;price;stock\n001;test;100;2\n', maintype='text',
+                                   subtype='csv', filename=f'price{i}.csv')
+        return message.as_bytes()
+
+    def test_attachment_is_staged_once_without_refreshing_source(self):
+        process_message(self.mailbox, '1', '123', self.message())
+        process_message(self.mailbox, '1', '123', self.message())
+        self.assertEqual(MailMessage.objects.count(), 1)
+        self.assertEqual(MailMessage.objects.get().status, 'review')
+        self.assertIsNone(Source.objects.get(pk=self.source.pk).last_successful_url_check)
+
+    def test_multiple_attachments_are_ambiguous(self):
+        process_message(self.mailbox, '1', '123', self.message(2))
+        item = MailMessage.objects.get()
+        self.assertEqual(item.status, 'review')
+        self.assertIsNone(item.import_run)

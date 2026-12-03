@@ -5,6 +5,8 @@ from django.contrib.auth.forms import UserCreationForm
 from django import forms
 from django.contrib.auth import get_user_model
 from django.http import Http404, HttpResponse
+from django.http import FileResponse
+from django.core.exceptions import PermissionDenied
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_http_methods, require_POST
@@ -110,7 +112,10 @@ def add_to_cart(request, org_id, line_id):
     line = get_object_or_404(publication.lines, pk=line_id)
     try:
         amount = Decimal(request.POST.get('quantity', ''))
-        if not amount.is_finite() or amount <= 0 or amount > line.quantity or amount.as_tuple().exponent < -3 or line.pack_size <= 0 or amount % line.pack_size:
+        if (not amount.is_finite() or amount <= 0 or amount > Decimal('999999999999999.999') or
+                (line.quantity is not None and amount > line.quantity) or
+                (line.quantity is None and not line.allow_unquantified_order) or
+                amount.as_tuple().exponent < -3 or line.pack_size <= 0 or amount % line.pack_size):
             raise ValueError
     except (InvalidOperation, ValueError):
         return HttpResponse('Некорректное количество', status=400)
@@ -147,7 +152,9 @@ def cart_view(request, org_id):
             latest = latest_publication(org)
             replacements = {line.product_id: line for line in latest.lines.filter(product_id__in=[item[0].product_id for item in items])} if latest else {}
             if len(items) != len(cart['items']) or any(line.product_id not in replacements or
-                    (Decimal(quantity) > replacements[line.product_id].quantity or replacements[line.product_id].pack_size <= 0 or
+                    ((replacements[line.product_id].quantity is not None and Decimal(quantity) > replacements[line.product_id].quantity) or
+                     (replacements[line.product_id].quantity is None and not replacements[line.product_id].allow_unquantified_order) or
+                     replacements[line.product_id].pack_size <= 0 or
                      Decimal(quantity) % replacements[line.product_id].pack_size) for line, quantity in items):
                 error = 'Некоторые товары недоступны или их количество уменьшилось; удалите их из корзины'
             else:
@@ -190,3 +197,41 @@ def order_list(request, org_id):
     org = buyer_org(request, org_id)
     return render(request, 'inventory/order_list.html', {'org': org,
                   'orders': CustomerOrder.objects.filter(organisation=org).order_by('-id')[:200]})
+
+
+@never_cache
+@require_http_methods(['GET', 'POST'])
+def staff_backups(request):
+    import os
+    from io import StringIO
+    from pathlib import Path
+    from django.contrib import admin, messages
+    from django.core.management import call_command
+    if not request.user.is_superuser:
+        raise PermissionDenied
+    data = Path(os.environ.get('B2B_DATA_DIR', '/data'))
+    if request.method == 'POST':
+        try:
+            call_command('backup_portal', stdout=StringIO())
+            messages.success(request, 'Резервная копия создана')
+        except Exception:
+            messages.error(request, 'Не удалось создать резервную копию')
+        return redirect('staff_backups')
+    files = sorted((data / 'backups').glob('b2b-*.zip'), reverse=True) if (data / 'backups').is_dir() else []
+    return render(request, 'admin/inventory/backups.html', {**admin.site.each_context(request),
+                  'title': 'Резервные копии', 'files': [file.name for file in files]})
+
+
+@never_cache
+def staff_backup_download(request, filename):
+    import os
+    import re
+    from pathlib import Path
+    if not request.user.is_superuser:
+        raise PermissionDenied
+    if not re.fullmatch(r'b2b-\d{8}T\d{12}Z\.zip', filename):
+        raise Http404
+    path = Path(os.environ.get('B2B_DATA_DIR', '/data')) / 'backups' / filename
+    if not path.is_file():
+        raise Http404
+    return FileResponse(path.open('rb'), as_attachment=True, filename=filename, content_type='application/zip')

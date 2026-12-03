@@ -32,7 +32,7 @@ def resolve_token(value):
 
 
 def publication_xlsx(publication):
-    rows = (PublishedRow(x.sku, x.category, x.name, x.price, x.quantity, x.expected_date)
+    rows = (PublishedRow(x.sku, x.category, x.name, x.price, x.quantity, x.expected_date, x.requires_confirmation)
             for x in publication.lines.all().iterator())
     return customer_xlsx(rows, sale_vat=publication.sale_vat)
 
@@ -68,20 +68,25 @@ def deliver(delivery_id):
         sender = os.environ['B2B_SMTP_FROM']
         message = EmailMessage()
         message['From'], message['To'], message['Subject'] = sender, recipient.email, 'Оптовый прайс'
+        def link_body():
+            base = os.environ['B2B_PUBLIC_URL'].rstrip('/')
+            if urlsplit(base).scheme != 'https' or not urlsplit(base).hostname:
+                raise ValueError('Публичный адрес должен использовать HTTPS')
+            token = issue_token(org, expires_at=now + timedelta(days=org.link_ttl_days))
+            message.set_content(f'Актуальный прайс: {base}/price/{token}/')
         if recipient.mode == 'attachment':
             content = publication_xlsx(delivery.publication)
             limit = int(os.environ.get('B2B_MAX_ATTACHMENT_BYTES', '10000000'))
             if len(content) > limit:
-                raise ValueError('Вложение превышает настроенный лимит')
-            message.set_content('Во вложении опубликованный прайс.')
-            message.add_attachment(content, maintype='application',
-                                   subtype='vnd.openxmlformats-officedocument.spreadsheetml.sheet', filename='price.xlsx')
+                if recipient.oversize_policy != 'link':
+                    raise ValueError('Вложение превышает настроенный лимит')
+                link_body()
+            else:
+                message.set_content('Во вложении опубликованный прайс.')
+                message.add_attachment(content, maintype='application',
+                                       subtype='vnd.openxmlformats-officedocument.spreadsheetml.sheet', filename='price.xlsx')
         elif recipient.mode == 'link':
-            base = os.environ['B2B_PUBLIC_URL'].rstrip('/')
-            if urlsplit(base).scheme != 'https' or not urlsplit(base).hostname:
-                raise ValueError('Публичный адрес должен использовать HTTPS')
-            token = issue_token(org, expires_at=now + timedelta(days=30))
-            message.set_content(f'Актуальный прайс: {base}/price/{token}/')
+            link_body()
         else:
             raise ValueError('Неизвестный режим доставки')
         smtp = smtplib.SMTP(host, port, timeout=20)

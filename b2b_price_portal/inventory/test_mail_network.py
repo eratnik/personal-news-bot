@@ -1,0 +1,182 @@
+"""Local protocol simulations; no external mailboxes are contacted."""
+import ipaddress
+import os
+import socketserver
+import ssl
+import tempfile
+import threading
+from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
+from pathlib import Path
+from unittest.mock import patch
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
+from django.test import TransactionTestCase
+from django.utils import timezone as django_timezone
+from .delivery import deliver, queue_delivery
+from .incoming_mail import poll_mailbox
+from .models import Mailbox, MailFilter, MailMessage, MailRecipient, Offer, Organisation, PriceProfile, Product, Source, SourceMatch, SourceTemplate
+from .sales import publish_profile
+
+
+class ReusableServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+class ImapHandler(socketserver.StreamRequestHandler):
+    def handle(self):
+        self.connection = self.server.context.wrap_socket(self.connection, server_side=True)
+        self.rfile = self.connection.makefile('rb')
+        self.wfile = self.connection.makefile('wb')
+        self.wfile.write(b'* OK local IMAP ready\r\n'); self.wfile.flush()
+        while True:
+            line = self.rfile.readline()
+            if not line: break
+            self.server.commands.append(line.decode('ascii', 'replace').upper())
+            tag, _, command = line.strip().partition(b' ')
+            upper = command.upper()
+            if upper.startswith(b'CAPABILITY'):
+                reply = b'* CAPABILITY IMAP4rev1\r\n' + tag + b' OK capability\r\n'
+            elif upper.startswith(b'LOGIN'):
+                reply = tag + b' OK authenticated\r\n'
+            elif upper.startswith(b'EXAMINE'):
+                reply = b'* FLAGS (\\Seen)\r\n* 1 EXISTS\r\n* OK [UIDVALIDITY 77] valid\r\n' + tag + b' OK [READ-ONLY] selected\r\n'
+            elif upper.startswith(b'UID SEARCH'):
+                reply = b'* SEARCH 1\r\n' + tag + b' OK search\r\n'
+            elif upper.startswith(b'UID FETCH') and b'RFC822.SIZE' in upper:
+                reply = b'* 1 FETCH (UID 1 RFC822.SIZE ' + str(len(self.server.message)).encode() + b')\r\n' + tag + b' OK size\r\n'
+            elif upper.startswith(b'UID FETCH') and b'BODY.PEEK' in upper:
+                raw = self.server.message
+                reply = b'* 1 FETCH (UID 1 BODY[] {' + str(len(raw)).encode() + b'}\r\n' + raw + b')\r\n' + tag + b' OK body\r\n'
+            elif upper.startswith(b'LOGOUT'):
+                reply = b'* BYE closing\r\n' + tag + b' OK logout\r\n'
+                self.wfile.write(reply); self.wfile.flush(); break
+            else:
+                reply = tag + b' BAD unsupported\r\n'
+            self.wfile.write(reply); self.wfile.flush()
+
+
+class SmtpHandler(socketserver.StreamRequestHandler):
+    def handle(self):
+        self.wfile.write(b'220 localhost ESMTP\r\n'); self.wfile.flush()
+        while True:
+            line = self.rfile.readline()
+            if not line: break
+            command = line.upper()
+            if command.startswith(b'EHLO'):
+                self.wfile.write(b'250-localhost\r\n250-STARTTLS\r\n250 SIZE 20000000\r\n')
+            elif command.startswith(b'STARTTLS'):
+                self.wfile.write(b'220 Ready to start TLS\r\n'); self.wfile.flush()
+                self.connection = self.server.context.wrap_socket(self.connection, server_side=True)
+                self.rfile = self.connection.makefile('rb')
+                self.wfile = self.connection.makefile('wb')
+            elif command.startswith((b'MAIL FROM', b'RCPT TO')):
+                self.wfile.write(b'250 OK\r\n')
+            elif command.startswith(b'DATA'):
+                self.wfile.write(b'354 Send data\r\n'); self.wfile.flush()
+                body = []
+                while True:
+                    part = self.rfile.readline()
+                    if not part or part == b'.\r\n': break
+                    body.append(part)
+                self.server.received.append(b''.join(body))
+                if getattr(self.server, 'drop_after_data', False):
+                    return
+                self.wfile.write(b'250 Queued\r\n')
+            else:
+                self.wfile.write(b'250 OK\r\n')
+            self.wfile.flush()
+
+
+class LocalMailProtocolTests(TransactionTestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.temp = tempfile.TemporaryDirectory()
+        directory = Path(cls.temp.name)
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'localhost')])
+        now = datetime.now(timezone.utc)
+        cert = (x509.CertificateBuilder().subject_name(subject).issuer_name(issuer).public_key(key.public_key())
+                .serial_number(x509.random_serial_number()).not_valid_before(now - timedelta(days=1))
+                .not_valid_after(now + timedelta(days=1)).add_extension(x509.BasicConstraints(ca=True, path_length=None), True)
+                .add_extension(x509.SubjectAlternativeName([x509.DNSName('localhost'), x509.IPAddress(ipaddress.ip_address('127.0.0.1'))]), False)
+                .sign(key, hashes.SHA256()))
+        cls.certfile = directory / 'cert.pem'
+        keyfile = directory / 'key.pem'
+        cls.certfile.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+        keyfile.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption()))
+        cls.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        cls.context.load_cert_chain(cls.certfile, keyfile)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+        super().tearDownClass()
+
+    def server(self, handler):
+        server = ReusableServer(('127.0.0.1', 0), handler)
+        server.context = self.context
+        server.commands, server.received = [], []
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def test_imap_tls_peek_and_smtp_starttls(self):
+        source = Source.objects.create(name='S', supplier='S')
+        product = Product.objects.create(code='001', manufacturer='A', article='001', name='Товар')
+        SourceMatch.objects.create(source=source, source_code='001', product=product)
+        template = SourceTemplate.objects.create(source=source, name='CSV', version=1, file_type='csv',
+                   columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3},
+                   expected_headers={'0': 'code', '1': 'name', '2': 'price', '3': 'stock'})
+        message = EmailMessage(); message['From'] = 'supplier@example.test'; message['Subject'] = 'Price'
+        message.add_attachment(b'code;name;price;stock\n001;test;100;2\n', maintype='text', subtype='csv', filename='price.csv')
+        imap = self.server(ImapHandler)
+        imap.message = message.as_bytes()
+        mailbox = Mailbox.objects.create(name='M', host='localhost', port=imap.server_address[1], username='user', password_env='TEST_IMAP_PASSWORD')
+        MailFilter.objects.create(mailbox=mailbox, source=source, template=template, sender='supplier@example.test')
+        with patch.dict(os.environ, {'SSL_CERT_FILE': str(self.certfile), 'TEST_IMAP_PASSWORD': 'secret'}):
+            poll_mailbox(mailbox)
+            poll_mailbox(mailbox)
+        self.assertEqual(MailMessage.objects.count(), 1)
+        self.assertEqual(MailMessage.objects.get().status, 'applied')
+        self.assertTrue(any('BODY.PEEK' in line for line in imap.commands))
+        self.assertFalse(any('STORE' in line or 'EXPUNGE' in line for line in imap.commands))
+
+        profile = PriceProfile.objects.create(name='P')
+        org = Organisation.objects.create(name='O', profile=profile)
+        publication = publish_profile(profile.pk)
+        recipient = MailRecipient.objects.create(organisation=org, email='buyer@example.test', mode='attachment')
+        delivery, _ = queue_delivery(recipient, publication, django_timezone.now())
+        smtp = self.server(SmtpHandler)
+        with patch.dict(os.environ, {'SSL_CERT_FILE': str(self.certfile), 'B2B_SMTP_HOST': 'localhost',
+                                    'B2B_SMTP_PORT': str(smtp.server_address[1]), 'B2B_SMTP_FROM': 'from@example.test'}, clear=False):
+            deliver(delivery.pk)
+        delivery.refresh_from_db()
+        self.assertEqual(delivery.status, 'sent')
+        self.assertEqual(len(smtp.received), 1)
+        self.assertIn(b'filename="price.xlsx"', smtp.received[0])
+
+    def test_smtp_uncertain_result_requires_review(self):
+        source = Source.objects.create(name='S', supplier='S')
+        product = Product.objects.create(code='001', manufacturer='A', article='001', name='Товар')
+        Offer.objects.create(source=source, product=product, source_code='001', price=100, quantity=2)
+        profile = PriceProfile.objects.create(name='P')
+        org = Organisation.objects.create(name='O', profile=profile)
+        recipient = MailRecipient.objects.create(organisation=org, email='buyer@example.test', mode='attachment')
+        delivery, _ = queue_delivery(recipient, publish_profile(profile.pk), django_timezone.now())
+        smtp = self.server(SmtpHandler)
+        smtp.drop_after_data = True
+        with patch.dict(os.environ, {'SSL_CERT_FILE': str(self.certfile), 'B2B_SMTP_HOST': 'localhost',
+                                    'B2B_SMTP_PORT': str(smtp.server_address[1]), 'B2B_SMTP_FROM': 'from@example.test'}, clear=False):
+            deliver(delivery.pk)
+            with self.assertRaises(ValueError):
+                deliver(delivery.pk)
+        delivery.refresh_from_db()
+        self.assertEqual(delivery.status, 'review')
+        self.assertEqual(len(smtp.received), 1)

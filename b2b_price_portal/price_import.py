@@ -20,6 +20,20 @@ class Template:
     max_rows: int = 50_000
 
 
+def validate_own_headers(path: Path) -> bool:
+    workbook = xlrd.open_workbook(str(path), on_demand=True)
+    try:
+        sheet = workbook.sheet_by_index(0)
+        if sheet.nrows < 5 or sheet.ncols < 16:
+            return False
+        expected = {(2, 0): 'артикул', (2, 5): 'номенклатура',
+                    (2, 14): 'цены поставщика (без ндс)', (4, 15): 'остаток'}
+        return all(str(sheet.cell_value(row, column)).strip().casefold() == label
+                   for (row, column), label in expected.items())
+    finally:
+        workbook.release_resources()
+
+
 def _decimal(value, label):
     if isinstance(value, bool) or value == '':
         raise ValueError(f'{label}: пустое или недопустимое значение')
@@ -29,6 +43,15 @@ def _decimal(value, label):
         raise ValueError(f'{label}: не число') from exc
     if not result.is_finite() or result < 0:
         raise ValueError(f'{label}: недопустимое значение')
+    integer_digits, decimal_places = (15, 3) if label == 'Остаток' else (14, 4)
+    parts = result.as_tuple()
+    trailing = 0
+    for digit in reversed(parts.digits):
+        if digit:
+            break
+        trailing += 1
+    if result >= Decimal(10) ** integer_digits or (result != 0 and parts.exponent + trailing < -decimal_places):
+        raise ValueError(f'{label}: превышена допустимая точность или диапазон')
     return result
 
 

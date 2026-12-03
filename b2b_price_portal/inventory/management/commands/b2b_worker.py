@@ -1,6 +1,6 @@
 """Single worker with database-backed daily schedules, timezone Europe/Minsk."""
 import time
-from datetime import datetime
+from datetime import datetime, time as wall_time
 from zoneinfo import ZoneInfo
 from django.core.management.base import BaseCommand
 from django.db import close_old_connections, transaction
@@ -8,15 +8,27 @@ from django.utils import timezone
 from inventory.delivery import deliver, queue_delivery
 from inventory.import_service import apply_snapshot, check_url
 from inventory.incoming_mail import poll_mailbox
-from inventory.models import Delivery, Mailbox, MailJob, MailRecipient, PriceProfile, PublicationJob, Source, SourceJob
+from inventory.models import Delivery, Mailbox, MailJob, MailRecipient, MaintenanceJob, PriceProfile, PublicationJob, Source, SourceJob
 from inventory.sales import publish_profile
+from inventory.retention import prune_history
 
 MINSK = ZoneInfo('Europe/Minsk')
+
+
+def recover_interrupted():
+    SourceJob.objects.filter(status='running').update(status='pending')
+    MailJob.objects.filter(status='running').update(status='pending')
+    PublicationJob.objects.filter(status='running').update(status='review', error='Проверьте выпуск после перезапуска')
+    Delivery.objects.filter(status='sending').update(status='review', error='Отправка прервана; проверьте результат')
+    MaintenanceJob.objects.filter(status='running').update(status='pending')
 
 
 def tick(now=None):
     now = now or timezone.now()
     local = now.astimezone(MINSK)
+    maintenance_time = datetime.combine(local.date(), wall_time(3, 0), MINSK)
+    if local >= maintenance_time:
+        MaintenanceJob.objects.get_or_create(scheduled_for=maintenance_time)
     for source in Source.objects.filter(active=True, scheduled_time__isnull=False).exclude(url=''):
         target = datetime.combine(local.date(), source.scheduled_time, MINSK)
         if local >= target:
@@ -45,6 +57,8 @@ def tick(now=None):
         try:
             run, created = check_url(job.source)
             if run.status == 'review':
+                if not run.auto_safe_structure:
+                    raise ValueError('Для автоприменения настройте проверку заголовков')
                 apply_snapshot(run.pk)
             if run.status == 'error':
                 raise ValueError('Импорт требует проверки')
@@ -82,6 +96,18 @@ def tick(now=None):
     delivery = Delivery.objects.filter(status='pending', scheduled_for__lte=now).order_by('scheduled_for', 'id').first()
     if delivery:
         deliver(delivery.pk)
+    with transaction.atomic():
+        maintenance = MaintenanceJob.objects.select_for_update().filter(status='pending').order_by('scheduled_for', 'id').first()
+        if maintenance:
+            maintenance.status = 'running'
+            maintenance.save(update_fields=['status', 'updated_at'])
+    if maintenance:
+        try:
+            prune_history(now)
+        except Exception:
+            MaintenanceJob.objects.filter(pk=maintenance.pk).update(status='failed', error='Ошибка очистки истории')
+        else:
+            MaintenanceJob.objects.filter(pk=maintenance.pk).update(status='done', error='')
 
 
 class Command(BaseCommand):
@@ -97,11 +123,8 @@ class Command(BaseCommand):
         except BlockingIOError:
             raise RuntimeError('Другой обработчик уже запущен')
         # URL imports are idempotent; an interrupted SMTP send has an uncertain result.
-        SourceJob.objects.filter(status='running').update(status='pending')
-        MailJob.objects.filter(status='running').update(status='pending')
-        # If interrupted after publication, require review to avoid a duplicate release.
-        PublicationJob.objects.filter(status='running').update(status='review', error='Проверьте выпуск после перезапуска')
-        Delivery.objects.filter(status='sending').update(status='review', error='Отправка прервана; проверьте результат')
+        # URL and IMAP operations are idempotent; sending or publishing can be ambiguous.
+        recover_interrupted()
         while True:
             try:
                 tick()

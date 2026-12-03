@@ -7,7 +7,7 @@ from django.template.response import TemplateResponse
 from django.urls import path, reverse
 from django.utils.html import format_html
 from .import_service import MAX_BYTES, apply_snapshot, check_url, stage_configured, stage_xls
-from .models import Category, CustomerOrder, CustomerOrderLine, Delivery, DownloadToken, ExchangeRate, ImportRun, Mailbox, MailFilter, MailJob, MailMessage, MailRecipient, Offer, Organisation, PriceOverride, PriceProfile, PriceRule, Product, Publication, PublicationDiagnostic, PublicationJob, PublicationLine, RegistrationRequest, Source, SourceCategoryMap, SourceJob, SourceMatch, SourceTemplate
+from .models import Category, CompatibleModel, CustomerOrder, CustomerOrderLine, Delivery, DownloadToken, ExchangeRate, ImportRun, Mailbox, MailFilter, MailJob, MailMessage, MailRecipient, MaintenanceJob, OEMCode, Offer, Organisation, PriceOverride, PriceProfile, PriceRule, Product, ProductAnalog, Publication, PublicationDiagnostic, PublicationJob, PublicationLine, RegistrationRequest, Source, SourceCategoryMap, SourceJob, SourceMatch, SourceTemplate
 from .delivery import issue_token, queue_delivery
 from .sales import prepare_profile, publish_draft
 
@@ -16,12 +16,40 @@ class CategoryForm(forms.Form):
     category = forms.ModelChoiceField(label='Категория', queryset=Category.objects.all())
 
 
+class OEMInline(admin.TabularInline):
+    model = OEMCode
+    extra = 0
+
+
+class CompatibilityInline(admin.TabularInline):
+    model = CompatibleModel
+    extra = 0
+
+
+class AnalogInline(admin.TabularInline):
+    model = ProductAnalog
+    fk_name = 'product'
+    extra = 0
+    autocomplete_fields = ('analog',)
+
+
+class OfferInline(admin.TabularInline):
+    model = Offer
+    extra = 0
+    can_delete = False
+    fields = ('source', 'source_code', 'variant', 'price', 'currency', 'vat_included', 'quantity', 'stock_status', 'available', 'updated_at')
+    readonly_fields = fields
+    def has_add_permission(self, request, obj=None): return False
+    def has_change_permission(self, request, obj=None): return False
+
+
 @admin.register(Product)
 class ProductAdmin(admin.ModelAdmin):
     list_display = ('code', 'name', 'manufacturer', 'article', 'category')
     search_fields = ('code', 'name', 'article', 'manufacturer')
     list_filter = ('category', 'manufacturer')
     actions = ['assign_category']
+    inlines = [OEMInline, CompatibilityInline, AnalogInline, OfferInline]
 
     @admin.action(description='Назначить выбранным товарам категорию')
     def assign_category(self, request, queryset):
@@ -65,8 +93,19 @@ class MappingUploadForm(forms.Form):
 
 @admin.register(Source)
 class SourceAdmin(admin.ModelAdmin):
-    list_display = ('name', 'supplier', 'active', 'last_successful_url_check', 'upload_link', 'mapping_link')
+    list_display = ('name', 'supplier', 'active', 'freshness', 'last_successful_url_check', 'upload_link', 'mapping_link')
     actions = ['fetch_url']
+
+    @admin.display(description='Состояние данных')
+    def freshness(self, obj):
+        from datetime import timedelta
+        from django.utils import timezone
+        latest = obj.offers.filter(available=True).order_by('-updated_at').values_list('updated_at', flat=True).first()
+        if obj.last_successful_url_check:
+            latest = max(latest, obj.last_successful_url_check) if latest else obj.last_successful_url_check
+        if not latest:
+            return 'Нет данных'
+        return 'Актуальны' if latest >= timezone.now() - timedelta(hours=obj.max_age_hours) else 'Просрочены'
 
     @admin.action(description='Проверить URL и загрузить файл')
     def fetch_url(self, request, queryset):
@@ -172,7 +211,7 @@ class SourceAdmin(admin.ModelAdmin):
 class ImportRunAdmin(admin.ModelAdmin):
     list_display = ('id', 'source', 'created_at', 'status', 'applied_at')
     readonly_fields = ('source', 'created_at', 'content_hash', 'template_version', 'template',
-                       'template_fingerprint', 'template_config', 'preview_rows', 'errors', 'status', 'applied_at')
+                       'template_fingerprint', 'template_config', 'auto_safe_structure', 'preview_rows', 'errors', 'status', 'applied_at')
     exclude = ('original', 'rows')
     actions = ['confirm_suggested', 'apply_selected']
 
@@ -232,7 +271,13 @@ class ImportRunAdmin(admin.ModelAdmin):
             self.message_user(request, 'Снимок применён.', messages.SUCCESS)
 
 
-admin.site.register(SourceMatch)
+@admin.register(SourceMatch)
+class SourceMatchAdmin(admin.ModelAdmin):
+    list_display = ('source', 'source_code', 'product')
+    search_fields = ('source_code', 'product__code', 'product__name')
+    autocomplete_fields = ('product',)
+
+
 admin.site.register(SourceCategoryMap)
 admin.site.register(SourceTemplate)
 admin.site.register(Mailbox)
@@ -246,14 +291,23 @@ class MailMessageAdmin(admin.ModelAdmin):
     def has_add_permission(self, request): return False
     def has_delete_permission(self, request, obj=None): return False
 admin.site.register(ExchangeRate)
-admin.site.register(PriceRule)
-admin.site.register(PriceOverride)
+@admin.register(PriceRule)
+class PriceRuleAdmin(admin.ModelAdmin):
+    autocomplete_fields = ('product',)
+    list_display = ('id', 'profile', 'priority', 'source', 'supplier', 'manufacturer', 'category', 'product')
+
+
+@admin.register(PriceOverride)
+class PriceOverrideAdmin(admin.ModelAdmin):
+    autocomplete_fields = ('product',)
+    list_display = ('profile', 'product', 'price')
 
 
 @admin.register(PriceProfile)
 class ProfileAdmin(admin.ModelAdmin):
     list_display = ('name', 'markup', 'maximum_age_hours')
     actions = ['publish']
+    autocomplete_fields = ('allowed_products', 'excluded_products')
 
     @admin.action(description='Подготовить черновик выпуска')
     def publish(self, request, queryset):
@@ -269,7 +323,7 @@ class ProfileAdmin(admin.ModelAdmin):
 
 @admin.register(Publication)
 class PublicationAdmin(admin.ModelAdmin):
-    list_display = ('id', 'profile', 'created_at', 'status', 'published_at', 'preview_link')
+    list_display = ('id', 'profile', 'created_at', 'status', 'published_at', 'preview_link', 'diagnostic_link')
     readonly_fields = ('profile', 'created_at', 'status', 'published_at')
     actions = ['publish_selected']
     def has_add_permission(self, request): return False
@@ -279,6 +333,11 @@ class PublicationAdmin(admin.ModelAdmin):
     def preview_link(self, obj):
         return format_html('<a href="{}?publication__id__exact={}">Строки</a>',
                            reverse('admin:inventory_publicationline_changelist'), obj.pk)
+
+    @admin.display(description='Причины выбора')
+    def diagnostic_link(self, obj):
+        return format_html('<a href="{}?publication__id__exact={}">Диагностика</a>',
+                           reverse('admin:inventory_publicationdiagnostic_changelist'), obj.pk)
 
     @admin.action(description='Опубликовать проверенный черновик')
     def publish_selected(self, request, queryset):
@@ -296,12 +355,25 @@ class PublicationAdmin(admin.ModelAdmin):
 
 @admin.register(PublicationLine)
 class PublicationLineAdmin(admin.ModelAdmin):
-    list_display = ('publication', 'sku', 'name', 'price', 'quantity', 'purchase_base', 'offer', 'pricing_rule')
+    list_display = ('publication', 'sku', 'name', 'previous_price', 'price', 'quantity', 'purchase_base', 'exchange_rate', 'offer', 'pricing_rule')
     list_filter = ('publication',)
     search_fields = ('sku', 'name')
     def has_add_permission(self, request): return False
     def has_delete_permission(self, request, obj=None): return False
     def has_change_permission(self, request, obj=None): return False
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).select_related('publication', 'offer__source', 'pricing_rule')
+
+    @admin.display(description='Предыдущая цена')
+    def previous_price(self, obj):
+        if obj.publication.status != 'draft':
+            return '—'
+        previous = Publication.objects.filter(profile_id=obj.publication.profile_id, status='published').order_by('-published_at', '-id').first()
+        if previous is None:
+            return '—'
+        line = previous.lines.filter(product_id=obj.product_id).only('price').first()
+        return line.price if line else 'Новый товар'
 
 
 @admin.register(PublicationDiagnostic)
@@ -323,6 +395,7 @@ class JobAdmin(admin.ModelAdmin):
 admin.site.register(SourceJob, JobAdmin)
 admin.site.register(MailJob, JobAdmin)
 admin.site.register(PublicationJob, JobAdmin)
+admin.site.register(MaintenanceJob, JobAdmin)
 
 
 class OrderLineInline(admin.TabularInline):
@@ -377,7 +450,7 @@ class OrganisationAdmin(admin.ModelAdmin):
     list_display = ('name', 'profile', 'active')
     actions = ['new_link']
 
-    @admin.action(description='Выпустить персональную ссылку (30 дней)')
+    @admin.action(description='Выпустить персональную ссылку')
     def new_link(self, request, queryset):
         if not request.user.has_perm('inventory.add_downloadtoken'):
             raise PermissionDenied
@@ -392,7 +465,7 @@ class OrganisationAdmin(admin.ModelAdmin):
         if not base.startswith('https://'):
             self.message_user(request, 'Не настроен публичный HTTPS-адрес', messages.ERROR)
             return
-        token = issue_token(org, timezone.now() + timedelta(days=30))
+        token = issue_token(org, timezone.now() + timedelta(days=org.link_ttl_days))
         response = TemplateResponse(request, 'admin/inventory/token.html', {
             **self.admin_site.each_context(request), 'title': 'Персональная ссылка',
             'url': base.rstrip('/') + reverse('token_download', args=[token]), 'opts': self.model._meta})
@@ -463,3 +536,4 @@ class RegistrationAdmin(admin.ModelAdmin):
                 item.save(update_fields=['reviewed_at'])
 admin.site.site_header = 'B2B-портал — разработка'
 admin.site.site_title = 'B2B-портал'
+admin.site.index_template = 'admin/b2b_index.html'

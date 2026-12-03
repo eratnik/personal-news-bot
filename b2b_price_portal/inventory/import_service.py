@@ -5,11 +5,12 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 import json
+import uuid
 from django.db import transaction
 from django.utils import timezone
-from price_import import parse_xls
+from price_import import parse_xls, validate_own_headers
 from .models import ImportRun, Offer, Product, Source, SourceCategoryMap, SourceMatch
-from .normalize import parse_configured
+from .normalize import parse_configured, validate_headers
 from .fetch import download_https
 
 MAX_BYTES = 10 * 1024 * 1024
@@ -29,10 +30,14 @@ def stage_xls(source, content):
             temp.write(content)
             name = temp.name
         try:
+            valid_headers = validate_own_headers(Path(name))
             rows, errors, _ = parse_xls(Path(name))
+            if not valid_headers:
+                errors.append({'error': 'Изменились обязательные заголовки собственного XLS'})
         finally:
             Path(name).unlink(missing_ok=True)
     except Exception:
+        valid_headers = False
         rows, errors = [], [{'error': 'Не удалось прочитать файл как XLS'}]
     counts = Counter(row['sku'] for row in rows)
     for row in rows:
@@ -44,6 +49,7 @@ def stage_xls(source, content):
     run, created = ImportRun.objects.get_or_create(
         source=source, content_hash=digest, template_fingerprint='own-v1',
         defaults={'original': content, 'rows': rows, 'errors': errors,
+                  'auto_safe_structure': valid_headers,
                   'status': 'error' if errors else 'review'})
     return run, created
 
@@ -53,11 +59,12 @@ def stage_configured(source, template, content):
         raise ValueError('Шаблон принадлежит другому источнику')
     if not content or len(content) > MAX_BYTES:
         raise ValueError('Размер файла должен быть от 1 байта до 10 МиБ')
-    config = {name: getattr(template, name) for name in ('id', 'version', 'file_type', 'sheet', 'first_row',
+    config = {name: getattr(template, name) for name in ('id', 'version', 'file_type', 'sheet', 'first_row', 'header_row', 'expected_headers',
               'encoding', 'delimiter', 'columns', 'stock_values', 'range_lower_bound', 'currency',
-              'vat_included', 'vat_rate', 'default_manufacturer', 'mode', 'delete_values')}
+              'vat_included', 'vat_rate', 'units_per_price', 'default_manufacturer', 'mode', 'delete_values', 'price_variants')}
     if config['vat_rate'] is not None:
-        config['vat_rate'] = str(config['vat_rate'])
+        config['vat_rate'] = format(Decimal(str(config['vat_rate'])).normalize(), 'f')
+    config['units_per_price'] = format(Decimal(str(config['units_per_price'])).normalize(), 'f')
     fingerprint = sha256(json.dumps(config, sort_keys=True, default=str, ensure_ascii=False).encode()).hexdigest()
     digest = sha256(content).hexdigest()
     previous = ImportRun.objects.filter(source=source, content_hash=digest,
@@ -65,12 +72,15 @@ def stage_configured(source, template, content):
     if previous:
         return previous, False
     try:
+        valid_headers = validate_headers(content, template)
         rows, errors = parse_configured(content, template)
-    except Exception:
-        rows, errors = [], [{'error': 'Не удалось прочитать файл по выбранному шаблону'}]
+    except Exception as exc:
+        valid_headers = False
+        rows, errors = [], [{'error': str(exc) if isinstance(exc, ValueError) else 'Не удалось прочитать файл по выбранному шаблону'}]
     return ImportRun.objects.get_or_create(source=source, content_hash=digest, template_fingerprint=fingerprint,
              defaults={'template': template, 'template_version': template.version, 'original': content,
                        'template_config': config, 'is_delta': template.mode == 'delta', 'rows': rows, 'errors': errors,
+                       'auto_safe_structure': valid_headers,
                        'status': 'error' if errors else 'review'})
 
 
@@ -108,6 +118,15 @@ def apply_snapshot(run_id):
             possible = list(Product.objects.filter(manufacturer_norm=row['manufacturer'].strip().casefold(),
                             article_norm=row['article'].strip().casefold())[:2])
             product = possible[0] if len(possible) == 1 else None
+            if len(possible) > 1:
+                raise ValueError(f"Неоднозначные производитель и артикул, строка {row['source_row']}")
+        if product is None and run.source.trusted_auto_create and row.get('manufacturer') and row.get('article'):
+            if row.get('gtin') and Product.objects.filter(gtin=row['gtin']).exists():
+                raise ValueError(f"Конфликт GTIN, строка {row['source_row']}")
+            product = Product.objects.create(code='AUTO-' + uuid.uuid4().hex, manufacturer=row['manufacturer'],
+                       article=row['article'], name=row['name'], gtin=row.get('gtin', ''))
+            SourceMatch.objects.create(source=run.source, source_code=row['sku'], product=product)
+            matches[row['sku']] = product
         if product is not None and row.get('gtin') and product.gtin and row['gtin'] != product.gtin:
             raise ValueError(f"Конфликт GTIN, строка {row['source_row']}")
         if product is not None and row.get('gtin') and Product.objects.filter(gtin=row['gtin']).exclude(pk=product.pk).exists():
@@ -118,15 +137,15 @@ def apply_snapshot(run_id):
             mappings[row['sku']] = product.pk
     if missing:
         raise ValueError(f'Нет подтверждённых соответствий: {len(missing)}')
-    codes = [row['sku'] for row in run.rows]
+    codes = [(row['sku'], row.get('variant', '')) for row in run.rows]
     if len(codes) != len(set(codes)):
         raise ValueError('Обнаружены повторяющиеся коды')
-    existing = {o.source_code: o for o in Offer.objects.filter(source_id=run.source_id, available=True)}
+    existing = {(o.source_code, o.variant): o for o in Offer.objects.filter(source_id=run.source_id, available=True)}
     change_count = len(deletes) if run.is_delta else abs(len(run.rows) - len(existing))
     if existing and Decimal(change_count) / Decimal(len(existing)) > run.source.row_change_limit:
         raise ValueError('Число строк изменилось сверх порога; требуется разбор')
     for row in updates:
-        old = existing.get(row['sku'])
+        old = existing.get((row['sku'], row.get('variant', '')))
         if old is not None:
             if old.currency != row.get('currency', 'BYN') or old.vat_included != row.get('vat_included', False):
                 raise ValueError('Предыдущая цена несовместима с шаблоном')
@@ -153,17 +172,19 @@ def apply_snapshot(run_id):
             Offer.objects.filter(source_id=run.source_id, source_code__in=deletes[start:start + 500]).update(available=False)
     else:
         Offer.objects.filter(source_id=run.source_id).update(available=False)
-    pending = [Offer(source_id=run.source_id, source_code=row['sku'], product_id=mappings[row['sku']],
+    pending = [Offer(source_id=run.source_id, source_code=row['sku'], variant=row.get('variant', ''), product_id=mappings[row['sku']],
                     price=Decimal(row['purchase_price']),
                     quantity=None if row['stock'] is None else Decimal(row['stock']),
                     currency=row.get('currency', 'BYN'), vat_included=row.get('vat_included', False),
                     stock_status=row.get('stock_status', 'unknown' if row['stock'] is None else 'quantity'),
                     vat_rate=row.get('vat_rate'), pack_size=Decimal(row.get('pack_size', '1')),
+                    units_per_price=Decimal(row.get('units_per_price', '1')), rrp=row.get('rrp'),
                     expected_date=row.get('expected_date'), available=True) for row in updates]
     Offer.objects.bulk_create(pending, batch_size=500, update_conflicts=True,
-                              unique_fields=['source', 'source_code'],
+                              unique_fields=['source', 'source_code', 'variant'],
                               update_fields=['product', 'price', 'quantity', 'currency', 'vat_included',
-                                             'vat_rate', 'stock_status', 'pack_size', 'expected_date', 'available', 'updated_at'])
+                                             'vat_rate', 'stock_status', 'pack_size', 'units_per_price', 'rrp',
+                                             'expected_date', 'available', 'updated_at'])
     run.status = 'applied'
     run.applied_at = timezone.now()
     run.save(update_fields=['status', 'applied_at'])

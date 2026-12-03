@@ -24,11 +24,13 @@ options:
   admin_username: "admin"
   admin_password: ""
   imap_password: ""
+  imap_secrets: []
   smtp_host: ""
   smtp_port: 587
   smtp_username: ""
   smtp_password: ""
   smtp_from: ""
+  restore_backup_filename: ""
 schema:
   public_url: str
   ha_url: str
@@ -36,8 +38,12 @@ schema:
   admin_username: str
   admin_password: password
   imap_password: password
+  imap_secrets:
+    - name: str
+      password: password
   smtp_host: str
   smtp_port: port
   smtp_username: str
   smtp_password: password
   smtp_from: str
+  restore_backup_filename: str

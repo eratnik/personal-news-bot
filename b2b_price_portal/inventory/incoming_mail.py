@@ -53,7 +53,7 @@ def process_message(mailbox, uidvalidity, uid, raw):
             run, _ = stage_configured(rule.source, rule.template, content)
         else:
             run, _ = stage_xls(rule.source, content)
-        if run.status == 'review':
+        if run.status == 'review' and run.auto_safe_structure:
             try:
                 apply_snapshot(run.pk)
                 run.refresh_from_db()

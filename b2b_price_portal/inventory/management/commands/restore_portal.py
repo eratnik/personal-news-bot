@@ -1,5 +1,6 @@
 """Offline-only restore of a backup created by backup_portal."""
 import os
+import json
 import sqlite3
 import tempfile
 import zipfile
@@ -23,8 +24,20 @@ class Command(BaseCommand):
             import fcntl
         except ImportError:
             fcntl = None
-        lock = (data / 'app.lock').open('a')
-        if fcntl is not None:
+        inherited = os.environ.get('B2B_RESTORE_LOCK_FD')
+        lock = None
+        if inherited is not None and fcntl is not None:
+            try:
+                lock_fd = int(inherited)
+                inherited_stat, path_stat = os.fstat(lock_fd), (data / 'app.lock').stat()
+                if (inherited_stat.st_dev, inherited_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino):
+                    raise ValueError
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except (OSError, ValueError):
+                raise CommandError('Не удалось проверить блокировку приложения')
+        else:
+            lock = (data / 'app.lock').open('a')
+        if fcntl is not None and lock is not None:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -43,6 +56,15 @@ class Command(BaseCommand):
                 raise CommandError('Некорректный архив')
             if len(names) != len(set(names)) or sum(item.file_size for item in archive.infolist()) > 10 * 1024**3:
                 raise CommandError('Некорректный размер или содержимое архива')
+            for name in ('django-secret', 'options.json'):
+                if name in names and archive.getinfo(name).file_size > 1024 * 1024:
+                    raise CommandError('Слишком большой файл конфигурации')
+            if 'options.json' in names:
+                try:
+                    if not isinstance(json.loads(archive.read('options.json')), dict):
+                        raise ValueError
+                except (ValueError, UnicodeError) as exc:
+                    raise CommandError('Некорректная конфигурация в архиве') from exc
             with tempfile.TemporaryDirectory(dir=data) as tmp:
                 snapshot = Path(tmp) / 'portal.sqlite3'
                 with archive.open('portal.sqlite3') as src, snapshot.open('wb') as dst:

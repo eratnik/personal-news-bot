@@ -63,3 +63,46 @@ class BootstrapTests(unittest.TestCase):
             with closing(sqlite3.connect(db)) as connection:
                 self.assertEqual(connection.execute('SELECT value, original FROM data').fetchone(), ('before', b'price-contents'))
             self.assertEqual((data / 'django-secret').read_text(), 'original-secret')
+
+    def test_backup_restores_profiles_matches_orders_publications_and_queue(self):
+        root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory)
+            db = data / 'portal.sqlite3'
+            env = dict(os.environ, B2B_DB_PATH=str(db), B2B_DATA_DIR=str(data), B2B_OFFLINE_RESTORE='1')
+            def manage(*args):
+                return subprocess.run([sys.executable, 'manage.py', *args], cwd=root, env=env,
+                                      check=True, capture_output=True, text=True)
+            manage('migrate', '--noinput')
+            setup = '''
+from decimal import Decimal
+from django.utils import timezone
+from inventory.models import *
+from inventory.sales import publish_profile, place_order
+s=Source.objects.create(name="S",supplier="S")
+p=Product.objects.create(code="001",manufacturer="A",article="001",name="P")
+SourceMatch.objects.create(source=s,source_code="001",product=p)
+Offer.objects.create(source=s,product=p,source_code="001",price=100,quantity=2)
+profile=PriceProfile.objects.create(name="P")
+org=Organisation.objects.create(name="O",profile=profile)
+publication=publish_profile(profile.pk)
+place_order(org,publication.pk,"key","address","contact","",{publication.lines.get().pk:Decimal("1")})
+ImportRun.objects.create(source=s,content_hash="a"*64,original=b"original-file",status="applied")
+recipient=MailRecipient.objects.create(organisation=org,email="buyer@example.test",mode="attachment")
+Delivery.objects.create(recipient=recipient,publication=publication,scheduled_for=timezone.now())
+'''
+            manage('shell', '-c', setup)
+            manage('backup_portal')
+            archive = next((data / 'backups').glob('*.zip'))
+            db.unlink()
+            manage('restore_portal', archive.name)
+            verify = '''
+from inventory.models import *
+assert PriceProfile.objects.count()==1
+assert SourceMatch.objects.count()==1
+assert CustomerOrder.objects.count()==1
+assert Publication.objects.filter(status="published").count()==1
+assert bytes(ImportRun.objects.get().original)==b"original-file"
+assert Delivery.objects.filter(status="pending").count()==1
+'''
+            manage('shell', '-c', verify)

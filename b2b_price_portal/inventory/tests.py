@@ -4,7 +4,7 @@ from django.urls import reverse
 from unittest.mock import MagicMock, patch
 from decimal import Decimal
 from .import_service import apply_snapshot, check_url, stage_configured, stage_xls
-from .models import Category, CustomerOrder, DownloadToken, ImportRun, Mailbox, MailFilter, MailMessage, MailRecipient, Offer, Organisation, PriceProfile, PriceRule, Product, Source, SourceMatch, SourceTemplate
+from .models import Category, CustomerOrder, Delivery, DownloadToken, ImportRun, Mailbox, MailFilter, MailJob, MailMessage, MailRecipient, Offer, Organisation, PriceOverride, PriceProfile, PriceRule, Product, Publication, PublicationJob, Source, SourceJob, SourceMatch, SourceTemplate
 from .delivery import deliver, issue_token, queue_delivery
 from .incoming_mail import process_message
 from .sales import place_order, prepare_profile, publish_draft, publish_profile
@@ -33,6 +33,9 @@ class StaffCatalogueTests(TestCase):
 
 class ImportSnapshotTests(TestCase):
     def setUp(self):
+        validator = patch('inventory.import_service.validate_own_headers', return_value=True)
+        validator.start()
+        self.addCleanup(validator.stop)
         self.source = Source.objects.create(name='Свой прайс', supplier='Компания')
         self.product = Product.objects.create(code='001', manufacturer='A', article='001', name='Товар')
         self.old = Product.objects.create(code='002', manufacturer='A', article='002', name='Другой')
@@ -93,6 +96,21 @@ class ImportSnapshotTests(TestCase):
         self.assertTrue(created)
         self.assertIsNone(second.rows[0]['stock'])
 
+    def test_header_change_blocks_staging_and_incomplete_guard_blocks_auto(self):
+        template = SourceTemplate.objects.create(source=self.source, name='CSV', version=1, file_type='csv',
+                    columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3},
+                    expected_headers={'0': 'code', '1': 'name', '2': 'price', '3': 'stock'})
+        data = b'code;name;price;stock\n001;test;100;2\n'
+        good, _ = stage_configured(self.source, template, data)
+        self.assertTrue(good.auto_safe_structure)
+        bad, _ = stage_configured(self.source, template, data.replace(b'price', b'changed'))
+        self.assertEqual(bad.status, 'error')
+        self.assertTrue(Offer.objects.get(source_code='002').available)
+        template.expected_headers = {'0': 'code'}
+        template.save()
+        incomplete, _ = stage_configured(self.source, template, data)
+        self.assertFalse(incomplete.auto_safe_structure)
+
     @patch('inventory.import_service.download_https')
     def test_identical_url_only_refreshes_current_applied_snapshot(self, download):
         template = SourceTemplate.objects.create(source=self.source, name='CSV', version=1, file_type='csv',
@@ -138,6 +156,35 @@ class ImportSnapshotTests(TestCase):
         apply_snapshot(run.pk)
         self.assertFalse(Offer.objects.get(source_code='002').available)
         self.assertTrue(Offer.objects.get(source_code='001').available)
+
+    def test_multiple_price_columns_choose_cheapest_available_variant(self):
+        SourceMatch.objects.create(source=self.source, source_code='001', product=self.product)
+        self.source.row_change_limit = Decimal('1')
+        self.source.save()
+        template = SourceTemplate.objects.create(source=self.source, name='Варианты', version=1, file_type='csv',
+                    columns={'sku': 0, 'name': 1}, price_variants=[{'name': 'A', 'price': 2, 'stock': 3},
+                                                                  {'name': 'B', 'price': 4, 'stock': 5}])
+        data = b'code;name;price1;stock1;price2;stock2\n001;test;90;0;100;3\n'
+        run, _ = stage_configured(self.source, template, data)
+        self.assertEqual(run.errors, [])
+        apply_snapshot(run.pk)
+        profile = PriceProfile.objects.create(name='Профиль')
+        profile.allowed_sources.add(self.source)
+        line = publish_profile(profile.pk).lines.get()
+        self.assertEqual(line.offer.variant, 'B')
+        self.assertEqual(line.purchase_base, Decimal('100'))
+
+    def test_trusted_source_can_create_new_card_only_when_enabled(self):
+        template = SourceTemplate.objects.create(source=self.source, name='CSV', version=1, file_type='csv',
+                   default_manufacturer='BRAND', columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3})
+        run, _ = stage_configured(self.source, template, b'code;name;price;stock\n00123;new;100;1\n')
+        with self.assertRaisesRegex(ValueError, 'соответствий'):
+            apply_snapshot(run.pk)
+        self.source.trusted_auto_create = True
+        self.source.save()
+        apply_snapshot(run.pk)
+        created = SourceMatch.objects.get(source=self.source, source_code='00123').product
+        self.assertEqual(created.article, '00123')
 
 
 class PublicationOrderTests(TestCase):
@@ -242,7 +289,71 @@ class RegistrationTests(TestCase):
     def test_public_urls_do_not_expose_admin(self):
         self.assertEqual(self.client.get('/admin/').status_code, 404)
         self.assertEqual(self.client.get('/').status_code, 404)
+        self.assertEqual(self.client.get('/backup/').status_code, 404)
         self.assertEqual(self.client.get('/buyer/login/').status_code, 200)
+
+    def test_backup_page_restricted_to_superuser(self):
+        staff = get_user_model().objects.create_user('employee', password='test-password', is_staff=True)
+        self.client.force_login(staff)
+        self.assertEqual(self.client.get(reverse('staff_backups')).status_code, 403)
+        self.client.force_login(get_user_model().objects.create_superuser('admin2', password='test-password'))
+        self.assertEqual(self.client.get(reverse('staff_backups')).status_code, 200)
+
+
+class WorkerRecoveryTests(TestCase):
+    def test_interrupted_jobs_resume_or_require_review(self):
+        from django.utils import timezone
+        from inventory.management.commands.b2b_worker import recover_interrupted, tick
+        now = timezone.now()
+        source = Source.objects.create(name='S', supplier='S')
+        source_job = SourceJob.objects.create(source=source, scheduled_for=now, status='running')
+        mailbox = Mailbox.objects.create(name='M', host='imap.example.test', username='u', password_env='P')
+        mail_job = MailJob.objects.create(mailbox=mailbox, scheduled_for=now, status='running')
+        profile = PriceProfile.objects.create(name='P')
+        publication_job = PublicationJob.objects.create(profile=profile, scheduled_for=now, status='running')
+        product = Product.objects.create(code='P', manufacturer='A', article='P', name='P')
+        Offer.objects.create(source=source, product=product, source_code='P', price=100, quantity=1)
+        publication = publish_profile(profile.pk)
+        org = Organisation.objects.create(name='O', profile=profile)
+        recipient = MailRecipient.objects.create(organisation=org, email='buyer@example.test', mode='attachment')
+        delivery = Delivery.objects.create(recipient=recipient, publication=publication, scheduled_for=now, status='sending')
+        recover_interrupted()
+        source_job.refresh_from_db(); mail_job.refresh_from_db(); publication_job.refresh_from_db(); delivery.refresh_from_db()
+        self.assertEqual((source_job.status, mail_job.status), ('pending', 'pending'))
+        self.assertEqual((publication_job.status, delivery.status), ('review', 'review'))
+        fake_run = MagicMock(status='applied')
+        with patch('inventory.management.commands.b2b_worker.check_url', return_value=(fake_run, False)), \
+             patch('inventory.management.commands.b2b_worker.poll_mailbox', return_value=0):
+            tick(now)
+        source_job.refresh_from_db(); mail_job.refresh_from_db()
+        self.assertEqual((source_job.status, mail_job.status), ('done', 'done'))
+
+
+class RetentionTests(TestCase):
+    def test_retention_preserves_current_snapshot_and_orders(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from .retention import prune_history
+        now = timezone.now()
+        source = Source.objects.create(name='S', supplier='S', retention_days=1)
+        product = Product.objects.create(code='P', manufacturer='A', article='P', name='P')
+        Offer.objects.create(source=source, product=product, source_code='P', price=100, quantity=1)
+        old_run = ImportRun.objects.create(source=source, content_hash='a'*64, original=b'old', status='applied', applied_at=now-timedelta(days=5))
+        baseline = ImportRun.objects.create(source=source, content_hash='b'*64, original=b'new', status='applied', applied_at=now-timedelta(days=2))
+        ImportRun.objects.filter(pk__in=[old_run.pk, baseline.pk]).update(created_at=now-timedelta(days=5))
+        profile = PriceProfile.objects.create(name='P', retention_days=1)
+        org = Organisation.objects.create(name='O', profile=profile)
+        with_order = publish_profile(profile.pk)
+        place_order(org, with_order.pk, 'key', 'Address', 'Contact', '', {with_order.lines.get().pk: Decimal('1')})
+        unused = publish_profile(profile.pk)
+        current = publish_profile(profile.pk)
+        Publication.objects.filter(pk__in=[with_order.pk, unused.pk]).update(published_at=now-timedelta(days=5))
+        runs, publications = prune_history(now)
+        self.assertEqual((runs, publications), (1, 1))
+        self.assertFalse(ImportRun.objects.filter(pk=old_run.pk).exists())
+        self.assertTrue(ImportRun.objects.filter(pk=baseline.pk).exists())
+        self.assertTrue(Publication.objects.filter(pk__in=[with_order.pk, current.pk]).count() == 2)
+        self.assertEqual(CustomerOrder.objects.count(), 1)
 
 
 class PricingAcceptanceTests(TestCase):
@@ -292,6 +403,57 @@ class PricingAcceptanceTests(TestCase):
         self.assertEqual(line.price, Decimal('180'))
         self.assertEqual(line.offer.source, purchase)
 
+    def test_product_override_does_not_depend_on_unused_sale_source(self):
+        product = Product.objects.create(code='1', manufacturer='A', article='1', name='Товар')
+        source = Source.objects.create(name='Закупка', supplier='S')
+        sale = Source.objects.create(name='Продажа', supplier='S', price_purpose='sale')
+        Offer.objects.create(source=source, product=product, source_code='1', price=100, quantity=1)
+        profile = PriceProfile.objects.create(name='Опт')
+        PriceRule.objects.create(profile=profile, priority=1, sale_source=sale)
+        PriceOverride.objects.create(profile=profile, product=product, price=150)
+        self.assertEqual(publish_profile(profile.pk).lines.get().price, Decimal('150'))
+
+    def test_unquantified_stock_requires_explicit_show_and_order_policy(self):
+        product = Product.objects.create(code='1', manufacturer='A', article='1', name='Товар')
+        source = Source.objects.create(name='S', supplier='S')
+        Offer.objects.create(source=source, product=product, source_code='1', price=100, quantity=None,
+                             stock_status='available')
+        profile = PriceProfile.objects.create(name='Опт')
+        with self.assertRaisesRegex(ValueError, 'Нет допустимых'):
+            publish_profile(profile.pk)
+        profile.show_unquantified_available = True
+        profile.save()
+        publication = publish_profile(profile.pk)
+        line = publication.lines.get()
+        self.assertIsNone(line.quantity)
+        self.assertTrue(line.requires_confirmation)
+        org = Organisation.objects.create(name='Покупатель', profile=profile)
+        with self.assertRaisesRegex(ValueError, 'количество'):
+            place_order(org, publication.pk, 'key', 'Адрес', 'Контакт', '', {line.pk: Decimal('1')})
+        profile.allow_unquantified_order = True
+        profile.save()
+        updated = publish_profile(profile.pk)
+        order = place_order(org, updated.pk, 'new-key', 'Адрес', 'Контакт', '', {updated.lines.get().pk: Decimal('1')})
+        self.assertEqual(order.total, Decimal('100'))
+
+    def test_expired_source_is_excluded_and_price_band_lower_boundary_is_inclusive(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        product = Product.objects.create(code='1', manufacturer='A', article='1', name='Товар')
+        stale = Source.objects.create(name='Старый', supplier='S', max_age_hours=1)
+        fresh = Source.objects.create(name='Свежий', supplier='S', max_age_hours=24)
+        old_offer = Offer.objects.create(source=stale, product=product, source_code='1', price=50, quantity=1)
+        Offer.objects.filter(pk=old_offer.pk).update(updated_at=timezone.now() - timedelta(hours=2))
+        Offer.objects.create(source=fresh, product=product, source_code='1', price=100, quantity=1)
+        profile = PriceProfile.objects.create(name='Опт')
+        PriceRule.objects.create(profile=profile, upper=Decimal('100'), percent=Decimal('.1'))
+        PriceRule.objects.create(profile=profile, lower=Decimal('100'), percent=Decimal('.15'))
+        publication = publish_profile(profile.pk)
+        line = publication.lines.get()
+        self.assertEqual(line.price, Decimal('115'))
+        self.assertEqual(line.offer.source, fresh)
+        self.assertIn('просрочен', publication.diagnostics.get(offer=old_offer).reason)
+
 
 class DeliveryTests(TestCase):
     def setUp(self):
@@ -337,6 +499,40 @@ class DeliveryTests(TestCase):
         self.assertEqual(sheet['D2'].value, 100)
         self.assertNotIn('Секретный поставщик', str(list(sheet.values)))
         self.assertIsNone(queue_delivery(recipient, self.publication, timezone.now())[0])
+
+    @patch.dict('os.environ', {'B2B_SMTP_HOST': 'smtp.example', 'B2B_SMTP_FROM': 'from@example.test'})
+    @patch('inventory.delivery.smtplib.SMTP')
+    def test_two_customers_see_own_prices_and_identical_delivery_contents(self, smtp_class):
+        from django.utils import timezone
+        from io import BytesIO
+        from openpyxl import load_workbook
+        smtp = MagicMock()
+        smtp.send_message.return_value = {}
+        smtp_class.return_value = smtp
+        profile_b = PriceProfile.objects.create(name='Другой профиль', markup=Decimal('.25'))
+        org_b = Organisation.objects.create(name='Другой покупатель', profile=profile_b)
+        publish_profile(profile_b.pk)
+        user_a = get_user_model().objects.create_user('buyer-a', password='test-password')
+        user_b = get_user_model().objects.create_user('buyer-b', password='test-password')
+        self.org.users.add(user_a)
+        org_b.users.add(user_b)
+        self.client.force_login(user_a)
+        self.assertEqual(self.client.get(reverse('buyer_catalog', args=[org_b.pk])).status_code, 404)
+        a = self.client.get(reverse('buyer_download', args=[self.org.pk])).content
+        link = self.client.get(reverse('token_download', args=[issue_token(self.org)])).content
+        self.client.force_login(user_b)
+        b = self.client.get(reverse('buyer_download', args=[org_b.pk])).content
+        recipient = MailRecipient.objects.create(organisation=self.org, email='buyer@example.test', mode='attachment')
+        job, _ = queue_delivery(recipient, self.publication, timezone.now())
+        deliver(job.pk)
+        sent = next(smtp.send_message.call_args.args[0].iter_attachments()).get_payload(decode=True)
+        def contents(data):
+            return list(load_workbook(BytesIO(data), data_only=True).active.values)
+        self.assertEqual(contents(a), contents(link))
+        self.assertEqual(contents(a), contents(sent))
+        self.assertEqual(contents(a)[1][3], 100)
+        self.assertEqual(contents(b)[1][3], 125)
+        self.assertNotIn('Секретный поставщик', str(contents(sent)))
 
 
 class IncomingMailTests(TestCase):

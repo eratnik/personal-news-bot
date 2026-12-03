@@ -2,6 +2,7 @@
 import ipaddress
 import json
 import os
+import re
 import secrets
 import signal
 import sqlite3
@@ -30,6 +31,11 @@ def environment(options):
         env['B2B_' + key.upper()] = str(options.get(key, ''))
     env['B2B_SMTP_USER'] = options.get('smtp_username', '')
     env['B2B_IMAP_PASSWORD'] = options.get('imap_password', '')
+    for entry in options.get('imap_secrets', []):
+        name = entry.get('name', '')
+        if not re.fullmatch(r'[A-Z0-9_]{1,32}', name):
+            raise ValueError('Имя секрета IMAP должно содержать A–Z, цифры и подчёркивание')
+        env['B2B_IMAP_' + name] = entry.get('password', '')
     secret = DATA / 'django-secret'
     if not secret.exists():
         fd = os.open(secret, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -102,6 +108,17 @@ def main():
         raise RuntimeError('Приложение уже запущено')
     options = json.loads((DATA / 'options.json').read_text())
     env = environment(options)
+    restore_name = options.get('restore_backup_filename', '').strip()
+    marker = DATA / 'last-restored-backup'
+    if not restore_name:
+        marker.unlink(missing_ok=True)
+    elif not marker.exists() or marker.read_text() != restore_name:
+        restore_env = dict(env, B2B_OFFLINE_RESTORE='1', B2B_RESTORE_LOCK_FD=str(app_lock.fileno()))
+        subprocess.run([sys.executable, 'manage.py', 'restore_portal', restore_name], cwd=ROOT,
+                       env=restore_env, pass_fds=(app_lock.fileno(),), check=True)
+        marker.write_text(restore_name)
+        os.chmod(marker, 0o600)
+        env = environment(options)
     config = nginx_config(options.get('trusted_proxy_cidr', '127.0.0.1/32'))
     Path('/tmp/b2b-nginx.conf').write_text(config)
     migrate(env)

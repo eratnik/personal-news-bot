@@ -19,6 +19,7 @@ class PublishedRow:
     price: Decimal
     quantity: Decimal | None
     expected_date: date | None = None
+    requires_confirmation: bool = False
 
 
 def customer_xlsx(rows: list[PublishedRow], sale_vat: Decimal = Decimal('0')) -> bytes:
@@ -50,7 +51,11 @@ def customer_xlsx(rows: list[PublishedRow], sale_vat: Decimal = Decimal('0')) ->
             price_cell.number_format = '0.00'
             date_cell = WriteOnlyCell(ws, value=row.expected_date)
             date_cell.number_format = 'dd.mm.yyyy'
-            ws.append([*text_cells, price_cell, row.quantity, date_cell])
+            quantity_cell = row.quantity
+            if quantity_cell is None and row.requires_confirmation:
+                quantity_cell = WriteOnlyCell(ws, value='В наличии, количество уточняется')
+                quantity_cell.data_type = 's'
+            ws.append([*text_cells, price_cell, quantity_cell, date_cell])
             count += 1
     except Exception:
         # Finalize the streaming writer and remove its temporary file on failure.

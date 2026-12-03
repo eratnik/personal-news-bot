@@ -22,6 +22,8 @@ class Product(models.Model):
                                  on_delete=models.PROTECT)
     unit = models.CharField('Единица', max_length=40, default='шт.')
     gtin = models.CharField('GTIN', max_length=32, blank=True)
+    kind = models.CharField('Тип', max_length=12, default='equipment',
+                            choices=[('equipment', 'Техника'), ('part', 'Запчасть')])
     manufacturer_norm = models.CharField(max_length=200, db_index=True, editable=False, default='')
     article_norm = models.CharField(max_length=200, db_index=True, editable=False, default='')
 
@@ -40,6 +42,39 @@ class Product(models.Model):
         super().save(*args, **kwargs)
 
 
+class OEMCode(models.Model):
+    product = models.ForeignKey(Product, on_delete=models.PROTECT, related_name='oem_codes')
+    manufacturer = models.CharField(max_length=200, blank=True)
+    code = models.CharField(max_length=200)
+
+    class Meta:
+        verbose_name = 'OEM-код'
+        verbose_name_plural = 'OEM-коды'
+        constraints = [models.UniqueConstraint(fields=['product', 'manufacturer', 'code'], name='product_oem_unique')]
+
+
+class CompatibleModel(models.Model):
+    product = models.ForeignKey(Product, on_delete=models.PROTECT, related_name='compatible_models')
+    manufacturer = models.CharField(max_length=200, blank=True)
+    model = models.CharField(max_length=200)
+
+    class Meta:
+        verbose_name = 'Совместимая модель'
+        verbose_name_plural = 'Совместимые модели'
+        constraints = [models.UniqueConstraint(fields=['product', 'manufacturer', 'model'], name='product_compatible_unique')]
+
+
+class ProductAnalog(models.Model):
+    product = models.ForeignKey(Product, on_delete=models.PROTECT, related_name='analog_links')
+    analog = models.ForeignKey(Product, on_delete=models.PROTECT, related_name='reverse_analog_links')
+
+    class Meta:
+        verbose_name = 'Аналог товара'
+        verbose_name_plural = 'Аналоги товаров'
+        constraints = [models.UniqueConstraint(fields=['product', 'analog'], name='product_analog_unique'),
+                       models.CheckConstraint(condition=~models.Q(product=models.F('analog')), name='product_not_own_analog')]
+
+
 class Source(models.Model):
     name = models.CharField('Название', max_length=200)
     supplier = models.CharField('Поставщик', max_length=200)
@@ -56,6 +91,8 @@ class Source(models.Model):
     price_change_limit = models.DecimalField('Допустимое изменение цены, доля', max_digits=6, decimal_places=4, default='0.50')
     price_purpose = models.CharField('Назначение цены', max_length=12, default='cost',
                                      choices=[('cost', 'Себестоимость'), ('sale', 'Готовая отпускная цена')])
+    trusted_auto_create = models.BooleanField('Создавать новые карточки из доверенного источника', default=False)
+    retention_days = models.PositiveIntegerField('Хранить старые загрузки, дней', null=True, blank=True)
 
     class Meta:
         verbose_name = 'Источник'
@@ -68,11 +105,13 @@ class Offer(models.Model):
     product = models.ForeignKey(Product, verbose_name='Товар', on_delete=models.PROTECT, related_name='offers')
     source = models.ForeignKey(Source, verbose_name='Источник', on_delete=models.PROTECT, related_name='offers')
     source_code = models.CharField('Код источника', max_length=200)
+    variant = models.CharField('Вариант цены', max_length=50, blank=True)
     price = models.DecimalField('Цена', max_digits=18, decimal_places=4)
     currency = models.CharField('Валюта', max_length=3, default='BYN')
     vat_included = models.BooleanField('Цена включает НДС', default=False)
     vat_rate = models.DecimalField('Ставка НДС, доля', max_digits=6, decimal_places=4, null=True, blank=True)
     units_per_price = models.DecimalField('Единиц в цене', max_digits=12, decimal_places=3, default=1)
+    rrp = models.DecimalField('РРЦ', max_digits=18, decimal_places=4, null=True, blank=True)
     pack_size = models.DecimalField('Кратность упаковки', max_digits=12, decimal_places=3, default=1)
     quantity = models.DecimalField('Количество', max_digits=18, decimal_places=3, null=True, blank=True)
     stock_status = models.CharField('Тип остатка', max_length=12, default='quantity',
@@ -85,9 +124,9 @@ class Offer(models.Model):
     class Meta:
         verbose_name = 'Предложение'
         verbose_name_plural = 'Предложения'
-        constraints = [models.UniqueConstraint(fields=['source', 'source_code'], name='source_offer_code_unique')]
+        constraints = [models.UniqueConstraint(fields=['source', 'source_code', 'variant'], name='source_offer_variant_unique')]
 
-    def __str__(self): return f'{self.source}: {self.source_code}'
+    def __str__(self): return f'{self.source}: {self.source_code}' + (f' ({self.variant})' if self.variant else '')
 
 
 class SourceMatch(models.Model):
@@ -120,24 +159,30 @@ class SourceCategoryMap(models.Model):
 
 
 class SourceTemplate(models.Model):
-    source = models.ForeignKey(Source, on_delete=models.PROTECT, related_name='templates')
-    name = models.CharField(max_length=150)
-    version = models.PositiveIntegerField()
-    file_type = models.CharField(max_length=5, choices=[('csv', 'CSV'), ('xlsx', 'XLSX'), ('xls', 'XLS')])
-    sheet = models.PositiveIntegerField(default=0)
-    first_row = models.PositiveIntegerField(default=2)
-    encoding = models.CharField(max_length=20, choices=[('utf-8-sig', 'UTF-8'), ('cp1251', 'Windows-1251')], default='utf-8-sig')
-    delimiter = models.CharField(max_length=1, default=';')
+    source = models.ForeignKey(Source, verbose_name='Источник', on_delete=models.PROTECT, related_name='templates')
+    name = models.CharField('Название', max_length=150)
+    version = models.PositiveIntegerField('Версия')
+    file_type = models.CharField('Формат', max_length=5, choices=[('csv', 'CSV'), ('xlsx', 'XLSX'), ('xls', 'XLS')])
+    sheet = models.PositiveIntegerField('Номер листа с нуля', default=0)
+    first_row = models.PositiveIntegerField('Первая строка данных', default=2)
+    header_row = models.PositiveIntegerField('Строка заголовка', default=1)
+    expected_headers = models.JSONField('Проверяемые заголовки', default=dict, blank=True,
+                        help_text='Номера колонок с нуля и ожидаемый текст, например {"0":"Артикул"}')
+    encoding = models.CharField('Кодировка CSV', max_length=20, choices=[('utf-8-sig', 'UTF-8'), ('cp1251', 'Windows-1251')], default='utf-8-sig')
+    delimiter = models.CharField('Разделитель CSV', max_length=1, default=';')
     # Zero-based column numbers; sku, name, price and stock are required.
-    columns = models.JSONField(default=dict)
-    stock_values = models.JSONField(default=dict, blank=True)
-    range_lower_bound = models.BooleanField(default=False)
-    currency = models.CharField(max_length=3, default='BYN')
-    vat_included = models.BooleanField(default=False)
-    vat_rate = models.DecimalField(max_digits=6, decimal_places=4, null=True, blank=True)
-    default_manufacturer = models.CharField(max_length=200, blank=True)
-    mode = models.CharField(max_length=8, choices=[('full', 'Полный снимок'), ('delta', 'Дельта')], default='full')
-    delete_values = models.JSONField(default=list, blank=True)
+    columns = models.JSONField('Номера колонок', default=dict, help_text='Например: {"sku":0,"name":1,"price":2,"stock":3}; нумерация с нуля')
+    stock_values = models.JSONField('Значения наличия', default=dict, blank=True, help_text='Например: {"есть":"available", "нет":0}')
+    range_lower_bound = models.BooleanField('Использовать нижнюю границу диапазона', default=False)
+    currency = models.CharField('Валюта', max_length=3, default='BYN')
+    vat_included = models.BooleanField('Цена включает НДС', default=False)
+    vat_rate = models.DecimalField('Ставка НДС, доля', max_digits=6, decimal_places=4, null=True, blank=True)
+    units_per_price = models.DecimalField('Единиц в цене', max_digits=12, decimal_places=3, default=1)
+    default_manufacturer = models.CharField('Производитель по умолчанию', max_length=200, blank=True)
+    mode = models.CharField('Режим', max_length=8, choices=[('full', 'Полный снимок'), ('delta', 'Дельта')], default='full')
+    delete_values = models.JSONField('Значения операции удаления', default=list, blank=True)
+    price_variants = models.JSONField('Варианты цен', default=list, blank=True,
+        help_text='Список {"name": "вариант", "price": номер, "stock": номер}; нумерация с нуля')
 
     class Meta:
         verbose_name = 'Шаблон прайса'
@@ -156,6 +201,7 @@ class ImportRun(models.Model):
     template_fingerprint = models.CharField(max_length=64, default='own-v1')
     template_config = models.JSONField(default=dict)
     is_delta = models.BooleanField(default=False)
+    auto_safe_structure = models.BooleanField(default=False)
     original = models.BinaryField()
     rows = models.JSONField(default=list)
     errors = models.JSONField(default=list)
@@ -183,6 +229,12 @@ class PriceProfile(models.Model):
     scheduled_time = models.TimeField('Ежедневное формирование', null=True, blank=True)
     allowed_sources = models.ManyToManyField(Source, blank=True, related_name='price_profiles')
     allowed_categories = models.ManyToManyField(Category, blank=True, related_name='price_profiles')
+    allowed_products = models.ManyToManyField(Product, blank=True, related_name='included_price_profiles')
+    excluded_products = models.ManyToManyField(Product, blank=True, related_name='excluded_price_profiles')
+    show_rrp_diagnostics = models.BooleanField(default=False)
+    show_unquantified_available = models.BooleanField('Показывать наличие без количества', default=False)
+    allow_unquantified_order = models.BooleanField('Разрешить заказ с проверкой менеджером', default=False)
+    retention_days = models.PositiveIntegerField('Хранить старые выпуски, дней', null=True, blank=True)
 
     class Meta:
         verbose_name = 'Профиль цен'
@@ -209,6 +261,7 @@ class PriceRule(models.Model):
     product = models.ForeignKey(Product, null=True, blank=True, on_delete=models.PROTECT)
     category = models.ForeignKey(Category, null=True, blank=True, on_delete=models.PROTECT)
     manufacturer = models.CharField(max_length=200, blank=True)
+    supplier = models.CharField(max_length=200, blank=True)
     lower = models.DecimalField(max_digits=18, decimal_places=4, null=True, blank=True)
     upper = models.DecimalField(max_digits=18, decimal_places=4, null=True, blank=True)
     percent = models.DecimalField(max_digits=9, decimal_places=4, default=0)
@@ -216,6 +269,7 @@ class PriceRule(models.Model):
     fixed = models.DecimalField(max_digits=18, decimal_places=4, null=True, blank=True)
     sale_source = models.ForeignKey(Source, null=True, blank=True, on_delete=models.PROTECT,
                                     related_name='sale_price_rules')
+    sale_variant = models.CharField(max_length=50, blank=True)
     active_from = models.DateTimeField(null=True, blank=True)
     active_until = models.DateTimeField(null=True, blank=True)
 
@@ -240,6 +294,7 @@ class Organisation(models.Model):
     profile = models.ForeignKey(PriceProfile, on_delete=models.PROTECT)
     users = models.ManyToManyField(settings.AUTH_USER_MODEL, blank=True, related_name='buyer_organisations')
     active = models.BooleanField(default=True)
+    link_ttl_days = models.PositiveIntegerField('Срок ссылки, дней', default=30)
 
     class Meta:
         verbose_name = 'Покупатель'
@@ -278,6 +333,8 @@ class MailRecipient(models.Model):
     active = models.BooleanField(default=True)
     skip_identical = models.BooleanField(default=True)
     scheduled_time = models.TimeField(null=True, blank=True)
+    oversize_policy = models.CharField(max_length=8, default='error',
+                      choices=[('error', 'Ошибка'), ('link', 'Отправить ссылку')])
 
     class Meta:
         verbose_name = 'Получатель прайса'
@@ -314,14 +371,14 @@ class SourceJob(models.Model):
 
 
 class Mailbox(models.Model):
-    name = models.CharField(max_length=150)
-    host = models.CharField(max_length=255)
-    port = models.PositiveIntegerField(default=993)
-    username = models.CharField(max_length=255)
-    password_env = models.CharField(max_length=100, help_text='Имя переменной окружения с паролем')
-    folder = models.CharField(max_length=200, default='INBOX')
-    active = models.BooleanField(default=True)
-    scheduled_time = models.TimeField(null=True, blank=True)
+    name = models.CharField('Название', max_length=150)
+    host = models.CharField('IMAP-сервер', max_length=255)
+    port = models.PositiveIntegerField('Порт TLS', default=993)
+    username = models.CharField('Имя пользователя', max_length=255)
+    password_env = models.CharField('Имя секрета', max_length=100, help_text='Имя переменной окружения с паролем, например B2B_IMAP_PASSWORD')
+    folder = models.CharField('Папка', max_length=200, default='INBOX')
+    active = models.BooleanField('Активен', default=True)
+    scheduled_time = models.TimeField('Ежедневная проверка', null=True, blank=True)
 
     class Meta:
         verbose_name = 'Почтовый ящик'
@@ -331,13 +388,13 @@ class Mailbox(models.Model):
 
 
 class MailFilter(models.Model):
-    mailbox = models.ForeignKey(Mailbox, on_delete=models.PROTECT, related_name='filters')
-    source = models.ForeignKey(Source, on_delete=models.PROTECT)
-    template = models.ForeignKey(SourceTemplate, null=True, blank=True, on_delete=models.PROTECT)
-    sender = models.EmailField(blank=True)
-    subject_contains = models.CharField(max_length=200, blank=True)
-    filename_contains = models.CharField(max_length=200, blank=True)
-    active = models.BooleanField(default=True)
+    mailbox = models.ForeignKey(Mailbox, verbose_name='Ящик', on_delete=models.PROTECT, related_name='filters')
+    source = models.ForeignKey(Source, verbose_name='Источник', on_delete=models.PROTECT)
+    template = models.ForeignKey(SourceTemplate, verbose_name='Шаблон', null=True, blank=True, on_delete=models.PROTECT)
+    sender = models.EmailField('Отправитель', blank=True)
+    subject_contains = models.CharField('Тема содержит', max_length=200, blank=True)
+    filename_contains = models.CharField('Имя файла содержит', max_length=200, blank=True)
+    active = models.BooleanField('Активно', default=True)
 
     class Meta:
         verbose_name = 'Правило входящей почты'
@@ -401,7 +458,9 @@ class PublicationLine(models.Model):
     category = models.CharField(max_length=200, blank=True)
     name = models.CharField(max_length=500)
     price = models.DecimalField(max_digits=18, decimal_places=2)
-    quantity = models.DecimalField(max_digits=18, decimal_places=3)
+    quantity = models.DecimalField(max_digits=18, decimal_places=3, null=True, blank=True)
+    requires_confirmation = models.BooleanField(default=False)
+    allow_unquantified_order = models.BooleanField(default=False)
     pack_size = models.DecimalField(max_digits=12, decimal_places=3, default=1)
     expected_date = models.DateField(null=True, blank=True)
 
@@ -425,6 +484,13 @@ class PublicationJob(models.Model):
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=['profile', 'scheduled_for'], name='publication_schedule_unique')]
+
+
+class MaintenanceJob(models.Model):
+    scheduled_for = models.DateTimeField(unique=True)
+    status = models.CharField(max_length=12, default='pending')
+    error = models.CharField(max_length=250, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
 
 
 class CustomerOrder(models.Model):

@@ -57,13 +57,22 @@ def download_https(url, allowed_hosts):
             if response.status != 200:
                 raise ValueError(f'Источник ответил HTTP {response.status}')
             size = response.getheader('Content-Length')
-            if size and int(size) > MAX_BYTES:
-                raise ValueError('Файл превышает лимит размера')
+            try:
+                expected_size = int(size) if size is not None else None
+            except ValueError as exc:
+                raise ValueError('Некорректный размер ответа') from exc
+            if expected_size is not None and (expected_size < 0 or expected_size > MAX_BYTES):
+                raise ValueError('Некорректный размер файла или превышен лимит')
             chunks, length = [], 0
             while True:
-                if time.monotonic() > deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     raise ValueError('Превышено время загрузки')
-                chunk = response.read(min(65536, MAX_BYTES + 1 - length))
+                if conn.sock is not None:
+                    conn.sock.settimeout(min(15, remaining))
+                # read() may wait to fill the whole buffer while a server trickles
+                # bytes indefinitely; read1() returns after one underlying read.
+                chunk = response.read1(min(65536, MAX_BYTES + 1 - length))
                 if not chunk:
                     break
                 length += len(chunk)
@@ -72,6 +81,8 @@ def download_https(url, allowed_hosts):
                 chunks.append(chunk)
             if not length:
                 raise ValueError('Получен пустой файл')
+            if expected_size is not None and length != expected_size:
+                raise ValueError('Файл получен не полностью')
             return b''.join(chunks)
         finally:
             conn.close()

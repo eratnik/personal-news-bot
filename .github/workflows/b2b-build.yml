@@ -25,6 +25,8 @@ jobs:
             'python -c "import bootstrap; print(bootstrap.nginx_config(\"127.0.0.1/32\"))" > /tmp/check-nginx.conf && nginx -t -c /tmp/check-nginx.conf'
       - name: Check clean database and customer workflow
         run: docker run --rm --entrypoint python b2b-portal-check /app/tests/smoke_clean_install.py
+      - name: Start and restart app container with persistent data
+        run: bash b2b_price_portal/tests/container_runtime_smoke.sh b2b-portal-check
       - name: Run tests with simulated local mail servers
         run: |
           docker run --rm --entrypoint sh b2b-portal-check -c \

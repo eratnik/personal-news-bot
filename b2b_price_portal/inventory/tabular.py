@@ -74,7 +74,11 @@ def rows_from_xls(data: bytes, config: TableConfig):
             if sheet.nrows > MAX_ROWS + config.first_row - 1:
                 raise ValueError('Превышено ограничение числа строк')
             for index in range(config.first_row - 1, sheet.nrows):
-                yield index + 1, sheet.row_values(index)
+                # Only cells explicitly typed as dates are converted. Numeric identifiers
+                # remain numeric and are rejected by the normalizer, not silently rewritten.
+                yield index + 1, [xlrd.xldate_as_datetime(cell.value, wb.datemode)
+                                  if cell.ctype == xlrd.XL_CELL_DATE else cell.value
+                                  for cell in sheet.row(index)]
         finally:
             wb.release_resources()
     except xlrd.XLRDError as exc:

@@ -1169,6 +1169,23 @@ class IncomingMailTests(TestCase):
         MailFilter.objects.create(mailbox=self.mailbox, source=self.source, template=self.template,
                                   sender='supplier@example.test', subject_contains='прайс')
 
+    def test_staff_can_retry_ambiguous_mail_after_filter_change_without_removing_import_history(self):
+        from .models import AuditEvent
+        user = get_user_model().objects.create_superuser('mail-reviewer', password='test-password')
+        self.client.force_login(user)
+        review = MailMessage.objects.create(mailbox=self.mailbox, uidvalidity='1', uid='123', status='review',
+                                            detail='Неоднозначный источник или вложение')
+        run = ImportRun.objects.create(source=self.source, content_hash='x', original=b'x')
+        linked = MailMessage.objects.create(mailbox=self.mailbox, uidvalidity='1', uid='124', status='review', import_run=run)
+        response = self.client.post(reverse('admin:inventory_mailmessage_changelist'),
+            {'action': 'retry_unmatched_messages', '_selected_action': [str(review.pk), str(linked.pk)]})
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(MailMessage.objects.filter(pk=review.pk).exists())
+        self.assertTrue(MailMessage.objects.filter(pk=linked.pk, import_run=run).exists())
+        self.assertTrue(AuditEvent.objects.filter(event='mail.retry_requested', actor=user).exists())
+        process_message(self.mailbox, '1', '123', self.message())
+        self.assertIsNotNone(MailMessage.objects.get(mailbox=self.mailbox, uid='123').import_run_id)
+
     @patch('inventory.incoming_mail.imaplib.IMAP4_SSL')
     def test_mailbox_rejects_non_imap_environment_secret_before_connecting(self, connect):
         from django.core.exceptions import ValidationError

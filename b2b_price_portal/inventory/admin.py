@@ -456,8 +456,24 @@ admin.site.register(MailFilter)
 class MailMessageAdmin(admin.ModelAdmin):
     list_display = ('mailbox', 'uid', 'created_at', 'status', 'detail', 'import_run')
     readonly_fields = ('mailbox', 'uidvalidity', 'uid', 'created_at', 'status', 'detail', 'import_run')
+    actions = ['retry_unmatched_messages']
     def has_add_permission(self, request): return False
     def has_delete_permission(self, request, obj=None): return False
+
+    @admin.action(description='Повторно проверить письма после настройки фильтров')
+    def retry_unmatched_messages(self, request, queryset):
+        from django.db import transaction
+        if not request.user.has_perm('inventory.change_mailbox') or not request.user.has_perm('inventory.change_mailmessage'):
+            raise PermissionDenied
+        count = 0
+        with transaction.atomic():
+            for item in queryset.select_for_update().filter(status__in=['ignored', 'review'], import_run__isnull=True):
+                AuditEvent.objects.create(actor=request.user, event='mail.retry_requested', reference=str(item.mailbox_id),
+                    details={'uidvalidity': item.uidvalidity, 'uid': item.uid, 'previous_status': item.status,
+                             'previous_detail': item.detail})
+                item.delete()
+                count += 1
+        self.message_user(request, f'Писем поставлено на повторную проверку: {count}. Почтовый ящик не изменён.')
 admin.site.register(ExchangeRate)
 @admin.register(PriceRule)
 class PriceRuleAdmin(admin.ModelAdmin):

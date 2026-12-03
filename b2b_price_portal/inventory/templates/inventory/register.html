@@ -1,0 +1,1 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><title>Регистрация</title><body><h1>Регистрация</h1>{% if done %}<p>Заявка принята и ожидает рассмотрения администратором.</p>{% else %}<form method="post">{% csrf_token %}{{ form.as_p }}<button>Отправить заявку</button></form>{% endif %}</body></html>

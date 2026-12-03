@@ -1,13 +1,42 @@
 import uuid
 from decimal import Decimal, InvalidOperation
 from django.contrib.auth.decorators import login_required
+from django.contrib.auth.forms import UserCreationForm
+from django import forms
+from django.contrib.auth import get_user_model
 from django.http import Http404, HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_http_methods, require_POST
 from export import PublishedRow, customer_xlsx
-from .models import CustomerOrder, Organisation
+from .models import CustomerOrder, Organisation, RegistrationRequest
 from .sales import place_order
+
+
+class RegistrationForm(UserCreationForm):
+    organisation_name = forms.CharField(label='Организация', max_length=200)
+    email = forms.EmailField(label='Электронная почта')
+
+    class Meta(UserCreationForm.Meta):
+        model = get_user_model()
+        fields = ('username', 'email', 'organisation_name')
+
+
+@never_cache
+@require_http_methods(['GET', 'POST'])
+def register(request):
+    form = RegistrationForm(request.POST or None)
+    done = False
+    if request.method == 'POST' and form.is_valid():
+        from django.db import transaction
+        with transaction.atomic():
+            user = form.save(commit=False)
+            user.email = form.cleaned_data['email']
+            user.is_active = False
+            user.save()
+            RegistrationRequest.objects.create(user=user, organisation_name=form.cleaned_data['organisation_name'])
+        done = True
+    return render(request, 'inventory/register.html', {'form': form, 'done': done})
 
 
 def buyer_org(request, org_id):
@@ -16,6 +45,13 @@ def buyer_org(request, org_id):
 
 def latest_publication(org):
     return org.profile.publications.order_by('-id').first()
+
+
+@never_cache
+@login_required
+def buyer_index(request):
+    organisations = request.user.buyer_organisations.filter(active=True)
+    return render(request, 'inventory/index.html', {'organisations': organisations})
 
 
 @never_cache
@@ -108,3 +144,11 @@ def order_view(request, org_id, order_id):
     org = buyer_org(request, org_id)
     order = get_object_or_404(CustomerOrder, pk=order_id, organisation=org)
     return render(request, 'inventory/order.html', {'org': org, 'order': order})
+
+
+@never_cache
+@login_required
+def order_list(request, org_id):
+    org = buyer_org(request, org_id)
+    return render(request, 'inventory/order_list.html', {'org': org,
+                  'orders': CustomerOrder.objects.filter(organisation=org).order_by('-id')[:200]})

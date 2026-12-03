@@ -121,3 +121,15 @@ class PublicationOrderTests(TestCase):
         self.assertEqual(self.client.get(reverse('buyer_order', args=[own.pk, order.pk])).status_code, 404)
         self.assertEqual(self.client.get(reverse('buyer_catalog', args=[own.pk])).status_code, 200)
         self.assertEqual(self.client.get(reverse('buyer_download', args=[own.pk])).status_code, 200)
+
+
+class RegistrationTests(TestCase):
+    def test_registration_is_inactive_until_review(self):
+        response = self.client.post(reverse('buyer_register'), {'username': 'newbuyer',
+            'email': 'buyer@example.test', 'organisation_name': 'Компания',
+            'password1': 'long-enough-pass-123', 'password2': 'long-enough-pass-123'})
+        self.assertEqual(response.status_code, 200)
+        user = get_user_model().objects.get(username='newbuyer')
+        self.assertFalse(user.is_active)
+        self.assertEqual(user.registrationrequest.organisation_name, 'Компания')
+        self.assertFalse(self.client.login(username='newbuyer', password='long-enough-pass-123'))

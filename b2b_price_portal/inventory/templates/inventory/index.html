@@ -1,0 +1,1 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><title>Мои организации</title><body><h1>Мои организации</h1>{% for org in organisations %}<p><a href="{% url 'buyer_catalog' org.pk %}">{{ org.name }}</a></p>{% empty %}<p>Организация пока не назначена. Обратитесь к менеджеру.</p>{% endfor %}</body></html>

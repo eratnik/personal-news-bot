@@ -7,7 +7,7 @@ from django.template.response import TemplateResponse
 from django.urls import path, reverse
 from django.utils.html import format_html
 from .import_service import MAX_BYTES, apply_snapshot, stage_xls
-from .models import Category, CustomerOrder, ImportRun, Offer, Organisation, PriceProfile, Product, Publication, Source, SourceMatch
+from .models import Category, CustomerOrder, ImportRun, Offer, Organisation, PriceProfile, Product, Publication, RegistrationRequest, Source, SourceMatch
 from .sales import publish_profile
 
 
@@ -146,5 +146,30 @@ class CustomerOrderAdmin(admin.ModelAdmin):
 
 
 admin.site.register(Organisation)
+
+
+@admin.register(RegistrationRequest)
+class RegistrationAdmin(admin.ModelAdmin):
+    list_display = ('user', 'organisation_name', 'created_at', 'reviewed_at')
+    readonly_fields = ('user', 'organisation_name', 'created_at', 'reviewed_at')
+    actions = ['approve']
+    def has_add_permission(self, request): return False
+    def has_delete_permission(self, request, obj=None): return False
+
+    @admin.action(description='Одобрить пользователей, привязанных к организации')
+    def approve(self, request, queryset):
+        if not request.user.has_perm('auth.change_user'):
+            raise PermissionDenied
+        from django.db import transaction
+        from django.utils import timezone
+        for item in queryset.select_related('user'):
+            if not item.user.buyer_organisations.filter(active=True).exists():
+                self.message_user(request, f'{item.user}: сначала привяжите организацию', messages.ERROR)
+                continue
+            with transaction.atomic():
+                item.user.is_active = True
+                item.user.save(update_fields=['is_active'])
+                item.reviewed_at = timezone.now()
+                item.save(update_fields=['reviewed_at'])
 admin.site.site_header = 'B2B-портал — разработка'
 admin.site.site_title = 'B2B-портал'

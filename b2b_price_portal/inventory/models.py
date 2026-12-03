@@ -121,6 +121,17 @@ class Organisation(models.Model):
     def __str__(self): return self.name
 
 
+class RegistrationRequest(models.Model):
+    user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    organisation_name = models.CharField(max_length=200)
+    created_at = models.DateTimeField(auto_now_add=True)
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        verbose_name = 'Заявка на регистрацию'
+        verbose_name_plural = 'Заявки на регистрацию'
+
+
 class Publication(models.Model):
     profile = models.ForeignKey(PriceProfile, on_delete=models.PROTECT, related_name='publications')
     created_at = models.DateTimeField(auto_now_add=True)

@@ -1,1 +1,1 @@
-<!doctype html><html lang="ru"><meta charset="utf-8"><title>Вход</title><body><h1>Вход</h1><form method="post">{% csrf_token %}{{ form.as_p }}<button>Войти</button></form></body></html>
+<!doctype html><html lang="ru"><meta charset="utf-8"><title>Вход</title><body><h1>Вход</h1><form method="post">{% csrf_token %}{{ form.as_p }}<button>Войти</button></form><a href="{% url 'buyer_register' %}">Регистрация</a></body></html>

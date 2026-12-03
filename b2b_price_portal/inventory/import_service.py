@@ -116,7 +116,7 @@ def check_url(source):
 
 
 @transaction.atomic
-def apply_snapshot(run_id, actor=None):
+def apply_snapshot(run_id, actor=None, *, override_thresholds=False):
     # Lock source first to serialize snapshot replacements on supporting databases.
     run = ImportRun.objects.select_related('source').get(pk=run_id)
     Source.objects.select_for_update().get(pk=run.source_id)
@@ -168,7 +168,7 @@ def apply_snapshot(run_id, actor=None):
         raise ValueError('Обнаружены повторяющиеся коды')
     existing = {(o.source_code, o.variant): o for o in Offer.objects.filter(source_id=run.source_id, available=True)}
     change_count = len(deletes) if run.is_delta else abs(len(run.rows) - len(existing))
-    if existing and Decimal(change_count) / Decimal(len(existing)) > run.source.row_change_limit:
+    if not override_thresholds and existing and Decimal(change_count) / Decimal(len(existing)) > run.source.row_change_limit:
         raise ValueError('Число строк изменилось сверх порога; требуется разбор')
     for row in updates:
         old = existing.get((row['sku'], row.get('variant', '')))
@@ -176,7 +176,8 @@ def apply_snapshot(run_id, actor=None):
             if old.currency != row.get('currency', 'BYN') or old.vat_included != row.get('vat_included', False):
                 raise ValueError('Предыдущая цена несовместима с шаблоном')
             new_price = Decimal(row['purchase_price'])
-            if (old.price == 0 and new_price != 0) or (old.price and abs(new_price - old.price) / old.price > run.source.price_change_limit):
+            if not override_thresholds and ((old.price == 0 and new_price != 0) or
+                    (old.price and abs(new_price - old.price) / old.price > run.source.price_change_limit)):
                 raise ValueError('Цена изменилась сверх порога; требуется разбор')
     category_map = dict(SourceCategoryMap.objects.filter(source_id=run.source_id).values_list('normalized', 'category_id'))
     products = Product.objects.in_bulk(set(mappings.values()))
@@ -216,4 +217,5 @@ def apply_snapshot(run_id, actor=None):
     run.save(update_fields=['status', 'applied_at'])
     Source.objects.filter(pk=run.source_id).update(last_successful_url_check=None)
     AuditEvent.objects.create(actor=actor, event='import.applied', reference=str(run.pk),
-                              details={'source_id': run.source_id, 'rows': len(run.rows), 'delta': run.is_delta})
+                              details={'source_id': run.source_id, 'rows': len(run.rows), 'delta': run.is_delta,
+                                       'threshold_override': override_thresholds})

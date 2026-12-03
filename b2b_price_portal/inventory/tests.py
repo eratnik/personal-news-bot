@@ -79,6 +79,24 @@ class ImportSnapshotTests(TestCase):
         self.assertTrue(old.available)
         self.assertEqual(old.price, Decimal('100'))
 
+    @patch('inventory.import_service.parse_xls')
+    def test_staff_can_confirm_threshold_override_without_changing_source_settings(self, parser):
+        from .models import AuditEvent
+        SourceMatch.objects.create(source=self.source, source_code='002', product=self.old)
+        parser.return_value = ([dict(self.row, sku='002', purchase_price=Decimal('151'))], [], 0)
+        run, _ = stage_xls(self.source, b'large-price-confirmed')
+        self.client.force_login(get_user_model().objects.create_superuser('reviewer', password='test-password'))
+        url = reverse('admin:inventory_importrun_changelist')
+        data = {'action': 'apply_after_threshold_review', '_selected_action': [str(run.pk)]}
+        self.assertEqual(self.client.post(url, data).status_code, 200)
+        self.assertEqual(Offer.objects.get(source_code='002').price, Decimal('100'))
+        data['confirm_threshold_override'] = '1'
+        self.assertEqual(self.client.post(url, data).status_code, 302)
+        self.assertEqual(Offer.objects.get(source_code='002').price, Decimal('151'))
+        self.source.refresh_from_db()
+        self.assertEqual(self.source.price_change_limit, Decimal('.5'))
+        self.assertTrue(AuditEvent.objects.get(event='import.applied').details['threshold_override'])
+
     def test_configured_csv_and_template_version(self):
         template = SourceTemplate.objects.create(source=self.source, name='CSV', version=1, file_type='csv',
                     encoding='cp1251', columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3},
@@ -169,6 +187,8 @@ class ImportSnapshotTests(TestCase):
         run, _ = stage_configured(self.source, template, data)
         with self.assertRaisesRegex(ValueError, 'GTIN'):
             apply_snapshot(run.pk)
+        with self.assertRaisesRegex(ValueError, 'GTIN'):
+            apply_snapshot(run.pk, override_thresholds=True)
         self.assertTrue(Offer.objects.get(source_code='002').available)
         other, _ = stage_configured(self.source, template, data.replace(b'999', b'0012345678905'))
         apply_snapshot(other.pk)

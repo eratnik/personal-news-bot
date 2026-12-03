@@ -215,7 +215,7 @@ class ImportRunAdmin(admin.ModelAdmin):
     readonly_fields = ('source', 'created_at', 'content_hash', 'template_version', 'template',
                        'template_fingerprint', 'template_config', 'auto_safe_structure', 'preview_rows', 'errors', 'status', 'applied_at')
     exclude = ('original', 'rows')
-    actions = ['activate_template', 'confirm_suggested', 'apply_selected']
+    actions = ['activate_template', 'confirm_suggested', 'apply_selected', 'apply_after_threshold_review']
 
     def has_add_permission(self, request): return False
     def has_delete_permission(self, request, obj=None): return False
@@ -292,6 +292,25 @@ class ImportRunAdmin(admin.ModelAdmin):
             self.message_user(request, str(exc), messages.ERROR)
         else:
             self.message_user(request, 'Снимок применён.', messages.SUCCESS)
+
+    @admin.action(description='Подтвердить изменение сверх порогов и применить')
+    def apply_after_threshold_review(self, request, queryset):
+        if not request.user.has_perm('inventory.change_offer') or not request.user.has_perm('inventory.change_source'):
+            raise PermissionDenied
+        if queryset.count() != 1:
+            self.message_user(request, 'Выберите одну загрузку.', messages.ERROR)
+            return
+        run = queryset.select_related('source').first()
+        if 'confirm_threshold_override' not in request.POST:
+            return TemplateResponse(request, 'admin/inventory/confirm_import_override.html', {
+                **self.admin_site.each_context(request), 'title': 'Подтверждение изменений прайса',
+                'run': run, 'action_checkbox_name': ACTION_CHECKBOX_NAME, 'opts': self.model._meta})
+        try:
+            apply_snapshot(run.pk, actor=request.user, override_thresholds=True)
+        except ValueError as exc:
+            self.message_user(request, str(exc), messages.ERROR)
+        else:
+            self.message_user(request, 'Снимок применён после подтверждения порогов.', messages.SUCCESS)
 
 
 @admin.register(SourceMatch)

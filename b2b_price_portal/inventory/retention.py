@@ -38,6 +38,8 @@ def prune_history(now=None):
                         Delivery.objects.filter(publication=publication).exists()):
                     continue
                 publication.diagnostics.all().delete()
+                from .models import PublicationDependency
+                PublicationDependency.objects.filter(line__publication=publication).delete()
                 publication.lines.all().delete()
                 publication.delete()
                 removed_publications += 1

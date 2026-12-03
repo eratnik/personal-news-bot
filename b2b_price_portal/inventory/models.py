@@ -484,6 +484,22 @@ class PublicationLine(models.Model):
         constraints = [models.UniqueConstraint(fields=['publication', 'product'], name='publication_product_unique')]
 
 
+class PublicationDependency(models.Model):
+    line = models.ForeignKey(PublicationLine, on_delete=models.PROTECT, related_name='dependencies')
+    offer = models.ForeignKey(Offer, on_delete=models.PROTECT)
+    offer_updated_at = models.DateTimeField()
+    raw_price = models.DecimalField(max_digits=18, decimal_places=4)
+    currency = models.CharField(max_length=3)
+    exchange_rate = models.DecimalField(max_digits=18, decimal_places=8)
+    exchange_rate_date = models.DateField(null=True, blank=True)
+    vat_included = models.BooleanField(default=False)
+    vat_rate = models.DecimalField(max_digits=6, decimal_places=4, null=True, blank=True)
+    units_per_price = models.DecimalField(max_digits=12, decimal_places=3)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['line', 'offer'], name='publication_line_offer_unique')]
+
+
 class PublicationDiagnostic(models.Model):
     publication = models.ForeignKey(Publication, on_delete=models.PROTECT, related_name='diagnostics')
     product = models.ForeignKey(Product, on_delete=models.PROTECT)

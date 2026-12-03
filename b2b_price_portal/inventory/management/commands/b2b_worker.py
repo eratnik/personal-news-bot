@@ -80,7 +80,7 @@ def tick(now=None):
             MailJob.objects.filter(pk=mail_job.pk).update(status='pending' if mail_job.attempts < 3 else 'failed',
                                                          error='Проверить подключение IMAP')
         else:
-            MailJob.objects.filter(pk=mail_job.pk).update(status='pending' if count >= 200 else 'done', error='')
+            MailJob.objects.filter(pk=mail_job.pk).update(status='pending' if count >= 200 else 'done', error='', attempts=0)
     with transaction.atomic():
         publish_job = PublicationJob.objects.select_for_update().filter(status='pending').order_by('scheduled_for', 'id').first()
         if publish_job:

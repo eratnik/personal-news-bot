@@ -150,6 +150,16 @@ class ImportSnapshotTests(TestCase):
         apply_snapshot(other.pk)
         self.assertEqual(Offer.objects.get(source_code='001').product_id, self.product.pk)
 
+    def test_confirmed_source_mapping_blocks_explicit_identifier_conflicts(self):
+        SourceMatch.objects.create(source=self.source, source_code='supplier-code', product=self.product)
+        template = SourceTemplate.objects.create(source=self.source, name='CSV', version=1, file_type='csv',
+                    columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3, 'article': 4, 'manufacturer': 5})
+        data = b'code;name;price;stock;article;brand\nsupplier-code;test;100;2;DIFFERENT;A\n'
+        run, _ = stage_configured(self.source, template, data)
+        with self.assertRaisesRegex(ValueError, 'артикула'):
+            apply_snapshot(run.pk)
+        self.assertTrue(Offer.objects.get(source_code='002').available)
+
     def test_explicit_delta_deletes_only_named_rows(self):
         self.source.row_change_limit = Decimal('1')
         self.source.save()
@@ -308,6 +318,20 @@ class RegistrationTests(TestCase):
 
 
 class WorkerRecoveryTests(TestCase):
+    def test_successful_mail_batch_resets_retry_count(self):
+        from django.utils import timezone
+        from inventory.management.commands.b2b_worker import tick
+        mailbox = Mailbox.objects.create(name='M', host='imap.example.test', username='u', password_env='P')
+        job = MailJob.objects.create(mailbox=mailbox, scheduled_for=timezone.now(), attempts=2)
+        with patch('inventory.management.commands.b2b_worker.poll_mailbox', return_value=200):
+            tick(timezone.now())
+        job.refresh_from_db()
+        self.assertEqual((job.status, job.attempts), ('pending', 0))
+        with patch('inventory.management.commands.b2b_worker.poll_mailbox', side_effect=OSError):
+            tick(timezone.now())
+        job.refresh_from_db()
+        self.assertEqual((job.status, job.attempts), ('pending', 1))
+
     def test_interrupted_jobs_resume_or_require_review(self):
         from django.utils import timezone
         from inventory.management.commands.b2b_worker import recover_interrupted, tick
@@ -362,6 +386,26 @@ class RetentionTests(TestCase):
         self.assertTrue(Publication.objects.filter(pk__in=[with_order.pk, current.pk]).count() == 2)
         self.assertEqual(CustomerOrder.objects.count(), 1)
 
+    def test_expired_unreferenced_release_with_price_dependency_can_be_removed(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from .retention import prune_history
+        now = timezone.now()
+        cost_source = Source.objects.create(name='Cost', supplier='S')
+        sale_source = Source.objects.create(name='Sale', supplier='S', price_purpose='sale')
+        product = Product.objects.create(code='P', manufacturer='A', article='P', name='P')
+        Offer.objects.create(source=cost_source, product=product, source_code='P', price=100, quantity=1)
+        Offer.objects.create(source=sale_source, product=product, source_code='P', price=150)
+        profile = PriceProfile.objects.create(name='P', retention_days=1)
+        PriceRule.objects.create(profile=profile, sale_source=sale_source, priority=1)
+        old = publish_profile(profile.pk)
+        self.assertEqual(old.lines.get().dependencies.count(), 1)
+        current = publish_profile(profile.pk)
+        Publication.objects.filter(pk=old.pk).update(published_at=now-timedelta(days=5))
+        self.assertEqual(prune_history(now)[1], 1)
+        self.assertFalse(Publication.objects.filter(pk=old.pk).exists())
+        self.assertTrue(Publication.objects.filter(pk=current.pk).exists())
+
 
 class PricingAcceptanceTests(TestCase):
     def test_vat_availability_priority_and_margin(self):
@@ -404,11 +448,35 @@ class PricingAcceptanceTests(TestCase):
         Offer.objects.create(source=retail, product=product, source_code='1', price=180, quantity=None,
                              vat_included=True, vat_rate=Decimal('.2'))
         profile = PriceProfile.objects.create(name='Опт', sale_vat=Decimal('.2'))
+        profile.allowed_sources.add(purchase)
         PriceRule.objects.create(profile=profile, priority=1, sale_source=retail)
         line = publish_profile(profile.pk).lines.get()
         self.assertEqual(line.purchase_base, Decimal('100'))
         self.assertEqual(line.price, Decimal('180'))
         self.assertEqual(line.offer.source, purchase)
+
+    def test_sale_price_dependency_is_checked_before_publication_and_order(self):
+        product = Product.objects.create(code='1', manufacturer='A', article='1', name='Товар')
+        cost_source = Source.objects.create(name='Закупка', supplier='S')
+        sale_source = Source.objects.create(name='Отпускная цена', supplier='Свой', price_purpose='sale')
+        Offer.objects.create(source=cost_source, product=product, source_code='1', price=100, quantity=2)
+        sale = Offer.objects.create(source=sale_source, product=product, source_code='1', price=150, quantity=None)
+        profile = PriceProfile.objects.create(name='Опт')
+        PriceRule.objects.create(profile=profile, priority=1, sale_source=sale_source)
+        draft = prepare_profile(profile.pk)
+        sale.price = Decimal('160')
+        sale.save()
+        with self.assertRaisesRegex(ValueError, 'отпускной цены изменились'):
+            publish_draft(draft.pk)
+        current = publish_profile(profile.pk)
+        line = current.lines.get()
+        self.assertEqual(line.dependencies.get().raw_price, Decimal('160'))
+        org = Organisation.objects.create(name='Покупатель', profile=profile)
+        sale.price = Decimal('170')
+        sale.save()
+        with self.assertRaisesRegex(ValueError, 'Отпускная цена изменилась'):
+            place_order(org, current.pk, 'key', 'Адрес', 'Контакт', '', {line.pk: Decimal('1')})
+        self.assertEqual(CustomerOrder.objects.count(), 0)
 
     def test_product_override_does_not_depend_on_unused_sale_source(self):
         product = Product.objects.create(code='1', manufacturer='A', article='1', name='Товар')
@@ -543,9 +611,15 @@ class DeliveryTests(TestCase):
         org_b.users.add(user_b)
         self.client.force_login(user_a)
         self.assertEqual(self.client.get(reverse('buyer_catalog', args=[org_b.pk])).status_code, 404)
+        catalog_a = self.client.get(reverse('buyer_catalog', args=[self.org.pk]))
+        self.assertEqual(catalog_a.status_code, 200)
+        line_a = list(catalog_a.context['lines'])[0]
         a = self.client.get(reverse('buyer_download', args=[self.org.pk])).content
         link = self.client.get(reverse('token_download', args=[issue_token(self.org)])).content
         self.client.force_login(user_b)
+        catalog_b = self.client.get(reverse('buyer_catalog', args=[org_b.pk]))
+        self.assertEqual(catalog_b.status_code, 200)
+        line_b = list(catalog_b.context['lines'])[0]
         b = self.client.get(reverse('buyer_download', args=[org_b.pk])).content
         recipient = MailRecipient.objects.create(organisation=self.org, email='buyer@example.test', mode='attachment')
         job, _ = queue_delivery(recipient, self.publication, timezone.now())
@@ -557,6 +631,8 @@ class DeliveryTests(TestCase):
         self.assertEqual(contents(a), contents(sent))
         self.assertEqual(contents(a)[1][3], 100)
         self.assertEqual(contents(b)[1][3], 125)
+        self.assertEqual((line_a.sku, line_a.name, line_a.price), (contents(a)[1][0], contents(a)[1][2], Decimal(contents(a)[1][3])))
+        self.assertEqual((line_b.sku, line_b.name, line_b.price), (contents(b)[1][0], contents(b)[1][2], Decimal(contents(b)[1][3])))
         self.assertNotIn('Секретный поставщик', str(contents(sent)))
 
     @patch.dict('os.environ', {'B2B_SMTP_HOST': 'smtp.example', 'B2B_SMTP_FROM': 'from@example.test',

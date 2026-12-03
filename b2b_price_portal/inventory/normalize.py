@@ -209,6 +209,7 @@ def parse_configured(data, template):
                          'rrp': str(rrp) if rrp is not None else None, 'currency': template.currency.upper(),
                          'units_per_price': str(template.units_per_price),
                          'manufacturer': manufacturer, 'article': article, 'gtin': gtin, 'source_category': category,
+                         'manufacturer_explicit': bool(manufacturer), 'article_explicit': 'article' in columns,
                          'pack_size': str(pack_size), 'expected_date': expected_date.isoformat() if expected_date else None,
                          'vat_included': template.vat_included,
                          'vat_rate': None if template.vat_rate is None else str(template.vat_rate)})

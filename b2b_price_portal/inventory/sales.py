@@ -6,7 +6,7 @@ import time
 from django.utils import timezone
 from pricing import Offer as PricingOffer, Rule, calculate_price, select_offer
 from .models import (AuditEvent, CustomerOrder, CustomerOrderLine, ExchangeRate, Offer, PriceProfile,
-                     Publication, PublicationDiagnostic, PublicationLine)
+                     Publication, PublicationDependency, PublicationDiagnostic, PublicationLine)
 
 
 def offer_is_fresh(offer, now):
@@ -25,7 +25,10 @@ def prepare_profile(profile_id):
     allowed_product_ids = set(profile.allowed_products.values_list('id', flat=True))
     excluded_product_ids = set(profile.excluded_products.values_list('id', flat=True))
     if allowed_source_ids:
-        offers = offers.filter(source_id__in=allowed_source_ids)
+        from django.db.models import Q
+        pricing_source_ids = set(profile.rules.exclude(sale_source__isnull=True).values_list('sale_source_id', flat=True))
+        offers = offers.filter(Q(source_id__in=allowed_source_ids) |
+                               Q(source_id__in=pricing_source_ids, source__price_purpose='sale'))
     if allowed_category_ids:
         offers = offers.filter(product__category_id__in=allowed_category_ids)
     if allowed_product_ids:
@@ -64,7 +67,7 @@ def prepare_profile(profile_id):
     overrides = dict(profile.overrides.values_list('product_id', 'price'))
     publication = Publication.objects.create(profile=profile, sale_vat=profile.sale_vat,
                                               minimum_margin=profile.minimum_margin, rounding_step=profile.rounding_step)
-    lines, diagnostics = [], []
+    lines, diagnostics, dependency_map = [], [], {}
     for product_id, group in grouped.items():
         eligible = []
         for offer in group:
@@ -94,7 +97,8 @@ def prepare_profile(profile_id):
                                and profile.show_unquantified_available else o.quantity),
                                rate_to_byn=rates.get(o.currency.upper()), vat_included=o.vat_included,
                                vat_rate=o.vat_rate, units_per_price=o.units_per_price, fresh=offer_is_fresh(o, now))
-                               for o in group if o.source.price_purpose == 'sale' and o.available and o.source.active]
+                               for o in group if o.source.price_purpose == 'sale' and o.available and o.source.active
+                               and (not allowed_source_ids or o.source_id in allowed_source_ids)]
             selected, _, _ = select_offer(sale_candidates, profile.strict_priority)
             if selected is not None:
                 base = Decimal('0')
@@ -107,6 +111,7 @@ def prepare_profile(profile_id):
                    'category': str(offer.product.category_id), 'manufacturer': offer.product.manufacturer,
                    'supplier': offer.source.supplier}
         applicable = []
+        line_dependencies = {}
         matches = [rule for rule in rules if rule.matches(base, context) and
                    (has_cost or ((rule.fixed is not None or rule.id in rule_sources) and
                                  rule.lower is None and rule.upper is None))] if product_id not in overrides else []
@@ -136,6 +141,10 @@ def prepare_profile(profile_id):
                 if sale.vat_included:
                     net /= Decimal('1') + sale.vat_rate
                 applicable.append(Rule(rule.id, rule.priority, rule.filters, rule.lower, rule.upper, fixed=net))
+                line_dependencies[sale.pk] = {'offer_updated_at': sale.updated_at, 'raw_price': sale.price,
+                    'currency': sale.currency, 'exchange_rate': rates[sale.currency.upper()],
+                    'exchange_rate_date': rate_dates.get(sale.currency.upper()), 'vat_included': sale.vat_included,
+                    'vat_rate': sale.vat_rate, 'units_per_price': sale.units_per_price}
             else:
                 applicable.append(rule)
         if product_id in overrides:
@@ -156,12 +165,18 @@ def prepare_profile(profile_id):
                      quantity=offer.quantity, pack_size=offer.pack_size, expected_date=offer.expected_date,
                      requires_confirmation=offer.quantity is None,
                      allow_unquantified_order=profile.allow_unquantified_order if offer.quantity is None else False))
+        dependency_map[product_id] = line_dependencies
         if profile.show_rrp_diagnostics and offer.rrp is not None:
             diagnostics.append(PublicationDiagnostic(publication=publication, product_id=product_id,
                               offer_id=offer.pk, reason=f'РРЦ источника: {offer.rrp} {offer.currency}'))
     if not lines:
         raise ValueError('Нет допустимых предложений для публикации')
     PublicationLine.objects.bulk_create(lines, batch_size=500)
+    published_line_ids = dict(publication.lines.values_list('product_id', 'id'))
+    PublicationDependency.objects.bulk_create([
+        PublicationDependency(line_id=published_line_ids[product_id], offer_id=offer_id, **snapshot)
+        for product_id, dependencies in dependency_map.items() for offer_id, snapshot in dependencies.items()
+    ], batch_size=500)
     PublicationDiagnostic.objects.bulk_create(diagnostics, batch_size=500)
     return publication
 
@@ -174,9 +189,12 @@ def publish_draft(publication_id, actor=None):
     if publication.status != 'draft':
         raise ValueError('Этот выпуск уже опубликован')
     now = timezone.now()
-    for line in publication.lines.select_related('offer__source').iterator():
+    for line in publication.lines.select_related('offer__source').prefetch_related('dependencies__offer__source').iterator(chunk_size=500):
         if not offer_is_fresh(line.offer, now) or line.offer.updated_at != line.offer_updated_at:
             raise ValueError('Исходные предложения изменились; подготовьте новый черновик')
+        if any(not offer_is_fresh(dep.offer, now) or dep.offer.updated_at != dep.offer_updated_at
+               for dep in line.dependencies.all()):
+            raise ValueError('Источники отпускной цены изменились; подготовьте новый черновик')
     publication.status = 'published'
     publication.published_at = now
     publication.save(update_fields=['status', 'published_at'])
@@ -207,7 +225,7 @@ def _place_order(organisation, publication_id, idempotency_key, address, contact
         raise ValueError('Прайс изменился: требуется повторное подтверждение')
     if latest.published_at < now - timedelta(hours=profile.maximum_age_hours):
         raise ValueError('Прайс устарел')
-    lines = list(latest.lines.select_related('offer', 'offer__source').filter(pk__in=quantities))
+    lines = list(latest.lines.select_related('offer', 'offer__source').prefetch_related('dependencies__offer__source').filter(pk__in=quantities))
     if len(lines) != len(quantities):
         raise ValueError('Товар отсутствует в публикации')
     total = Decimal('0')
@@ -222,6 +240,9 @@ def _place_order(organisation, publication_id, idempotency_key, address, contact
                 (line.offer.quantity is None and (not line.allow_unquantified_order or line.offer.stock_status != 'available')) or
                 (line.offer.quantity is not None and amount > line.offer.quantity)):
             raise ValueError('Наличие или условия изменились: требуется новый прайс')
+        if any(not offer_is_fresh(dep.offer, now) or dep.offer.updated_at != dep.offer_updated_at
+               for dep in line.dependencies.all()):
+            raise ValueError('Отпускная цена изменилась: требуется новый прайс')
         total += line.price * amount
         if total > Decimal('9999999999999999.99'):
             raise ValueError('Превышена допустимая сумма заказа')

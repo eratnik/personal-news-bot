@@ -129,6 +129,13 @@ def apply_snapshot(run_id, actor=None):
     mappings, missing = {}, []
     for row in updates:
         product = matches.get(row['sku'])
+        if product is not None:
+            if (row.get('manufacturer_explicit') and row.get('manufacturer') and
+                    product.manufacturer_norm != row['manufacturer'].strip().casefold()):
+                raise ValueError(f"Конфликт производителя, строка {row['source_row']}")
+            if (row.get('article_explicit') and row.get('article') and
+                    product.article_norm != row['article'].strip().casefold()):
+                raise ValueError(f"Конфликт каталожного артикула, строка {row['source_row']}")
         if product is None and row.get('manufacturer') and row.get('article'):
             possible = list(Product.objects.filter(manufacturer_norm=row['manufacturer'].strip().casefold(),
                             article_norm=row['article'].strip().casefold())[:2])

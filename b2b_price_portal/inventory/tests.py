@@ -670,6 +670,32 @@ class RegistrationTests(TestCase):
 
 
 class WorkerRecoveryTests(TestCase):
+    def test_worker_skips_disabled_settings_and_does_not_run_future_jobs(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from inventory.management.commands.b2b_worker import tick
+        now = timezone.now()
+        source = Source.objects.create(name='Отключённый', supplier='S', active=False)
+        mailbox = Mailbox.objects.create(name='Отключённый', host='imap.example.test', username='u',
+                                         password_env='B2B_IMAP_TEST', active=False)
+        profile = PriceProfile.objects.create(name='Ручная публикация', auto_publish=False)
+        source_job = SourceJob.objects.create(source=source, scheduled_for=now)
+        mail_job = MailJob.objects.create(mailbox=mailbox, scheduled_for=now)
+        publish_job = PublicationJob.objects.create(profile=profile, scheduled_for=now)
+        future_source = Source.objects.create(name='Будущий', supplier='S')
+        future = SourceJob.objects.create(source=future_source, scheduled_for=now + timedelta(hours=1))
+        with patch('inventory.management.commands.b2b_worker.check_url') as fetch, \
+             patch('inventory.management.commands.b2b_worker.poll_mailbox') as poll, \
+             patch('inventory.management.commands.b2b_worker.publish_profile') as publish:
+            tick(now)
+            fetch.assert_not_called(); poll.assert_not_called(); publish.assert_not_called()
+        for job in (source_job, mail_job, publish_job):
+            job.refresh_from_db()
+            self.assertEqual(job.status, 'skipped')
+            self.assertIn('отключ', job.error.lower())
+        future.refresh_from_db()
+        self.assertEqual(future.status, 'pending')
+
     def test_delivery_waits_for_queued_publication_of_its_profile(self):
         from datetime import timedelta
         from django.utils import timezone
@@ -679,8 +705,8 @@ class WorkerRecoveryTests(TestCase):
         source = Source.objects.create(name='S', supplier='S')
         product = Product.objects.create(code='P', manufacturer='A', article='P', name='P')
         Offer.objects.create(source=source, product=product, source_code='P', price=100, quantity=1)
-        first_profile = PriceProfile.objects.create(name='First')
-        profile = PriceProfile.objects.create(name='P')
+        first_profile = PriceProfile.objects.create(name='First', auto_publish=True)
+        profile = PriceProfile.objects.create(name='P', auto_publish=True)
         publish_profile(profile.pk)
         org = Organisation.objects.create(name='O', profile=profile)
         recipient = MailRecipient.objects.create(organisation=org, email='buyer@example.test', mode='attachment', scheduled_time=scheduled)

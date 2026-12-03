@@ -42,12 +42,14 @@ def tick(now=None):
         if local >= target and profile.publications.filter(status='published').exists():
             PublicationJob.objects.get_or_create(profile=profile, scheduled_for=target)
     with transaction.atomic():
-        job = SourceJob.objects.select_for_update().filter(status='pending').order_by('scheduled_for', 'id').first()
+        job = SourceJob.objects.select_for_update().filter(status='pending', scheduled_for__lte=now).order_by('scheduled_for', 'id').first()
         if job:
             job.status = 'running'
             job.attempts += 1
             job.save(update_fields=['status', 'attempts', 'updated_at'])
-    if job:
+    if job and not job.source.active:
+        SourceJob.objects.filter(pk=job.pk).update(status='skipped', error='Источник отключён')
+    elif job:
         try:
             run, created = check_url(job.source)
             if run.status == 'review':
@@ -62,12 +64,14 @@ def tick(now=None):
         else:
             SourceJob.objects.filter(pk=job.pk).update(status='done', error='')
     with transaction.atomic():
-        mail_job = MailJob.objects.select_for_update().filter(status='pending').order_by('scheduled_for', 'id').first()
+        mail_job = MailJob.objects.select_for_update().filter(status='pending', scheduled_for__lte=now).order_by('scheduled_for', 'id').first()
         if mail_job:
             mail_job.status = 'running'
             mail_job.attempts += 1
             mail_job.save(update_fields=['status', 'attempts', 'updated_at'])
-    if mail_job:
+    if mail_job and not mail_job.mailbox.active:
+        MailJob.objects.filter(pk=mail_job.pk).update(status='skipped', error='Почтовый ящик отключён')
+    elif mail_job:
         try:
             count = poll_mailbox(mail_job.mailbox)
         except Exception:
@@ -76,11 +80,13 @@ def tick(now=None):
         else:
             MailJob.objects.filter(pk=mail_job.pk).update(status='pending' if count >= 200 else 'done', error='', attempts=0)
     with transaction.atomic():
-        publish_job = PublicationJob.objects.select_for_update().filter(status='pending').order_by('scheduled_for', 'id').first()
+        publish_job = PublicationJob.objects.select_for_update().filter(status='pending', scheduled_for__lte=now).order_by('scheduled_for', 'id').first()
         if publish_job:
             publish_job.status = 'running'
             publish_job.save(update_fields=['status', 'updated_at'])
-    if publish_job:
+    if publish_job and not publish_job.profile.auto_publish:
+        PublicationJob.objects.filter(pk=publish_job.pk).update(status='skipped', error='Автопубликация отключена')
+    elif publish_job:
         try:
             publish_profile(publish_job.profile_id)
         except Exception:
@@ -104,7 +110,7 @@ def tick(now=None):
     if delivery:
         deliver(delivery.pk)
     with transaction.atomic():
-        maintenance = MaintenanceJob.objects.select_for_update().filter(status='pending').order_by('scheduled_for', 'id').first()
+        maintenance = MaintenanceJob.objects.select_for_update().filter(status='pending', scheduled_for__lte=now).order_by('scheduled_for', 'id').first()
         if maintenance:
             maintenance.status = 'running'
             maintenance.save(update_fields=['status', 'updated_at'])

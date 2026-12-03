@@ -65,3 +65,59 @@ class ThreeSourceAcceptance(TestCase):
         bad, _ = stage_configured(csv_source, csv_template, csv_content.replace(b'0012345678905', b'9876543210123'))
         with self.assertRaisesRegex(ValueError, 'GTIN'):
             apply_snapshot(bad.pk)
+
+
+@skipUnless(os.environ.get('B2B_SUPPLIER_SAMPLE_XLSX'), 'Передайте путь к частному примеру XLSX')
+class SupplierWorkbookAcceptance(TestCase):
+    def test_isolated_review_import_publication_and_customer_export(self):
+        from django.contrib.auth import get_user_model
+        from django.urls import reverse
+        from openpyxl import load_workbook
+        from .delivery import issue_token
+        from .models import Category, ImportRowExclusion, Organisation, PriceProfile, SourceCategoryMap
+        from .sales import publish_profile
+
+        content = Path(os.environ['B2B_SUPPLIER_SAMPLE_XLSX']).read_bytes()
+        source = Source.objects.create(name='Тестовый источник', supplier='Тест')
+        template = SourceTemplate.objects.create(source=source, name='Проверка', version=1, file_type='xlsx',
+            sheet=0, first_row=4, category_header_rows=True,
+            columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 4}, source_key_columns=[0, 7],
+            expected_headers={'1:0': 'Код', '1:1': 'Наименование', '1:7': 'Артикул',
+                              '3:2': 'Цена', '3:4': 'Количество'})
+        run, _ = stage_configured(source, template, content)
+        self.assertTrue(run.auto_safe_structure)
+        self.assertGreater(len(run.rows), 9000)
+        self.assertEqual(len(run.errors), 1)
+        self.assertIn('Составной ключ', run.errors[0]['error'])
+        self.assertEqual(run.status, 'error')
+        with self.assertRaises(ValueError):
+            apply_snapshot(run.pk)
+        ImportRowExclusion.objects.create(run=run, row_number=run.errors[0]['row'], reason='Изолированная проверка')
+
+        products = [Product(code=f'TEST-{i:06}', manufacturer='TEST', manufacturer_norm='test',
+                            article=f'A{i:06}', article_norm=f'a{i:06}', name='Тестовая карточка')
+                    for i in range(len(run.rows))]
+        Product.objects.bulk_create(products, batch_size=500)
+        SourceMatch.objects.bulk_create([SourceMatch(source=source, source_code=row['sku'], product=product)
+                                         for row, product in zip(run.rows, products)], batch_size=500)
+        category_name = next(row['source_category'] for row in run.rows if row.get('source_category'))
+        category = Category.objects.create(name='Тестовая категория')
+        SourceCategoryMap.objects.create(source=source, source_category=category_name, category=category)
+        apply_snapshot(run.pk, allow_excluded=True)
+        self.assertEqual(Offer.objects.filter(source=source, available=True).count(), len(run.rows))
+        self.assertTrue(Product.objects.filter(category=category).exists())
+        profile = PriceProfile.objects.create(name='Тестовый покупатель')
+        profile.allowed_sources.add(source)
+        publication = publish_profile(profile.pk)
+        self.assertGreater(publication.lines.count(), 0)
+        org = Organisation.objects.create(name='Тестовая организация', profile=profile)
+        user = get_user_model().objects.create_user('sample-buyer', password='synthetic-password')
+        org.users.add(user)
+        self.client.force_login(user)
+        workbook = self.client.get(reverse('buyer_download', args=[org.pk]))
+        by_link = self.client.get(reverse('token_download', args=[issue_token(org)]))
+        self.assertEqual((workbook.status_code, by_link.status_code), (200, 200))
+        first = list(load_workbook(BytesIO(workbook.content), read_only=True, data_only=True).active.values)
+        second = list(load_workbook(BytesIO(by_link.content), read_only=True, data_only=True).active.values)
+        self.assertEqual(first, second)
+        self.assertEqual(len(first) - 1, publication.lines.count())

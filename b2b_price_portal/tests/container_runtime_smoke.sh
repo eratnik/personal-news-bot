@@ -4,8 +4,10 @@ set -eu
 image="${1:?pass the locally built image}"
 data_dir="$(mktemp -d)"
 container_id=""
+network="b2b-smoke-${GITHUB_RUN_ID:-local}-$$"
 cleanup() {
   if [ -n "$container_id" ]; then docker rm -f "$container_id" >/dev/null 2>&1 || true; fi
+  docker network rm "$network" >/dev/null 2>&1 || true
   rm -rf -- "$data_dir"
 }
 trap cleanup EXIT
@@ -14,7 +16,8 @@ cat > "$data_dir/options.json" <<'JSON'
  "trusted_proxy_cidr":"172.16.0.0/12","admin_username":"smoke-admin",
  "admin_password":"synthetic-only-password","smtp_port":587}
 JSON
-container_id="$(docker run -d -p 127.0.0.1:18098:8098 -v "$data_dir:/data" "$image")"
+docker network create --subnet 172.30.32.0/23 "$network" >/dev/null
+container_id="$(docker run -d --network "$network" --ip 172.30.32.10 -p 127.0.0.1:18098:8098 -v "$data_dir:/data" "$image")"
 ready() {
   for _ in $(seq 1 60); do
     code="$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' \
@@ -27,6 +30,8 @@ ready() {
   return 1
 }
 ready
+docker run --rm --network "$network" --ip 172.30.32.2 --entrypoint python "$image" /app/tests/ingress_probe.py trusted
+docker run --rm --network "$network" --ip 172.30.32.3 --entrypoint python "$image" /app/tests/ingress_probe.py untrusted
 admin_code="$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' \
   -H 'Host: portal.example.test' -H 'X-Forwarded-Proto: https' http://127.0.0.1:18098/admin/)"
 [ "$admin_code" = 404 ]

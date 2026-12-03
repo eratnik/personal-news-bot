@@ -97,6 +97,17 @@ class ImportSnapshotTests(TestCase):
             apply_snapshot(run.pk)
         self.assertTrue(Offer.objects.get(source_code='002').available)
 
+    def test_truncated_csv_in_optional_column_preserves_previous_snapshot(self):
+        template = SourceTemplate.objects.create(source=self.source, name='CSV', version=1, file_type='csv',
+                    columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3})
+        content = b'code;name;price;stock;note\n001;test;100;2;"unfinished\n'
+        run, _ = stage_configured(self.source, template, content)
+        self.assertEqual(run.status, 'error')
+        self.assertTrue(any('структура CSV' in error['error'] for error in run.errors))
+        with self.assertRaises(ValueError):
+            apply_snapshot(run.pk, override_thresholds=True, allow_excluded=True)
+        self.assertTrue(Offer.objects.get(source_code='002').available)
+
     def test_staff_can_exclude_a_specific_error_only_for_manual_application(self):
         from .models import AuditEvent, ImportRowExclusion
         SourceMatch.objects.create(source=self.source, source_code='001', product=self.product)

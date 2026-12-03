@@ -29,13 +29,16 @@ def rows_from_csv(data: bytes, config: TableConfig):
         raise ValueError('Некорректный номер строки')
     try:
         with io.TextIOWrapper(io.BytesIO(data), encoding=config.encoding, newline='') as stream:
-            for number, row in enumerate(csv.reader(stream, delimiter=config.delimiter), 1):
+            reader = csv.reader(stream, delimiter=config.delimiter, strict=True)
+            for number, row in enumerate(reader, 1):
                 if number > MAX_ROWS + config.first_row - 1:
                     raise ValueError('Превышено ограничение числа строк')
                 if number >= config.first_row:
                     yield number, row
     except UnicodeError as exc:
         raise ValueError('Не удалось декодировать CSV') from exc
+    except csv.Error as exc:
+        raise ValueError(f'Повреждённая структура CSV около строки {reader.line_num}') from exc
 
 
 def rows_from_xlsx(data: bytes, config: TableConfig):

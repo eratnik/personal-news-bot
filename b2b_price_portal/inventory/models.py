@@ -264,6 +264,17 @@ class PriceProfile(models.Model):
     def __str__(self): return self.name
 
 
+class ProfileSourcePriority(models.Model):
+    profile = models.ForeignKey(PriceProfile, on_delete=models.CASCADE, related_name='source_priorities')
+    source = models.ForeignKey(Source, on_delete=models.PROTECT)
+    priority = models.PositiveIntegerField('Приоритет (меньше — выше)')
+
+    class Meta:
+        verbose_name = 'Приоритет источника для профиля'
+        verbose_name_plural = 'Приоритеты источников для профиля'
+        constraints = [models.UniqueConstraint(fields=['profile', 'source'], name='profile_source_priority_unique')]
+
+
 class ExchangeRate(models.Model):
     currency = models.CharField(max_length=3)
     date = models.DateField()

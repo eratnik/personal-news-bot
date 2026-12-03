@@ -537,6 +537,25 @@ class RetentionTests(TestCase):
 
 
 class PricingAcceptanceTests(TestCase):
+    def test_profile_source_priorities_override_global_without_affecting_other_profiles(self):
+        from .models import ProfileSourcePriority
+        product = Product.objects.create(code='P', manufacturer='A', article='P', name='Товар')
+        first = Source.objects.create(name='S1', supplier='S1', priority=0)
+        own = Source.objects.create(name='Свой склад', supplier='Свой', priority=10)
+        Offer.objects.create(source=first, product=product, source_code='P', price=95, quantity=3)
+        Offer.objects.create(source=own, product=product, source_code='P', price=100, quantity=3)
+        global_profile = PriceProfile.objects.create(name='Общий', strict_priority=True)
+        special = PriceProfile.objects.create(name='Особый', strict_priority=True)
+        ProfileSourcePriority.objects.create(profile=special, source=own, priority=0)
+        ProfileSourcePriority.objects.create(profile=special, source=first, priority=1)
+        self.assertEqual(publish_profile(global_profile.pk).lines.get().offer.source, first)
+        self.assertEqual(publish_profile(special.pk).lines.get().offer.source, own)
+        special.strict_priority = False
+        special.save()
+        self.assertEqual(publish_profile(special.pk).lines.get().offer.source, first)
+        Offer.objects.filter(source=own).update(price=95)
+        self.assertEqual(publish_profile(special.pk).lines.get().offer.source, own)
+
     def test_vat_availability_priority_and_margin(self):
         product = Product.objects.create(code='001', manufacturer='A', article='001', name='Товар')
         first = Source.objects.create(name='S1', supplier='S1', priority=0)

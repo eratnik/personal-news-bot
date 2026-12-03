@@ -7,7 +7,7 @@ from django.template.response import TemplateResponse
 from django.urls import path, reverse
 from django.utils.html import format_html
 from .import_service import MAX_BYTES, apply_snapshot, check_url, stage_configured, stage_xls, template_configuration
-from .models import AuditEvent, Category, CompatibleModel, CustomerOrder, CustomerOrderLine, Delivery, DownloadToken, ExchangeRate, ImportRun, Mailbox, MailFilter, MailJob, MailMessage, MailRecipient, MaintenanceJob, OEMCode, Offer, Organisation, PriceOverride, PriceProfile, PriceRule, Product, ProductAnalog, Publication, PublicationDiagnostic, PublicationJob, PublicationLine, RegistrationRequest, Source, SourceCategoryMap, SourceJob, SourceMatch, SourceTemplate
+from .models import AuditEvent, Category, CompatibleModel, CustomerOrder, CustomerOrderLine, Delivery, DownloadToken, ExchangeRate, ImportRun, Mailbox, MailFilter, MailJob, MailMessage, MailRecipient, MaintenanceJob, OEMCode, Offer, Organisation, PriceOverride, PriceProfile, ProfileSourcePriority, PriceRule, Product, ProductAnalog, Publication, PublicationDiagnostic, PublicationJob, PublicationLine, RegistrationRequest, Source, SourceCategoryMap, SourceJob, SourceMatch, SourceTemplate
 from .delivery import issue_token, queue_delivery
 from .sales import prepare_profile, publish_draft
 
@@ -374,11 +374,17 @@ class PriceOverrideAdmin(admin.ModelAdmin):
     list_display = ('profile', 'product', 'price')
 
 
+class ProfileSourcePriorityInline(admin.TabularInline):
+    model = ProfileSourcePriority
+    extra = 0
+
+
 @admin.register(PriceProfile)
 class ProfileAdmin(admin.ModelAdmin):
     list_display = ('name', 'markup', 'maximum_age_hours')
     actions = ['publish']
     autocomplete_fields = ('allowed_products', 'excluded_products')
+    inlines = [ProfileSourcePriorityInline]
 
     @admin.action(description='Подготовить черновик выпуска')
     def publish(self, request, queryset):

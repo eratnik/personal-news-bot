@@ -21,6 +21,7 @@ def prepare_profile(profile_id):
     now = timezone.now()
     offers = Offer.objects.select_related('source', 'product', 'product__category').all()
     allowed_source_ids = set(profile.allowed_sources.values_list('id', flat=True))
+    source_priorities = dict(profile.source_priorities.values_list('source_id', 'priority'))
     allowed_category_ids = set(profile.allowed_categories.values_list('id', flat=True))
     allowed_product_ids = set(profile.allowed_products.values_list('id', flat=True))
     excluded_product_ids = set(profile.excluded_products.values_list('id', flat=True))
@@ -79,7 +80,7 @@ def prepare_profile(profile_id):
                                                           offer_id=offer.pk, reason=reason))
             else:
                 eligible.append(offer)
-        candidates = [PricingOffer(id=o.id, supplier_id=o.source_id, priority=o.source.priority,
+        candidates = [PricingOffer(id=o.id, supplier_id=o.source_id, priority=source_priorities.get(o.source_id, o.source.priority),
                        price=o.price, quantity=(Decimal('1') if o.quantity is None and o.stock_status == 'available'
                                                 and profile.show_unquantified_available else o.quantity),
                        rate_to_byn=rates.get(o.currency.upper()),
@@ -92,7 +93,7 @@ def prepare_profile(profile_id):
                                                       offer_id=offer_id, reason=reason))
         has_cost = selected is not None
         if selected is None and profile.allow_sale_without_cost and profile.minimum_margin == 0:
-            sale_candidates = [PricingOffer(id=o.id, supplier_id=o.source_id, priority=o.source.priority,
+            sale_candidates = [PricingOffer(id=o.id, supplier_id=o.source_id, priority=source_priorities.get(o.source_id, o.source.priority),
                                price=o.price, quantity=(Decimal('1') if o.quantity is None and o.stock_status == 'available'
                                and profile.show_unquantified_available else o.quantity),
                                rate_to_byn=rates.get(o.currency.upper()), vat_included=o.vat_included,

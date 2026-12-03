@@ -1,0 +1,8 @@
+{% extends "admin/base_site.html" %}
+{% block content %}
+<p>Источник: {{ source }}. Шаблон: собственный XLS, цена без НДС в BYN.</p>
+<p>После проверки необходимо подтвердить соответствия товаров и отдельно применить снимок.</p>
+<form method="post" enctype="multipart/form-data">{% csrf_token %}
+{{ form.as_p }}<button type="submit">Проверить файл</button>
+</form>
+{% endblock %}

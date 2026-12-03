@@ -1,8 +1,13 @@
 from django import forms
 from django.contrib import admin, messages
 from django.contrib.admin.helpers import ACTION_CHECKBOX_NAME
+from django.core.exceptions import PermissionDenied
+from django.shortcuts import get_object_or_404, redirect
 from django.template.response import TemplateResponse
-from .models import Category, Offer, Product, Source
+from django.urls import path, reverse
+from django.utils.html import format_html
+from .import_service import MAX_BYTES, apply_snapshot, stage_xls
+from .models import Category, ImportRun, Offer, Product, Source, SourceMatch
 
 
 class CategoryForm(forms.Form):
@@ -41,6 +46,69 @@ class OfferAdmin(admin.ModelAdmin):
 
 
 admin.site.register(Category)
-admin.site.register(Source)
+class UploadForm(forms.Form):
+    file = forms.FileField(label='Файл собственного прайса XLS')
+
+
+@admin.register(Source)
+class SourceAdmin(admin.ModelAdmin):
+    list_display = ('name', 'supplier', 'active', 'upload_link')
+
+    def get_urls(self):
+        return [path('<int:source_id>/upload/', self.admin_site.admin_view(self.upload),
+                     name='inventory_source_upload')] + super().get_urls()
+
+    @admin.display(description='Проверка XLS')
+    def upload_link(self, obj):
+        return format_html('<a href="{}">Загрузить для проверки</a>',
+                           reverse('admin:inventory_source_upload', args=[obj.pk]))
+
+    def upload(self, request, source_id):
+        source = get_object_or_404(Source, pk=source_id)
+        if not self.has_change_permission(request, source) or not request.user.has_perm('inventory.add_importrun'):
+            raise PermissionDenied
+        form = UploadForm(request.POST or None, request.FILES or None)
+        if request.method == 'POST' and form.is_valid():
+            file = form.cleaned_data['file']
+            if file.size > MAX_BYTES:
+                form.add_error('file', 'Файл превышает 10 МиБ')
+            else:
+                try:
+                    run, created = stage_xls(source, file.read())
+                    self.message_user(request, 'Файл проверен' if created else 'Этот файл уже загружен')
+                    return redirect('admin:inventory_importrun_change', run.pk)
+                except ValueError as exc:
+                    form.add_error('file', str(exc))
+        return TemplateResponse(request, 'admin/inventory/upload.html', {
+            **self.admin_site.each_context(request), 'title': 'Загрузка собственного XLS',
+            'form': form, 'source': source, 'opts': self.model._meta})
+
+
+@admin.register(ImportRun)
+class ImportRunAdmin(admin.ModelAdmin):
+    list_display = ('id', 'source', 'created_at', 'status', 'applied_at')
+    readonly_fields = ('source', 'created_at', 'content_hash', 'template_version', 'rows', 'errors', 'status', 'applied_at')
+    exclude = ('original',)
+    actions = ['apply_selected']
+
+    def has_add_permission(self, request): return False
+    def has_delete_permission(self, request, obj=None): return False
+
+    @admin.action(description='Применить один проверенный полный снимок')
+    def apply_selected(self, request, queryset):
+        if not request.user.has_perm('inventory.change_offer'):
+            raise PermissionDenied
+        if queryset.count() != 1:
+            self.message_user(request, 'Выберите одну загрузку.', messages.ERROR)
+            return
+        try:
+            apply_snapshot(queryset.first().pk)
+        except ValueError as exc:
+            self.message_user(request, str(exc), messages.ERROR)
+        else:
+            self.message_user(request, 'Снимок применён.', messages.SUCCESS)
+
+
+admin.site.register(SourceMatch)
 admin.site.site_header = 'B2B-портал — разработка'
 admin.site.site_title = 'B2B-портал'

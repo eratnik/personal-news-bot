@@ -51,6 +51,7 @@ class Offer(models.Model):
     currency = models.CharField('Валюта', max_length=3, default='BYN')
     vat_included = models.BooleanField('Цена включает НДС', default=False)
     quantity = models.DecimalField('Количество', max_digits=18, decimal_places=3, null=True, blank=True)
+    available = models.BooleanField('В текущем снимке', default=True)
     expected_date = models.DateField('Ориентировочная дата поступления', null=True, blank=True)
     updated_at = models.DateTimeField('Обновлено', auto_now=True)
 
@@ -60,3 +61,35 @@ class Offer(models.Model):
         constraints = [models.UniqueConstraint(fields=['source', 'source_code'], name='source_offer_code_unique')]
 
     def __str__(self): return f'{self.source}: {self.source_code}'
+
+
+class SourceMatch(models.Model):
+    source = models.ForeignKey(Source, on_delete=models.PROTECT)
+    source_code = models.CharField(max_length=200)
+    product = models.ForeignKey(Product, on_delete=models.PROTECT)
+
+    class Meta:
+        verbose_name = 'Подтверждённое соответствие'
+        verbose_name_plural = 'Подтверждённые соответствия'
+        constraints = [models.UniqueConstraint(fields=['source', 'source_code'], name='match_source_code_unique')]
+
+    def __str__(self): return f'{self.source}: {self.source_code} → {self.product}'
+
+
+class ImportRun(models.Model):
+    source = models.ForeignKey(Source, on_delete=models.PROTECT)
+    created_at = models.DateTimeField(auto_now_add=True)
+    content_hash = models.CharField(max_length=64)
+    template_version = models.PositiveIntegerField(default=1)
+    original = models.BinaryField()
+    rows = models.JSONField(default=list)
+    errors = models.JSONField(default=list)
+    status = models.CharField(max_length=20, choices=[('review', 'На проверке'), ('error', 'Ошибка'),
+                                                     ('applied', 'Применён')], default='review')
+    applied_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        verbose_name = 'Загрузка прайса'
+        verbose_name_plural = 'Загрузки прайсов'
+        constraints = [models.UniqueConstraint(fields=['source', 'content_hash', 'template_version'],
+                                               name='source_hash_template_unique')]

@@ -138,6 +138,8 @@ def add_to_cart(request, org_id, line_id):
             messages.warning(request, 'Прайс изменился. Проверьте корзину и примите новые условия перед добавлением товара.')
             return redirect('buyer_cart', org_id=org.pk)
         cart[key] = {'publication': publication.pk, 'items': {}, 'key': uuid.uuid4().hex}
+    if cart[key]['items'].get(str(line.pk)) != str(amount):
+        cart[key]['key'] = uuid.uuid4().hex
     cart[key]['items'][str(line.pk)] = str(amount)
     request.session['cart'] = cart
     return redirect('buyer_cart', org_id=org.pk)
@@ -148,6 +150,13 @@ def add_to_cart(request, org_id, line_id):
 @require_http_methods(['GET', 'POST'])
 def cart_view(request, org_id):
     org = buyer_org(request, org_id)
+    submitted_key = request.POST.get('idempotency_key', '') if request.method == 'POST' else ''
+    if submitted_key:
+        if len(submitted_key) > 64:
+            return HttpResponse('Некорректный ключ заказа', status=400)
+        previous = CustomerOrder.objects.filter(organisation=org, idempotency_key=submitted_key).first()
+        if previous:
+            return redirect('buyer_order', org_id=org.pk, order_id=previous.pk)
     cart = request.session.get('cart', {}).get(str(org.pk))
     if not cart:
         return render(request, 'inventory/cart.html', {'org': org, 'items': []})
@@ -158,7 +167,8 @@ def cart_view(request, org_id):
     error = None
     if request.method == 'POST':
         if 'remove' in request.POST:
-            cart['items'].pop(request.POST['remove'], None)
+            if cart['items'].pop(request.POST['remove'], None) is not None:
+                cart['key'] = uuid.uuid4().hex
             all_carts = request.session.get('cart', {})
             all_carts[str(org.pk)] = cart
             request.session['cart'] = all_carts
@@ -172,6 +182,8 @@ def cart_view(request, org_id):
                 if current_line is None:
                     raise ValueError('Товар больше недоступен')
                 quantity = checked_cart_quantity(request.POST.get('quantity', ''), current_line)
+                if cart['items'][str(old_line.pk)] != str(quantity):
+                    cart['key'] = uuid.uuid4().hex
                 cart['items'][str(old_line.pk)] = str(quantity)
                 all_carts = request.session.get('cart', {})
                 all_carts[str(org.pk)] = cart
@@ -196,6 +208,8 @@ def cart_view(request, org_id):
                 request.session['cart'] = all_carts
                 return redirect('buyer_cart', org_id=org.pk)
         else:
+            if submitted_key and submitted_key != cart['key']:
+                return HttpResponse('Корзина изменилась. Обновите страницу.', status=409)
             try:
                 order = place_order(org, publication.pk, cart['key'], request.POST.get('address', ''),
                         request.POST.get('contact', ''), request.POST.get('comment', ''),
@@ -211,6 +225,7 @@ def cart_view(request, org_id):
     replacements = {line.product_id: line for line in latest.lines.filter(product_id__in=[item[0].product_id for item in items])} if changed else {}
     changes = [(line, quantity, replacements.get(line.product_id)) for line, quantity in items] if changed else []
     return render(request, 'inventory/cart.html', {'org': org, 'items': items, 'error': error,
+                  'cart_key': cart['key'],
                   'address': request.POST.get('address', ''), 'contact': request.POST.get('contact', ''),
                   'comment': request.POST.get('comment', ''),
                   'changed': changed, 'changes': changes})

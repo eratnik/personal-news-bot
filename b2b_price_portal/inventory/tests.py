@@ -522,6 +522,32 @@ class PublicationOrderTests(TestCase):
         self.assertEqual(order.publication, latest)
         self.assertEqual(order.lines.get().quantity, Decimal('1'))
 
+    def test_checkout_replay_returns_same_order_and_stale_cart_form_is_rejected(self):
+        user = get_user_model().objects.create_user('buyer', password='test-password')
+        self.org.users.add(user)
+        publication = publish_profile(self.profile.pk)
+        line = publication.lines.get()
+        self.client.force_login(user)
+        self.client.post(reverse('buyer_add', args=[self.org.pk, line.pk]), {'quantity': '1'})
+        old_key = self.client.session['cart'][str(self.org.pk)]['key']
+        url = reverse('buyer_cart', args=[self.org.pk])
+        self.client.post(url, {'update_quantity': str(line.pk), 'quantity': '2'})
+        new_key = self.client.session['cart'][str(self.org.pk)]['key']
+        self.assertNotEqual(old_key, new_key)
+        form = {'idempotency_key': old_key, 'address': 'Адрес', 'contact': 'Контакт'}
+        self.assertEqual(self.client.post(url, form).status_code, 409)
+        self.assertFalse(CustomerOrder.objects.exists())
+        form['idempotency_key'] = new_key
+        first = self.client.post(url, form)
+        second = self.client.post(url, form)
+        self.assertEqual(first.status_code, 302)
+        self.assertEqual(first.url, second.url)
+        self.assertEqual(CustomerOrder.objects.count(), 1)
+        self.client.post(reverse('buyer_add', args=[self.org.pk, line.pk]), {'quantity': '1'})
+        current_cart = self.client.session['cart'][str(self.org.pk)]
+        self.assertEqual(self.client.post(url, form).url, first.url)
+        self.assertEqual(self.client.session['cart'][str(self.org.pk)], current_cart)
+
 
 class RegistrationTests(TestCase):
     def test_registration_is_inactive_until_review(self):

@@ -57,7 +57,8 @@ def prepare_profile(profile_id):
             continue
         filters = tuple((name, str(value)) for name, value in (
             ('source', item.source_id), ('product', item.product_id), ('category', item.category_id),
-            ('manufacturer', item.manufacturer or None), ('supplier', item.supplier or None)) if value is not None)
+            ('manufacturer', item.manufacturer.strip().casefold() or None),
+            ('supplier', item.supplier.strip().casefold() or None)) if value is not None)
         rules.append(Rule(item.pk, item.priority, filters, item.lower, item.upper,
                           item.percent, item.addend, item.fixed))
         if item.sale_source_id:
@@ -109,8 +110,8 @@ def prepare_profile(profile_id):
         if offer.pack_size <= 0:
             raise ValueError('Некорректная кратность упаковки')
         context = {'source': str(offer.source_id), 'product': str(product_id),
-                   'category': str(offer.product.category_id), 'manufacturer': offer.product.manufacturer,
-                   'supplier': offer.source.supplier}
+                   'category': str(offer.product.category_id), 'manufacturer': offer.product.manufacturer.strip().casefold(),
+                   'supplier': offer.source.supplier.strip().casefold()}
         applicable = []
         line_dependencies = {}
         matches = [rule for rule in rules if rule.matches(base, context) and

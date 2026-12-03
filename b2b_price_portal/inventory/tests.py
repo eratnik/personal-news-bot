@@ -761,6 +761,16 @@ class RetentionTests(TestCase):
 
 
 class PricingAcceptanceTests(TestCase):
+    def test_rule_matches_manufacturer_and_supplier_without_case_or_edge_spaces(self):
+        product = Product.objects.create(code='P', manufacturer='  Атлант ', article='P', name='Товар')
+        source = Source.objects.create(name='Закупка', supplier=' Компания ')
+        Offer.objects.create(source=source, product=product, source_code='P', price=100, quantity=1)
+        profile = PriceProfile.objects.create(name='Опт')
+        PriceRule.objects.create(profile=profile, manufacturer='атЛАНТ', supplier='КОМПАНИЯ', percent=Decimal('.2'))
+        self.assertEqual(publish_profile(profile.pk).lines.get().price, Decimal('120'))
+        PriceRule.objects.filter(profile=profile).update(supplier='Другой')
+        self.assertEqual(publish_profile(profile.pk).lines.get().price, Decimal('100'))
+
     def test_profile_source_priorities_override_global_without_affecting_other_profiles(self):
         from .models import ProfileSourcePriority
         product = Product.objects.create(code='P', manufacturer='A', article='P', name='Товар')

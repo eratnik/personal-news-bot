@@ -65,7 +65,7 @@ def bounded(value, max_integer_digits, decimal_places):
     return result
 
 
-def parse_configured(data, template):
+def parse_configured(data, template, *, allow_empty_variant=False):
     if template.price_variants:
         from copy import copy
         if template.mode != 'full' or not isinstance(template.price_variants, list) or len(template.price_variants) > 10:
@@ -82,7 +82,7 @@ def parse_configured(data, template):
             single = copy(template)
             single.price_variants = []
             single.columns = dict(template.columns, price=price_col, stock=stock_col)
-            rows, errors = parse_configured(data, single)
+            rows, errors = parse_configured(data, single, allow_empty_variant=True)
             for row in rows:
                 row['variant'] = name
             for error in errors:
@@ -91,6 +91,8 @@ def parse_configured(data, template):
             all_errors.extend(errors)
             if len(all_rows) > 200000:
                 raise ValueError('Превышено ограничение числа предложений')
+        if not all_rows:
+            all_errors.append({'row': None, 'error': 'Нет товарных строк'})
         return all_rows, all_errors
     columns = template.columns
     required = ('sku', 'name', 'price', 'stock')
@@ -134,7 +136,22 @@ def parse_configured(data, template):
             name = values[columns['name']]
             if not isinstance(name, str) or not name.strip():
                 raise ValueError('Отсутствует наименование')
-            price = bounded(values[columns['price']], 14, 4)
+            raw_stock = values[columns['stock']]
+            stock_map = {str(key).strip().casefold(): value for key, value in template.stock_values.items()}
+            mapped = stock_map.get(str(raw_stock).strip().casefold(), raw_stock)
+            if mapped in (None, '', 'unknown', 'available'):
+                stock = None
+                stock_status = 'available' if mapped == 'available' else 'unknown'
+            elif isinstance(mapped, str) and mapped.strip().endswith('+'):
+                stock_status = 'range'
+                stock = bounded(mapped.strip()[:-1], 15, 3) if template.range_lower_bound else None
+            else:
+                stock_status = 'quantity'
+                stock = bounded(mapped, 15, 3)
+            raw_price = values[columns['price']]
+            if template.mode == 'full' and raw_price in (None, '') and stock_status == 'quantity' and stock == 0:
+                continue
+            price = bounded(raw_price, 14, 4)
             def text_column(name, default=''):
                 index = columns.get(name)
                 if index is None:
@@ -187,21 +204,6 @@ def parse_configured(data, template):
                             expected_date = datetime.strptime(str(raw_date).strip(), '%d.%m.%Y').date()
                         except ValueError as exc:
                             raise ValueError('Неизвестный формат даты поступления') from exc
-            raw_stock = values[columns['stock']]
-            stock_map = {str(key).strip().casefold(): value for key, value in template.stock_values.items()}
-            mapped = stock_map.get(str(raw_stock).strip().casefold(), raw_stock)
-            if mapped in (None, '', 'unknown', 'available'):
-                stock = None
-                stock_status = 'available' if mapped == 'available' else 'unknown'
-            elif isinstance(mapped, str) and mapped.strip().endswith('+'):
-                stock_status = 'range'
-                if not template.range_lower_bound:
-                    stock = None
-                else:
-                    stock = bounded(mapped.strip()[:-1], 15, 3)
-            else:
-                stock_status = 'quantity'
-                stock = bounded(mapped, 15, 3)
             rows.append({'source_row': row_number, 'sku': sku, 'name': name.strip(),
                          'operation': 'update',
                          'purchase_price': str(price), 'stock': None if stock is None else str(stock),
@@ -215,6 +217,6 @@ def parse_configured(data, template):
                          'vat_rate': None if template.vat_rate is None else str(template.vat_rate)})
         except ValueError as exc:
             errors.append({'row': row_number, 'error': str(exc)})
-    if not rows:
+    if not rows and not allow_empty_variant:
         errors.append({'row': None, 'error': 'Нет товарных строк'})
     return rows, errors

@@ -191,6 +191,25 @@ class ImportSnapshotTests(TestCase):
         self.assertEqual(line.offer.variant, 'B')
         self.assertEqual(line.purchase_base, Decimal('100'))
 
+    def test_unavailable_variant_without_price_does_not_block_other_variant(self):
+        SourceMatch.objects.create(source=self.source, source_code='001', product=self.product)
+        self.source.row_change_limit = Decimal('1')
+        self.source.save()
+        template = SourceTemplate.objects.create(source=self.source, name='Варианты', version=1, file_type='csv',
+                    columns={'sku': 0, 'name': 1}, price_variants=[{'name': 'A', 'price': 2, 'stock': 3},
+                                                                  {'name': 'B', 'price': 4, 'stock': 5}])
+        data = b'code;name;price1;stock1;price2;stock2\n001;test;;0;100;3\n'
+        run, _ = stage_configured(self.source, template, data)
+        self.assertEqual(run.errors, [])
+        apply_snapshot(run.pk)
+        publication = publish_profile(PriceProfile.objects.create(name='P').pk)
+        self.assertEqual(publication.lines.get().offer.variant, 'B')
+        missing_price, _ = stage_configured(self.source, template, data.replace(b';;0;', b';;2;'))
+        self.assertEqual(missing_price.status, 'error')
+        with self.assertRaises(ValueError):
+            apply_snapshot(missing_price.pk)
+        self.assertTrue(Offer.objects.get(source=self.source, source_code='001', variant='B').available)
+
     def test_trusted_source_can_create_new_card_only_when_enabled(self):
         template = SourceTemplate.objects.create(source=self.source, name='CSV', version=1, file_type='csv',
                    default_manufacturer='BRAND', columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3})

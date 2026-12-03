@@ -3,6 +3,13 @@
 <p>Источник: {{ run.source }}. Загрузка № {{ run.pk }} от {{ run.created_at }}.</p>
 <p><a href="{% url 'admin:inventory_importrun_change' run.pk %}" target="_blank" rel="noopener">Открыть предпросмотр загрузки</a></p>
 <p>Порог изменения числа строк: {{ run.source.row_change_limit }}; порог изменения цены: {{ run.source.price_change_limit }}. Значения заданы долями.</p>
+<p>Активных предложений: {{ summary.old_count }}. В загрузке: {{ summary.incoming_count }}. Новых: {{ summary.added_count }}; исчезнут или удаляются: {{ summary.removed_count }}; изменили цену: {{ summary.changed_count }}.</p>
+{% if summary.price_changes %}
+<table><thead><tr><th>Код источника</th><th>Вариант</th><th>Прежняя цена</th><th>Новая цена</th><th>Валюта прежней цены</th></tr></thead><tbody>
+{% for magnitude, code, variant, old, new, currency in summary.price_changes %}<tr><td>{{ code }}</td><td>{{ variant }}</td><td>{{ old }}</td><td>{{ new }}</td><td>{{ currency }}</td></tr>{% endfor %}
+</tbody></table>
+{% if summary.truncated %}<p>Показаны 50 наибольших относительных изменений; остальные изменения необходимо проверить в исходном файле.</p>{% endif %}
+{% endif %}
 <p>Подтвердите проверку изменений в загрузке. Проверки структуры, сопоставления и конфликтов идентификаторов остаются обязательными.</p>
 <form method="post">{% csrf_token %}
   <input type="hidden" name="{{ action_checkbox_name }}" value="{{ run.pk }}">

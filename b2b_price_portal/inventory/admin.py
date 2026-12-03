@@ -12,6 +12,34 @@ from .delivery import issue_token, queue_delivery
 from .sales import prepare_profile, publish_draft
 
 
+def import_change_summary(run, limit=50):
+    from decimal import Decimal
+    current = {(code, variant): (price, currency) for code, variant, price, currency in
+               Offer.objects.filter(source_id=run.source_id, available=True)
+               .values_list('source_code', 'variant', 'price', 'currency').iterator(chunk_size=1000)}
+    incoming, removed_codes, price_changes = set(), set(), []
+    for row in run.rows:
+        code = row['sku']
+        if row.get('operation') == 'delete':
+            removed_codes.add(code)
+            continue
+        key = (code, row.get('variant', ''))
+        incoming.add(key)
+        previous = current.get(key)
+        new_price = Decimal(row['purchase_price'])
+        if previous is not None and previous[0] != new_price:
+            old_price, currency = previous
+            magnitude = abs(new_price - old_price) / old_price if old_price else Decimal('Infinity')
+            price_changes.append((magnitude, code, key[1], old_price, new_price, currency))
+    removed = sum(1 for code, variant in current if
+                  (code in removed_codes if run.is_delta else (code, variant) not in incoming))
+    price_changes.sort(key=lambda item: (-item[0], item[1], item[2]))
+    return {'old_count': len(current), 'incoming_count': len(incoming),
+            'added_count': len(incoming - current.keys()), 'removed_count': removed,
+            'changed_count': len(price_changes), 'price_changes': price_changes[:limit],
+            'truncated': len(price_changes) > limit}
+
+
 class CategoryForm(forms.Form):
     category = forms.ModelChoiceField(label='Категория', queryset=Category.objects.all())
 
@@ -304,7 +332,8 @@ class ImportRunAdmin(admin.ModelAdmin):
         if 'confirm_threshold_override' not in request.POST:
             return TemplateResponse(request, 'admin/inventory/confirm_import_override.html', {
                 **self.admin_site.each_context(request), 'title': 'Подтверждение изменений прайса',
-                'run': run, 'action_checkbox_name': ACTION_CHECKBOX_NAME, 'opts': self.model._meta})
+                'run': run, 'summary': import_change_summary(run),
+                'action_checkbox_name': ACTION_CHECKBOX_NAME, 'opts': self.model._meta})
         try:
             apply_snapshot(run.pk, actor=request.user, override_thresholds=True)
         except ValueError as exc:

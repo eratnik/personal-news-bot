@@ -88,7 +88,10 @@ class ImportSnapshotTests(TestCase):
         self.client.force_login(get_user_model().objects.create_superuser('reviewer', password='test-password'))
         url = reverse('admin:inventory_importrun_changelist')
         data = {'action': 'apply_after_threshold_review', '_selected_action': [str(run.pk)]}
-        self.assertEqual(self.client.post(url, data).status_code, 200)
+        response = self.client.post(url, data)
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, '151')
+        self.assertEqual(response.context['summary']['changed_count'], 1)
         self.assertEqual(Offer.objects.get(source_code='002').price, Decimal('100'))
         data['confirm_threshold_override'] = '1'
         self.assertEqual(self.client.post(url, data).status_code, 302)

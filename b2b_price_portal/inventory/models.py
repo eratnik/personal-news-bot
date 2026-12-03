@@ -185,6 +185,10 @@ class SourceTemplate(models.Model):
                         help_text='Номера колонок с нуля и ожидаемый текст, например {"0":"Артикул"}')
     encoding = models.CharField('Кодировка CSV', max_length=20, choices=[('utf-8-sig', 'UTF-8'), ('cp1251', 'Windows-1251')], default='utf-8-sig')
     delimiter = models.CharField('Разделитель CSV', max_length=1, default=';')
+    price_decimal_separator = models.CharField('Десятичный разделитель цены', max_length=1, blank=True, default='',
+        choices=[('', 'Автоматически (запятая или точка)'), (',', 'Запятая'), ('.', 'Точка')])
+    price_thousands_separator = models.CharField('Разделитель тысяч в цене', max_length=5, blank=True, default='',
+        choices=[('', 'Нет'), ('space', 'Пробел'), (',', 'Запятая'), ('.', 'Точка')])
     # Zero-based column numbers; sku, name, price and stock are required.
     columns = models.JSONField('Номера колонок', default=dict, help_text='Например: {"sku":0,"name":1,"price":2,"stock":3}; нумерация с нуля')
     stock_values = models.JSONField('Значения наличия', default=dict, blank=True, help_text='Например: {"есть":"available", "нет":0}')

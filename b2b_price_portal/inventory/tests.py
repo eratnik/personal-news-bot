@@ -96,6 +96,30 @@ class ImportSnapshotTests(TestCase):
         self.assertTrue(created)
         self.assertIsNone(second.rows[0]['stock'])
 
+    def test_explicit_price_format_parses_thousands_and_rejects_bad_grouping(self):
+        SourceMatch.objects.create(source=self.source, source_code='001', product=self.product)
+        self.source.row_change_limit = Decimal('1')
+        self.source.save()
+        template = SourceTemplate.objects.create(source=self.source, name='CSV', version=1, file_type='csv',
+                    columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3},
+                    price_decimal_separator='.', price_thousands_separator=',')
+        content = b'code;name;price;stock\n001;test;1,234.56;3\n'
+        run, _ = stage_configured(self.source, template, content)
+        self.assertEqual(run.errors, [])
+        apply_snapshot(run.pk)
+        self.assertEqual(Offer.objects.get(source=self.source, source_code='001').price, Decimal('1234.56'))
+        bad, _ = stage_configured(self.source, template, content.replace(b'1,234.56', b'12,34.56'))
+        self.assertEqual(bad.status, 'error')
+        with self.assertRaises(ValueError):
+            apply_snapshot(bad.pk)
+        self.assertEqual(Offer.objects.get(source=self.source, source_code='001').price, Decimal('1234.56'))
+        template.price_decimal_separator = ','
+        template.price_thousands_separator = 'space'
+        template.save()
+        space, _ = stage_configured(self.source, template, content.replace(b'1,234.56', '1\u00a0234,56'.encode()))
+        self.assertEqual(space.errors, [])
+        self.assertEqual(Decimal(space.rows[0]['purchase_price']), Decimal('1234.56'))
+
     def test_header_change_blocks_staging_and_incomplete_guard_blocks_auto(self):
         template = SourceTemplate.objects.create(source=self.source, name='CSV', version=1, file_type='csv',
                     columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3},

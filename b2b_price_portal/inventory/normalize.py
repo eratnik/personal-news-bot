@@ -1,6 +1,7 @@
 """Normalize configured tabular inputs without guessing identifier values."""
 from decimal import Decimal, InvalidOperation
 from datetime import date, datetime
+import re
 from .tabular import TableConfig, rows_from_csv, rows_from_xls, rows_from_xlsx
 
 
@@ -63,6 +64,29 @@ def bounded(value, max_integer_digits, decimal_places):
     if result >= Decimal(10) ** max_integer_digits or (result != 0 and fractional_exponent < -decimal_places):
         raise ValueError('Значение превышает допустимую точность или диапазон')
     return result
+
+
+def configured_price(value, template):
+    decimal = template.price_decimal_separator
+    thousands = template.price_thousands_separator
+    if decimal not in ('', '.', ',') or thousands not in ('', '.', ',', 'space'):
+        raise ValueError('Некорректный формат цены')
+    if thousands and (not decimal or decimal == thousands):
+        raise ValueError('Разделители цены должны быть различны; укажите десятичный разделитель')
+    if thousands == 'space':
+        thousands = ' '
+    if not isinstance(value, str) or not decimal:
+        return bounded(value, 14, 4)
+    text = value.strip().replace('\u00a0', ' ')
+    integer = r'\d+'
+    if thousands:
+        sep = re.escape(thousands)
+        integer = rf'(?:\d{{1,3}}(?:{sep}\d{{3}})+|\d+)'
+    if not re.fullmatch(integer + rf'(?:{re.escape(decimal)}\d+)?', text):
+        raise ValueError('Цена не соответствует настроенному формату')
+    if thousands:
+        text = text.replace(thousands, '')
+    return bounded(text.replace(decimal, '.'), 14, 4)
 
 
 def parse_configured(data, template, *, allow_empty_variant=False):
@@ -151,7 +175,7 @@ def parse_configured(data, template, *, allow_empty_variant=False):
             raw_price = values[columns['price']]
             if template.mode == 'full' and raw_price in (None, '') and stock_status == 'quantity' and stock == 0:
                 continue
-            price = bounded(raw_price, 14, 4)
+            price = configured_price(raw_price, template)
             def text_column(name, default=''):
                 index = columns.get(name)
                 if index is None:
@@ -176,7 +200,7 @@ def parse_configured(data, template, *, allow_empty_variant=False):
                 if not isinstance(index, int) or index < 0 or index >= len(values):
                     raise ValueError('Некорректная колонка РРЦ')
                 if values[index] not in (None, ''):
-                    rrp = bounded(values[index], 14, 4)
+                    rrp = configured_price(values[index], template)
             pack_size = Decimal('1')
             if 'pack_size' in columns:
                 index = columns['pack_size']

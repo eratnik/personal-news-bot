@@ -58,6 +58,10 @@ def template_configuration(template):
     config = {name: getattr(template, name) for name in ('id', 'version', 'file_type', 'sheet', 'first_row', 'header_row', 'expected_headers',
               'encoding', 'delimiter', 'columns', 'stock_values', 'range_lower_bound', 'currency',
               'vat_included', 'vat_rate', 'units_per_price', 'default_manufacturer', 'mode', 'delete_values', 'price_variants')}
+    # Keep fingerprints of existing templates unchanged when the legacy format is selected.
+    if template.price_decimal_separator or template.price_thousands_separator:
+        config.update(price_decimal_separator=template.price_decimal_separator,
+                      price_thousands_separator=template.price_thousands_separator)
     if config['vat_rate'] is not None:
         config['vat_rate'] = format(Decimal(str(config['vat_rate'])).normalize(), 'f')
     config['units_per_price'] = format(Decimal(str(config['units_per_price'])).normalize(), 'f')

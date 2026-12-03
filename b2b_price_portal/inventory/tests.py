@@ -193,6 +193,19 @@ class ImportSnapshotTests(TestCase):
         incomplete, _ = stage_configured(self.source, template, data)
         self.assertFalse(incomplete.auto_safe_structure)
 
+    def test_group_headers_and_multiple_header_rows_are_explicitly_configurable(self):
+        template = SourceTemplate.objects.create(source=self.source, name='Многострочный XLS', version=1, file_type='csv',
+                    first_row=4, category_header_rows=True, columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3},
+                    expected_headers={'1:0': 'Код', '1:1': 'Наименование', '3:2': 'Цена', '3:3': 'Остаток'})
+        content = 'Код;Наименование;;\n;;;;\n;;Цена;Остаток\n;Холодильники;;\n001;Товар;100;2\n'.encode()
+        run, _ = stage_configured(self.source, template, content)
+        self.assertEqual(run.errors, [])
+        self.assertTrue(run.auto_safe_structure)
+        self.assertEqual(len(run.rows), 1)
+        self.assertEqual(run.rows[0]['source_category'], 'Холодильники')
+        bad, _ = stage_configured(self.source, template, content.replace('Цена'.encode(), 'Другая'.encode()))
+        self.assertEqual(bad.status, 'error')
+
     @patch('inventory.import_service.download_https')
     def test_identical_url_only_refreshes_current_applied_snapshot(self, download):
         template = SourceTemplate.objects.create(source=self.source, name='CSV', version=1, file_type='csv',

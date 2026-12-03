@@ -11,24 +11,36 @@ def validate_headers(data, template):
         return False
     if not isinstance(headers, dict) or template.header_row < 1 or template.header_row >= template.first_row:
         raise ValueError('Некорректная настройка заголовков')
-    cfg = TableConfig(sheet=template.sheet, first_row=template.header_row,
+    parsed_headers = []
+    for key, expected in headers.items():
+        pieces = str(key).split(':')
+        if (len(pieces) not in (1, 2) or not all(piece.isdigit() for piece in pieces) or
+                not isinstance(expected, str) or not expected.strip()):
+            raise ValueError('Некорректный проверяемый заголовок')
+        row, index = (template.header_row, int(pieces[0])) if len(pieces) == 1 else tuple(map(int, pieces))
+        if row < 1 or row >= template.first_row:
+            raise ValueError('Строка заголовка должна быть перед данными')
+        parsed_headers.append((row, index, expected))
+    cfg = TableConfig(sheet=template.sheet, first_row=min(item[0] for item in parsed_headers),
                       encoding=template.encoding, delimiter=template.delimiter)
     readers = {'csv': rows_from_csv, 'xls': rows_from_xls, 'xlsx': rows_from_xlsx}
     if template.file_type not in readers:
         raise ValueError('Неизвестный формат')
     reader = readers[template.file_type](data, cfg)
     try:
-        _, values = next(reader)
-    except StopIteration as exc:
-        raise ValueError('Не найдена строка заголовка') from exc
+        needed = {row for row, _, _ in parsed_headers}
+        found = {}
+        for number, values in reader:
+            if number in needed:
+                found[number] = values
+            if number >= max(needed):
+                break
     finally:
         reader.close()
-    for key, expected in headers.items():
-        if not str(key).isdigit() or not isinstance(expected, str) or not expected.strip():
-            raise ValueError('Некорректный проверяемый заголовок')
-        index = int(key)
+    for row, index, expected in parsed_headers:
+        values = found.get(row, [])
         if index >= len(values) or str(values[index] or '').strip().casefold() != expected.strip().casefold():
-            raise ValueError(f'Изменился обязательный заголовок колонки {index}')
+            raise ValueError(f'Изменился обязательный заголовок: строка {row}, колонка {index}')
     required = {template.columns.get('sku'), template.columns.get('name')}
     if template.price_variants:
         for variant in template.price_variants:
@@ -37,7 +49,8 @@ def validate_headers(data, template):
         required.update((template.columns.get('price'), template.columns.get('stock')))
     if template.mode == 'delta':
         required.add(template.columns.get('operation'))
-    return None not in required and all(str(index) in headers for index in required)
+    covered_columns = {index for _, index, _ in parsed_headers}
+    return None not in required and required.issubset(covered_columns)
 
 
 def number(value):
@@ -130,9 +143,14 @@ def parse_configured(data, template, *, allow_empty_variant=False):
     if template.file_type not in readers:
         raise ValueError('Неизвестный формат')
     reader = readers[template.file_type](data, cfg)
-    rows, errors, seen = [], [], set()
+    rows, errors, seen, current_category = [], [], set(), ''
     for row_number, values in reader:
         if not any(value is not None and value != '' for value in values):
+            continue
+        present = [(index, value) for index, value in enumerate(values) if value is not None and value != '']
+        if (template.category_header_rows and len(present) == 1 and present[0][0] == columns['name']
+                and isinstance(present[0][1], str) and present[0][1].strip()):
+            current_category = present[0][1].strip()
             continue
         try:
             if columns['sku'] >= len(values):
@@ -191,7 +209,7 @@ def parse_configured(data, template, *, allow_empty_variant=False):
             manufacturer = text_column('manufacturer', template.default_manufacturer)
             article = text_column('article', sku)
             gtin = text_column('gtin')
-            category = text_column('category')
+            category = text_column('category', current_category)
             if template.units_per_price <= 0:
                 raise ValueError('Единиц в цене должно быть больше нуля')
             rrp = None

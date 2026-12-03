@@ -182,7 +182,7 @@ class SourceTemplate(models.Model):
     first_row = models.PositiveIntegerField('Первая строка данных', default=2)
     header_row = models.PositiveIntegerField('Строка заголовка', default=1)
     expected_headers = models.JSONField('Проверяемые заголовки', default=dict, blank=True,
-                        help_text='Номера колонок с нуля и ожидаемый текст, например {"0":"Артикул"}')
+                        help_text='Колонки с нуля или строка:колонка, например {"1:0":"Код", "3:2":"Цена"}')
     encoding = models.CharField('Кодировка CSV', max_length=20, choices=[('utf-8-sig', 'UTF-8'), ('cp1251', 'Windows-1251')], default='utf-8-sig')
     delimiter = models.CharField('Разделитель CSV', max_length=1, default=';')
     price_decimal_separator = models.CharField('Десятичный разделитель цены', max_length=1, blank=True, default='',
@@ -191,6 +191,8 @@ class SourceTemplate(models.Model):
         choices=[('', 'Нет'), ('space', 'Пробел'), (',', 'Запятая'), ('.', 'Точка')])
     # Zero-based column numbers; sku, name, price and stock are required.
     columns = models.JSONField('Номера колонок', default=dict, help_text='Например: {"sku":0,"name":1,"price":2,"stock":3}; нумерация с нуля')
+    category_header_rows = models.BooleanField('Строки-разделы с одним названием', default=False,
+        help_text='Строка, содержащая только название, задаёт категорию для следующих товаров')
     stock_values = models.JSONField('Значения наличия', default=dict, blank=True, help_text='Например: {"есть":"available", "нет":0}')
     range_lower_bound = models.BooleanField('Использовать нижнюю границу диапазона', default=False)
     currency = models.CharField('Валюта', max_length=3, default='BYN')

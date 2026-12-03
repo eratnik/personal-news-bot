@@ -62,6 +62,8 @@ def template_configuration(template):
     if template.price_decimal_separator or template.price_thousands_separator:
         config.update(price_decimal_separator=template.price_decimal_separator,
                       price_thousands_separator=template.price_thousands_separator)
+    if template.category_header_rows:
+        config['category_header_rows'] = True
     if config['vat_rate'] is not None:
         config['vat_rate'] = format(Decimal(str(config['vat_rate'])).normalize(), 'f')
     config['units_per_price'] = format(Decimal(str(config['units_per_price'])).normalize(), 'f')

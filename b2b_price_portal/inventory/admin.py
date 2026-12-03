@@ -6,8 +6,8 @@ from django.shortcuts import get_object_or_404, redirect
 from django.template.response import TemplateResponse
 from django.urls import path, reverse
 from django.utils.html import format_html
-from .import_service import MAX_BYTES, apply_snapshot, check_url, stage_configured, stage_xls, template_configuration
-from .models import AuditEvent, Category, CompatibleModel, CustomerOrder, CustomerOrderLine, Delivery, DownloadToken, ExchangeRate, ImportRun, Mailbox, MailFilter, MailJob, MailMessage, MailRecipient, MaintenanceJob, OEMCode, Offer, Organisation, PriceOverride, PriceProfile, ProfileSourcePriority, PriceRule, Product, ProductAnalog, Publication, PublicationDiagnostic, PublicationJob, PublicationLine, RegistrationRequest, Source, SourceCategoryMap, SourceJob, SourceMatch, SourceTemplate
+from .import_service import MAX_BYTES, apply_snapshot, check_url, reviewed_rows, stage_configured, stage_xls, template_configuration
+from .models import AuditEvent, Category, CompatibleModel, CustomerOrder, CustomerOrderLine, Delivery, DownloadToken, ExchangeRate, ImportRowExclusion, ImportRun, Mailbox, MailFilter, MailJob, MailMessage, MailRecipient, MaintenanceJob, OEMCode, Offer, Organisation, PriceOverride, PriceProfile, ProfileSourcePriority, PriceRule, Product, ProductAnalog, Publication, PublicationDiagnostic, PublicationJob, PublicationLine, RegistrationRequest, Source, SourceCategoryMap, SourceJob, SourceMatch, SourceTemplate
 from .delivery import issue_token, queue_delivery
 from .sales import prepare_profile, publish_draft
 
@@ -18,7 +18,8 @@ def import_change_summary(run, limit=50):
                Offer.objects.filter(source_id=run.source_id, available=True)
                .values_list('source_code', 'variant', 'price', 'currency').iterator(chunk_size=1000)}
     incoming, removed_codes, price_changes = set(), set(), []
-    for row in run.rows:
+    rows, _, _ = reviewed_rows(run)
+    for row in rows:
         code = row['sku']
         if row.get('operation') == 'delete':
             removed_codes.add(code)
@@ -42,6 +43,11 @@ def import_change_summary(run, limit=50):
 
 class CategoryForm(forms.Form):
     category = forms.ModelChoiceField(label='Категория', queryset=Category.objects.all())
+
+
+class ExcludeImportRowForm(forms.Form):
+    row_number = forms.IntegerField(label='Номер строки исходного файла', min_value=1)
+    reason = forms.CharField(label='Причина исключения', max_length=500, strip=True)
 
 
 class OEMInline(admin.TabularInline):
@@ -241,9 +247,9 @@ class SourceAdmin(admin.ModelAdmin):
 class ImportRunAdmin(admin.ModelAdmin):
     list_display = ('id', 'source', 'created_at', 'status', 'applied_at')
     readonly_fields = ('source', 'created_at', 'content_hash', 'template_version', 'template',
-                       'template_fingerprint', 'template_config', 'auto_safe_structure', 'preview_rows', 'errors', 'status', 'applied_at')
+                       'template_fingerprint', 'template_config', 'auto_safe_structure', 'preview_rows', 'errors', 'excluded_rows', 'status', 'applied_at')
     exclude = ('original', 'rows')
-    actions = ['activate_template', 'confirm_suggested', 'apply_selected', 'apply_after_threshold_review']
+    actions = ['activate_template', 'exclude_error_row', 'confirm_suggested', 'apply_selected', 'apply_after_threshold_review']
 
     def has_add_permission(self, request): return False
     def has_delete_permission(self, request, obj=None): return False
@@ -254,6 +260,38 @@ class ImportRunAdmin(admin.ModelAdmin):
     @admin.display(description='Первые 50 строк')
     def preview_rows(self, obj):
         return str(obj.rows[:50])
+
+    @admin.display(description='Исключённые строки')
+    def excluded_rows(self, obj):
+        return '; '.join(f'{item.row_number}: {item.reason}' for item in obj.row_exclusions.order_by('row_number'))
+
+    @admin.action(description='Исключить проверенную ошибочную строку')
+    def exclude_error_row(self, request, queryset):
+        from django.db import transaction
+        if not request.user.has_perm('inventory.change_offer') or not request.user.has_perm('inventory.change_source'):
+            raise PermissionDenied
+        if queryset.count() != 1:
+            self.message_user(request, 'Выберите одну загрузку.', messages.ERROR)
+            return
+        run = queryset.first()
+        form = ExcludeImportRowForm(request.POST if 'confirm_exclusion' in request.POST else None)
+        if 'confirm_exclusion' in request.POST and form.is_valid():
+            row_number = form.cleaned_data['row_number']
+            with transaction.atomic():
+                run = ImportRun.objects.select_for_update().get(pk=run.pk)
+                if run.status != 'error' or not any(error.get('row') == row_number for error in run.errors):
+                    form.add_error('row_number', 'Строка не является ошибкой этой неприменённой загрузки')
+                else:
+                    _, created = ImportRowExclusion.objects.get_or_create(run=run, row_number=row_number,
+                        defaults={'reason': form.cleaned_data['reason'], 'actor': request.user})
+                    if created:
+                        AuditEvent.objects.create(actor=request.user, event='import.row_excluded', reference=str(run.pk),
+                            details={'row': row_number, 'reason': form.cleaned_data['reason']})
+                    self.message_user(request, 'Строка исключена из этой загрузки.' if created else 'Строка уже исключена.')
+                    return None
+        return TemplateResponse(request, 'admin/inventory/exclude_import_row.html', {
+            **self.admin_site.each_context(request), 'title': 'Разбор ошибочной строки', 'run': run,
+            'form': form, 'action_checkbox_name': ACTION_CHECKBOX_NAME, 'opts': self.model._meta})
 
     @admin.action(description='Активировать проверенный шаблон для автоматической обработки')
     def activate_template(self, request, queryset):
@@ -281,7 +319,8 @@ class ImportRunAdmin(admin.ModelAdmin):
             self.message_user(request, 'Выберите одну загрузку.', messages.ERROR)
             return
         run = queryset.first()
-        if run.errors:
+        rows, unresolved, _ = reviewed_rows(run)
+        if unresolved:
             self.message_user(request, 'Сначала устраните ошибки загрузки.', messages.ERROR)
             return
         products, gtins = {}, {}
@@ -291,7 +330,7 @@ class ImportRunAdmin(admin.ModelAdmin):
                 gtins.setdefault(product.gtin, set()).add(product.pk)
         known = set(SourceMatch.objects.filter(source=run.source).values_list('source_code', flat=True))
         suggestions = []
-        for row in run.rows:
+        for row in rows:
             if row.get('operation') == 'delete' or row['sku'] in known:
                 continue
             key = (row.get('manufacturer', '').strip().casefold(), row.get('article', '').strip().casefold())
@@ -315,7 +354,7 @@ class ImportRunAdmin(admin.ModelAdmin):
             self.message_user(request, 'Выберите одну загрузку.', messages.ERROR)
             return
         try:
-            apply_snapshot(queryset.first().pk, actor=request.user)
+            apply_snapshot(queryset.first().pk, actor=request.user, allow_excluded=True)
         except ValueError as exc:
             self.message_user(request, str(exc), messages.ERROR)
         else:
@@ -335,7 +374,7 @@ class ImportRunAdmin(admin.ModelAdmin):
                 'run': run, 'summary': import_change_summary(run),
                 'action_checkbox_name': ACTION_CHECKBOX_NAME, 'opts': self.model._meta})
         try:
-            apply_snapshot(run.pk, actor=request.user, override_thresholds=True)
+            apply_snapshot(run.pk, actor=request.user, override_thresholds=True, allow_excluded=True)
         except ValueError as exc:
             self.message_user(request, str(exc), messages.ERROR)
         else:

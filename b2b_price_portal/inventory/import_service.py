@@ -119,18 +119,26 @@ def check_url(source):
     return run, created
 
 
+def reviewed_rows(run):
+    excluded = set(run.row_exclusions.values_list('row_number', flat=True))
+    unresolved = [error for error in run.errors if error.get('row') not in excluded]
+    return [row for row in run.rows if row.get('source_row') not in excluded], unresolved, excluded
+
+
 @transaction.atomic
-def apply_snapshot(run_id, actor=None, *, override_thresholds=False):
+def apply_snapshot(run_id, actor=None, *, override_thresholds=False, allow_excluded=False):
     # Lock source first to serialize snapshot replacements on supporting databases.
     run = ImportRun.objects.select_related('source').get(pk=run_id)
     Source.objects.select_for_update().get(pk=run.source_id)
     run = ImportRun.objects.select_for_update().get(pk=run_id)
-    if run.status != 'review' or run.errors or not run.rows:
+    rows, unresolved, excluded = reviewed_rows(run) if allow_excluded else (run.rows, run.errors, set())
+    if (run.status not in ('review', 'error') or unresolved or not rows or
+            (run.status == 'error' and (not run.errors or not excluded))):
         raise ValueError('Загрузка не готова к применению')
     if ImportRun.objects.filter(source_id=run.source_id, status='applied', created_at__gt=run.created_at).exists():
         raise ValueError('Существует более новый применённый снимок')
-    updates = [row for row in run.rows if row.get('operation', 'update') == 'update']
-    deletes = [row['sku'] for row in run.rows if row.get('operation') == 'delete']
+    updates = [row for row in rows if row.get('operation', 'update') == 'update']
+    deletes = [row['sku'] for row in rows if row.get('operation') == 'delete']
     if deletes and not run.is_delta:
         raise ValueError('Операция удаления разрешена только в режиме дельты')
     matches = {item.source_code: item.product for item in SourceMatch.objects.filter(source_id=run.source_id).select_related('product')}
@@ -167,11 +175,11 @@ def apply_snapshot(run_id, actor=None, *, override_thresholds=False):
             mappings[row['sku']] = product.pk
     if missing:
         raise ValueError(f'Нет подтверждённых соответствий: {len(missing)}')
-    codes = [(row['sku'], row.get('variant', '')) for row in run.rows]
+    codes = [(row['sku'], row.get('variant', '')) for row in rows]
     if len(codes) != len(set(codes)):
         raise ValueError('Обнаружены повторяющиеся коды')
     existing = {(o.source_code, o.variant): o for o in Offer.objects.filter(source_id=run.source_id, available=True)}
-    change_count = len(deletes) if run.is_delta else abs(len(run.rows) - len(existing))
+    change_count = len(deletes) if run.is_delta else abs(len(rows) - len(existing))
     if not override_thresholds and existing and Decimal(change_count) / Decimal(len(existing)) > run.source.row_change_limit:
         raise ValueError('Число строк изменилось сверх порога; требуется разбор')
     for row in updates:
@@ -221,5 +229,5 @@ def apply_snapshot(run_id, actor=None, *, override_thresholds=False):
     run.save(update_fields=['status', 'applied_at'])
     Source.objects.filter(pk=run.source_id).update(last_successful_url_check=None)
     AuditEvent.objects.create(actor=actor, event='import.applied', reference=str(run.pk),
-                              details={'source_id': run.source_id, 'rows': len(run.rows), 'delta': run.is_delta,
-                                       'threshold_override': override_thresholds})
+                              details={'source_id': run.source_id, 'rows': len(rows), 'delta': run.is_delta,
+                                       'threshold_override': override_thresholds, 'excluded_rows': sorted(excluded)})

@@ -240,6 +240,19 @@ class ImportRun(models.Model):
                                                name='source_hash_config_unique')]
 
 
+class ImportRowExclusion(models.Model):
+    run = models.ForeignKey(ImportRun, on_delete=models.CASCADE, related_name='row_exclusions')
+    row_number = models.PositiveIntegerField('Строка исходного файла')
+    reason = models.CharField('Причина', max_length=500)
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name = 'Исключённая строка загрузки'
+        verbose_name_plural = 'Исключённые строки загрузок'
+        constraints = [models.UniqueConstraint(fields=['run', 'row_number'], name='import_row_exclusion_unique')]
+
+
 class PriceProfile(models.Model):
     name = models.CharField('Название', max_length=200, unique=True)
     markup = models.DecimalField('Наценка, доля', max_digits=7, decimal_places=4, default=0)

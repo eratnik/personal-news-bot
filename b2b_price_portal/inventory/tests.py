@@ -97,6 +97,39 @@ class ImportSnapshotTests(TestCase):
             apply_snapshot(run.pk)
         self.assertTrue(Offer.objects.get(source_code='002').available)
 
+    def test_staff_can_exclude_a_specific_error_only_for_manual_application(self):
+        from .models import AuditEvent, ImportRowExclusion
+        SourceMatch.objects.create(source=self.source, source_code='001', product=self.product)
+        template = SourceTemplate.objects.create(source=self.source, name='CSV', version=1, file_type='csv',
+                    columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3})
+        content = b'code;name;price;stock\n001;test;100;2\n002;bad;;2\n'
+        run, _ = stage_configured(self.source, template, content)
+        self.assertEqual(run.status, 'error')
+        with self.assertRaises(ValueError):
+            apply_snapshot(run.pk, allow_excluded=True)
+        user = get_user_model().objects.create_superuser('reviewer', password='test-password')
+        self.client.force_login(user)
+        url = reverse('admin:inventory_importrun_changelist')
+        action = {'action': 'exclude_error_row', '_selected_action': [str(run.pk)]}
+        self.assertEqual(self.client.post(url, action).status_code, 200)
+        action.update(confirm_exclusion='1', row_number='2', reason='Проверено')
+        self.assertEqual(self.client.post(url, action).status_code, 200)
+        self.assertFalse(ImportRowExclusion.objects.exists())
+        action['row_number'] = '3'
+        self.assertEqual(self.client.post(url, action).status_code, 302)
+        self.assertEqual(ImportRowExclusion.objects.get().row_number, 3)
+        with self.assertRaises(ValueError):
+            apply_snapshot(run.pk)
+        apply = {'action': 'apply_selected', '_selected_action': [str(run.pk)]}
+        self.assertEqual(self.client.post(url, apply).status_code, 302)
+        run.refresh_from_db()
+        self.assertEqual(run.status, 'applied')
+        self.assertEqual(bytes(run.original), content)
+        self.assertTrue(run.errors)
+        self.assertFalse(Offer.objects.get(source_code='002').available)
+        self.assertTrue(Offer.objects.get(source_code='001').available)
+        self.assertEqual(AuditEvent.objects.get(event='import.applied').details['excluded_rows'], [3])
+
     @patch('inventory.import_service.parse_xls')
     def test_large_price_change_preserves_old_snapshot(self, parser):
         SourceMatch.objects.create(source=self.source, source_code='002', product=self.old)

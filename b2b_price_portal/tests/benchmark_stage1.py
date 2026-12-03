@@ -47,14 +47,21 @@ with tempfile.TemporaryDirectory(prefix='b2b-benchmark-') as directory:
         profile.allowed_products.clear()
         publish_profile(profile.pk)
     source = Source.objects.create(name='Large', supplier='Large')
+    unlinked = os.environ.get('B2B_BENCH_UNLINKED') == '1'
     template = SourceTemplate.objects.create(source=source, name='CSV', version=1, file_type='csv',
-                  columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3})
+                  columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3, **({'article': 4, 'gtin': 5} if unlinked else {})},
+                  default_manufacturer='A' if unlinked else '')
     n = 50000
     Product.objects.bulk_create([Product(code=f'P{i:05}', manufacturer='A', article=f'P{i:05}',
-                                manufacturer_norm='a', article_norm=f'p{i:05}', name='Product') for i in range(n)], batch_size=500)
-    products = Product.objects.filter(code__startswith='P').values_list('code', 'id').iterator()
-    SourceMatch.objects.bulk_create([SourceMatch(source=source, source_code=code, product_id=pk) for code, pk in products], batch_size=500)
-    content = ('sku;name;price;stock\n' + ''.join(f'P{i:05};Product;100;5\n' for i in range(n))).encode()
+                                manufacturer_norm='a', article_norm=f'p{i:05}', name='Product',
+                                gtin=f'{i:013}' if unlinked else '') for i in range(n)], batch_size=500)
+    if unlinked:
+        content = ('sku;name;price;stock;article;gtin\n' +
+                   ''.join(f'S{i:05};Product;100;5;P{i:05};{i:013}\n' for i in range(n))).encode()
+    else:
+        products = Product.objects.filter(code__startswith='P').values_list('code', 'id').iterator()
+        SourceMatch.objects.bulk_create([SourceMatch(source=source, source_code=code, product_id=pk) for code, pk in products], batch_size=500)
+        content = ('sku;name;price;stock\n' + ''.join(f'P{i:05};Product;100;5\n' for i in range(n))).encode()
     run, _ = stage_configured(source, template, content)
     if run.errors:
         raise RuntimeError('Ошибка проверки тестового набора')
@@ -109,7 +116,10 @@ with tempfile.TemporaryDirectory(prefix='b2b-benchmark-') as directory:
           'import_seconds:', round(time.monotonic() - started, 2), 'requests:', len(responses),
           'statuses:', sorted(set(status for status, _ in responses)),
           'slowest_request_seconds:', round(max((duration for _, duration in responses), default=0), 3),
-          'http_process:', bool(server), 'full_catalog:', os.environ.get('B2B_BENCH_FULL_CATALOG') == '1')
+          'http_process:', bool(server), 'full_catalog:', os.environ.get('B2B_BENCH_FULL_CATALOG') == '1',
+          'unlinked:', unlinked)
     if Offer.objects.filter(source=source, available=True).count() != n or not responses or any(status != 200 for status, _ in responses):
         raise RuntimeError('Нагрузочная проверка не пройдена')
+    if unlinked and Offer.objects.get(source=source, source_code='S00003').product.code != 'P00003':
+        raise RuntimeError('Сопоставление тестовой позиции не совпало')
     connections.close_all()

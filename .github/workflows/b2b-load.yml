@@ -23,3 +23,8 @@ jobs:
           docker run --rm --entrypoint python -e B2B_BENCH_EXISTING=149999 \
             -e B2B_BENCH_HTTP=1 -e B2B_BENCH_FULL_CATALOG=1 \
             b2b-load-check /app/tests/benchmark_stage1.py
+      - name: Match 50000 previously unlinked rows while serving the catalog
+        run: |
+          docker run --rm --entrypoint python -e B2B_BENCH_EXISTING=149999 \
+            -e B2B_BENCH_HTTP=1 -e B2B_BENCH_FULL_CATALOG=1 -e B2B_BENCH_UNLINKED=1 \
+            b2b-load-check /app/tests/benchmark_stage1.py

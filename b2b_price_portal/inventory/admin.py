@@ -432,7 +432,10 @@ class ProfileAdmin(admin.ModelAdmin):
         for profile in queryset:
             try:
                 result = prepare_profile(profile.pk)
-                self.message_user(request, f'{profile}: черновик {result.pk}; проверьте его и опубликуйте', messages.SUCCESS)
+                if result.lines.exists():
+                    self.message_user(request, f'{profile}: черновик {result.pk}; проверьте его и опубликуйте', messages.SUCCESS)
+                else:
+                    self.message_user(request, f'{profile}: черновик {result.pk} пуст; проверьте причины исключения в диагностике публикаций', messages.WARNING)
             except ValueError as exc:
                 self.message_user(request, f'{profile}: {exc}', messages.ERROR)
 

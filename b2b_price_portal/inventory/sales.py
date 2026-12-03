@@ -178,8 +178,6 @@ def prepare_profile(profile_id):
         if profile.show_rrp_diagnostics and offer.rrp is not None:
             diagnostics.append(PublicationDiagnostic(publication=publication, product_id=product_id,
                               offer_id=offer.pk, reason=f'РРЦ источника: {offer.rrp} {offer.currency}'))
-    if not lines:
-        raise ValueError('Нет допустимых предложений для публикации')
     PublicationLine.objects.bulk_create(lines, batch_size=500)
     published_line_ids = dict(publication.lines.values_list('product_id', 'id'))
     PublicationDependency.objects.bulk_create([
@@ -197,6 +195,8 @@ def publish_draft(publication_id, actor=None):
     publication = Publication.objects.select_for_update().get(pk=publication_id)
     if publication.status != 'draft':
         raise ValueError('Этот выпуск уже опубликован')
+    if not publication.lines.exists():
+        raise ValueError('Нет допустимых предложений для публикации; проверьте диагностику черновика')
     now = timezone.now()
     for line in publication.lines.select_related('offer__source').prefetch_related('dependencies__offer__source').iterator(chunk_size=500):
         if not offer_is_fresh(line.offer, now) or line.offer.updated_at != line.offer_updated_at:

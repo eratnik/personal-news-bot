@@ -761,6 +761,23 @@ class RetentionTests(TestCase):
 
 
 class PricingAcceptanceTests(TestCase):
+    def test_empty_draft_keeps_diagnostics_and_cannot_replace_published_price(self):
+        product = Product.objects.create(code='P', manufacturer='A', article='P', name='Товар')
+        source = Source.objects.create(name='Закупка', supplier='S')
+        offer = Offer.objects.create(source=source, product=product, source_code='P', price=100, quantity=1)
+        profile = PriceProfile.objects.create(name='Опт')
+        published = publish_profile(profile.pk)
+        offer.quantity = 0
+        offer.save()
+        draft = prepare_profile(profile.pk)
+        self.assertFalse(draft.lines.exists())
+        self.assertTrue(draft.diagnostics.filter(product=product, offer=offer, reason__contains='остатка').exists())
+        with self.assertRaisesRegex(ValueError, 'Нет допустимых предложений'):
+            publish_draft(draft.pk)
+        self.assertEqual(list(profile.publications.filter(status='published').values_list('pk', flat=True)), [published.pk])
+        draft.refresh_from_db()
+        self.assertEqual(draft.status, 'draft')
+
     def test_sale_only_product_explains_missing_cost_when_margin_is_required(self):
         cost_source = Source.objects.create(name='Закупка', supplier='S')
         sale_source = Source.objects.create(name='Отпускные цены', supplier='S', price_purpose='sale')

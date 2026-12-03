@@ -761,6 +761,18 @@ class RetentionTests(TestCase):
 
 
 class PricingAcceptanceTests(TestCase):
+    def test_sale_only_product_explains_missing_cost_when_margin_is_required(self):
+        cost_source = Source.objects.create(name='Закупка', supplier='S')
+        sale_source = Source.objects.create(name='Отпускные цены', supplier='S', price_purpose='sale')
+        included = Product.objects.create(code='P1', manufacturer='A', article='P1', name='С себестоимостью')
+        excluded = Product.objects.create(code='P2', manufacturer='A', article='P2', name='Без себестоимости')
+        Offer.objects.create(source=cost_source, product=included, source_code='P1', price=100, quantity=1)
+        Offer.objects.create(source=sale_source, product=excluded, source_code='P2', price=150, quantity=1)
+        profile = PriceProfile.objects.create(name='Опт', allow_sale_without_cost=True, minimum_margin=Decimal('.2'))
+        draft = prepare_profile(profile.pk)
+        self.assertEqual(list(draft.lines.values_list('product_id', flat=True)), [included.pk])
+        self.assertTrue(draft.diagnostics.filter(product=excluded, reason__contains='себестоимости для контроля').exists())
+
     def test_rule_matches_manufacturer_and_supplier_without_case_or_edge_spaces(self):
         product = Product.objects.create(code='P', manufacturer='  Атлант ', article='P', name='Товар')
         source = Source.objects.create(name='Закупка', supplier=' Компания ')

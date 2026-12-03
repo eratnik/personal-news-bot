@@ -105,6 +105,13 @@ def prepare_profile(profile_id):
             if selected is not None:
                 base = Decimal('0')
         if selected is None:
+            sale_offer = next((o for o in group if o.source.price_purpose == 'sale'), None)
+            if sale_offer:
+                reason = ('Нет допустимой себестоимости для контроля минимальной маржи'
+                          if profile.minimum_margin is not None else
+                          'Нет допустимой себестоимости для расчёта цены')
+                diagnostics.append(PublicationDiagnostic(publication=publication, product_id=product_id,
+                                                          offer_id=sale_offer.pk, reason=reason))
             continue
         offer = next(o for o in group if o.id == selected.id)
         if offer.pack_size <= 0:

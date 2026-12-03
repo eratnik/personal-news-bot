@@ -74,6 +74,25 @@ class ImportSnapshotTests(TestCase):
                     'stock': Decimal('3'), 'rrp': None}
 
     @patch('inventory.import_service.parse_xls')
+    def test_many_unlinked_products_with_gtins_match_without_per_row_queries(self, parser):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        rows = []
+        for i in range(30):
+            Product.objects.create(code=f'P{i}', manufacturer='Бренд', article=f'A{i}',
+                                   name=f'Товар {i}', gtin=f'GTIN{i}')
+            rows.append({'source_row': i + 1, 'sku': f'S{i}', 'name': f'Товар {i}',
+                         'manufacturer': ' бренд ', 'article': f'a{i}', 'gtin': f'GTIN{i}',
+                         'purchase_price': Decimal('100'), 'stock': Decimal('1'), 'rrp': None})
+        parser.return_value = (rows, [], 0)
+        run, _ = stage_xls(self.source, b'bulk-matching')
+        with CaptureQueriesContext(connection) as queries:
+            apply_snapshot(run.pk, override_thresholds=True)
+        self.assertLess(len(queries), 25)
+        self.assertEqual(Offer.objects.filter(source=self.source, available=True).count(), 30)
+        self.assertEqual(Offer.objects.get(source=self.source, source_code='S3').product.code, 'P3')
+
+    @patch('inventory.import_service.parse_xls')
     def test_import_is_staged_idempotent_and_atomic(self, parser):
         parser.return_value = ([self.row.copy()], [], 0)
         run, created = stage_xls(self.source, b'file-data')

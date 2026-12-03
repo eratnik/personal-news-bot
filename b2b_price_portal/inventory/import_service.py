@@ -142,6 +142,17 @@ def apply_snapshot(run_id, actor=None, *, override_thresholds=False, allow_exclu
     if deletes and not run.is_delta:
         raise ValueError('Операция удаления разрешена только в режиме дельты')
     matches = {item.source_code: item.product for item in SourceMatch.objects.filter(source_id=run.source_id).select_related('product')}
+    wanted_pairs = {(row['manufacturer'].strip().casefold(), row['article'].strip().casefold())
+                    for row in updates if row.get('manufacturer') and row.get('article')}
+    wanted_gtins = {row['gtin'] for row in updates if row.get('gtin')}
+    products_by_pair, products_by_gtin = {}, {}
+    if wanted_pairs or wanted_gtins:
+        for product in Product.objects.only('id', 'manufacturer_norm', 'article_norm', 'gtin').iterator(chunk_size=2000):
+            pair = (product.manufacturer_norm, product.article_norm)
+            if pair in wanted_pairs:
+                products_by_pair.setdefault(pair, []).append(product)
+            if product.gtin in wanted_gtins:
+                products_by_gtin.setdefault(product.gtin, set()).add(product.pk)
     mappings, missing = {}, []
     for row in updates:
         product = matches.get(row['sku'])
@@ -153,21 +164,24 @@ def apply_snapshot(run_id, actor=None, *, override_thresholds=False, allow_exclu
                     product.article_norm != row['article'].strip().casefold()):
                 raise ValueError(f"Конфликт каталожного артикула, строка {row['source_row']}")
         if product is None and row.get('manufacturer') and row.get('article'):
-            possible = list(Product.objects.filter(manufacturer_norm=row['manufacturer'].strip().casefold(),
-                            article_norm=row['article'].strip().casefold())[:2])
+            possible = products_by_pair.get((row['manufacturer'].strip().casefold(),
+                                             row['article'].strip().casefold()), [])
             product = possible[0] if len(possible) == 1 else None
             if len(possible) > 1:
                 raise ValueError(f"Неоднозначные производитель и артикул, строка {row['source_row']}")
         if product is None and run.source.trusted_auto_create and row.get('manufacturer') and row.get('article'):
-            if row.get('gtin') and Product.objects.filter(gtin=row['gtin']).exists():
+            if row.get('gtin') and products_by_gtin.get(row['gtin']):
                 raise ValueError(f"Конфликт GTIN, строка {row['source_row']}")
             product = Product.objects.create(code='AUTO-' + uuid.uuid4().hex, manufacturer=row['manufacturer'],
                        article=row['article'], name=row['name'], gtin=row.get('gtin', ''))
             SourceMatch.objects.create(source=run.source, source_code=row['sku'], product=product)
             matches[row['sku']] = product
+            products_by_pair.setdefault((product.manufacturer_norm, product.article_norm), []).append(product)
+            if product.gtin:
+                products_by_gtin.setdefault(product.gtin, set()).add(product.pk)
         if product is not None and row.get('gtin') and product.gtin and row['gtin'] != product.gtin:
             raise ValueError(f"Конфликт GTIN, строка {row['source_row']}")
-        if product is not None and row.get('gtin') and Product.objects.filter(gtin=row['gtin']).exclude(pk=product.pk).exists():
+        if product is not None and row.get('gtin') and products_by_gtin.get(row['gtin'], set()) - {product.pk}:
             raise ValueError(f"Конфликт GTIN с другой карточкой, строка {row['source_row']}")
         if product is None:
             missing.append(row['sku'])

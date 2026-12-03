@@ -454,6 +454,7 @@ class Publication(models.Model):
     sale_vat = models.DecimalField(max_digits=6, decimal_places=4, default=0)
     minimum_margin = models.DecimalField(max_digits=6, decimal_places=4, default=0)
     rounding_step = models.DecimalField(max_digits=9, decimal_places=4, default='0.01')
+    customer_content_hash = models.CharField(max_length=64, blank=True, editable=False)
 
     class Meta:
         verbose_name = 'Выпуск прайса'

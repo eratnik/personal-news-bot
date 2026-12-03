@@ -1,5 +1,6 @@
 """Private XLSX links and conservative SMTP delivery for a published snapshot."""
 import hashlib
+import json
 import os
 import secrets
 import smtplib
@@ -38,12 +39,34 @@ def publication_xlsx(publication):
     return customer_xlsx(rows, sale_vat=publication.sale_vat)
 
 
+def customer_content_hash(publication):
+    """Hash the visible workbook values, independently of XLSX archive metadata."""
+    if publication.customer_content_hash:
+        return publication.customer_content_hash
+    digest = hashlib.sha256()
+    digest.update(json.dumps(['b2b-xlsx-v1', str(publication.sale_vat)], ensure_ascii=False).encode('utf-8'))
+    fields = ('sku', 'category', 'name', 'price', 'quantity', 'expected_date', 'requires_confirmation')
+    for sku, category, name, price, quantity, expected, confirmation in publication.lines.order_by('sku', 'product_id').values_list(*fields).iterator(chunk_size=1000):
+        row = [sku, category, name, str(price), str(quantity) if quantity is not None else None,
+               expected.isoformat() if expected else None, bool(confirmation) if quantity is None else False]
+        digest.update(b'\n')
+        digest.update(json.dumps(row, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
+    value = digest.hexdigest()
+    type(publication).objects.filter(pk=publication.pk, customer_content_hash='').update(customer_content_hash=value)
+    publication.customer_content_hash = value
+    return value
+
+
 def queue_delivery(recipient, publication, scheduled_for):
     if (not recipient.active or not recipient.organisation.active or publication.status != 'published' or
             publication.profile_id != recipient.organisation.profile_id):
         raise ValueError('Получатель не имеет доступа к выпуску')
-    if recipient.skip_identical and Delivery.objects.filter(recipient=recipient, publication=publication, status='sent').exists():
-        return None, False
+    if recipient.skip_identical:
+        previous = (Delivery.objects.filter(recipient=recipient, status='sent').select_related('publication')
+                    .order_by('-updated_at', '-id').first())
+        if previous and (previous.publication_id == publication.pk or
+                         customer_content_hash(previous.publication) == customer_content_hash(publication)):
+            return None, False
     return Delivery.objects.get_or_create(recipient=recipient, publication=publication, scheduled_for=scheduled_for)
 
 

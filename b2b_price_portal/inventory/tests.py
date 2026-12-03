@@ -617,6 +617,24 @@ class DeliveryTests(TestCase):
         self.org = Organisation.objects.create(name='Покупатель', profile=self.profile)
         self.publication = publish_profile(self.profile.pk)
 
+    def test_skip_identical_republication_but_send_changed_price(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        now = timezone.now()
+        recipient = MailRecipient.objects.create(organisation=self.org, email='buyer@example.test', mode='attachment')
+        Delivery.objects.create(recipient=recipient, publication=self.publication,
+                                scheduled_for=now-timedelta(days=1), status='sent')
+        identical = publish_profile(self.profile.pk)
+        self.assertNotEqual(identical.pk, self.publication.pk)
+        self.assertIsNone(queue_delivery(recipient, identical, now)[0])
+        offer = Offer.objects.get(source_code='1')
+        offer.price = Decimal('110')
+        offer.save()
+        changed = publish_profile(self.profile.pk)
+        delivery, created = queue_delivery(recipient, changed, now)
+        self.assertTrue(created)
+        self.assertEqual(delivery.publication_id, changed.pk)
+
     def test_personal_link_revocation(self):
         from django.utils import timezone
         token = issue_token(self.org)

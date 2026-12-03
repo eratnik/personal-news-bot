@@ -1,0 +1,25 @@
+name: B2B isolated load check
+
+on:
+  push:
+    branches: ["codex/b2b-price-portal"]
+    paths:
+      - ".github/workflows/b2b-load.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build app image
+        run: docker build --tag b2b-load-check ./b2b_price_portal
+      - name: Import 50000 rows while serving a large customer catalog
+        run: |
+          docker run --rm --entrypoint python -e B2B_BENCH_EXISTING=149999 \
+            -e B2B_BENCH_HTTP=1 -e B2B_BENCH_FULL_CATALOG=1 \
+            b2b-load-check /app/tests/benchmark_stage1.py

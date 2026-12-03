@@ -3,6 +3,9 @@ import os
 import sys
 import tempfile
 import time
+import subprocess
+import urllib.error
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -40,6 +43,9 @@ with tempfile.TemporaryDirectory(prefix='b2b-benchmark-') as directory:
         current = Product.objects.filter(code__in=[f'E{i:06}' for i in range(offset, stop)]).values_list('code', 'id')
         Offer.objects.bulk_create([Offer(source=other, product_id=pk, source_code=code, price=100, quantity=5)
                                    for code, pk in current], batch_size=500)
+    if os.environ.get('B2B_BENCH_FULL_CATALOG') == '1':
+        profile.allowed_products.clear()
+        publish_profile(profile.pk)
     source = Source.objects.create(name='Large', supplier='Large')
     template = SourceTemplate.objects.create(source=source, name='CSV', version=1, file_type='csv',
                   columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3})
@@ -54,6 +60,31 @@ with tempfile.TemporaryDirectory(prefix='b2b-benchmark-') as directory:
         raise RuntimeError('Ошибка проверки тестового набора')
     client = Client()
     client.force_login(user)
+    server = None
+    if os.environ.get('B2B_BENCH_HTTP') == '1':
+        server = subprocess.Popen([sys.executable, '-m', 'gunicorn', '--bind', '127.0.0.1:18080',
+                                   '--workers', '1', '--threads', '4', 'portal.wsgi:application'],
+                                  cwd=project, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    def request_catalog():
+        if server is None:
+            return client.get(f'/buyer/{org.pk}/').status_code
+        cookie = client.cookies['sessionid'].value
+        req = urllib.request.Request(f'http://127.0.0.1:18080/buyer/{org.pk}/',
+                                     headers={'Cookie': f'sessionid={cookie}'})
+        with urllib.request.urlopen(req, timeout=30) as response:
+            return response.status
+    if server:
+        for attempt in range(100):
+            if server.poll() is not None:
+                raise RuntimeError('Тестовый веб-процесс завершился до запуска')
+            try:
+                if request_catalog() == 200:
+                    break
+            except (OSError, urllib.error.URLError):
+                time.sleep(.1)
+        else:
+            server.terminate()
+            raise RuntimeError('Тестовый веб-процесс не запустился')
     started = time.monotonic()
     def load():
         close_old_connections()
@@ -61,19 +92,24 @@ with tempfile.TemporaryDirectory(prefix='b2b-benchmark-') as directory:
             apply_snapshot(run.pk)
         finally:
             close_old_connections()
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(load)
-        responses = []
-        while not future.done():
-            tick = time.monotonic()
-            response = client.get(f'/buyer/{org.pk}/')
-            responses.append((response.status_code, time.monotonic() - tick))
-            time.sleep(.2)
-        future.result()
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(load)
+            responses = []
+            while not future.done():
+                tick = time.monotonic()
+                responses.append((request_catalog(), time.monotonic() - tick))
+                time.sleep(.2)
+            future.result()
+    finally:
+        if server:
+            server.terminate()
+            server.wait(timeout=15)
     print('rows_imported:', n, 'previous_active_rows:', existing + 1,
           'import_seconds:', round(time.monotonic() - started, 2), 'requests:', len(responses),
           'statuses:', sorted(set(status for status, _ in responses)),
-          'slowest_request_seconds:', round(max((duration for _, duration in responses), default=0), 3))
+          'slowest_request_seconds:', round(max((duration for _, duration in responses), default=0), 3),
+          'http_process:', bool(server), 'full_catalog:', os.environ.get('B2B_BENCH_FULL_CATALOG') == '1')
     if Offer.objects.filter(source=source, available=True).count() != n or not responses or any(status != 200 for status, _ in responses):
         raise RuntimeError('Нагрузочная проверка не пройдена')
     connections.close_all()

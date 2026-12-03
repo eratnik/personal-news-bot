@@ -11,7 +11,7 @@ from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_http_methods, require_POST
 from .delivery import publication_xlsx, resolve_token
-from .models import CustomerOrder, Organisation, RegistrationRequest
+from .models import AuditEvent, CustomerOrder, Organisation, RegistrationRequest
 from .sales import place_order
 
 
@@ -98,7 +98,10 @@ def token_download(request, token):
     org = resolve_token(token)
     if not org:
         raise Http404
-    return download_for_org(org)
+    response = download_for_org(org)
+    if response.status_code == 200:
+        AuditEvent.objects.create(event='link.downloaded', reference=str(org.pk))
+    return response
 
 
 @never_cache
@@ -168,7 +171,7 @@ def cart_view(request, org_id):
             try:
                 order = place_order(org, publication.pk, cart['key'], request.POST.get('address', ''),
                         request.POST.get('contact', ''), request.POST.get('comment', ''),
-                        {int(k): Decimal(v) for k, v in cart['items'].items()})
+                        {int(k): Decimal(v) for k, v in cart['items'].items()}, actor=request.user)
                 all_carts = request.session.get('cart', {})
                 all_carts.pop(str(org.pk), None)
                 request.session['cart'] = all_carts

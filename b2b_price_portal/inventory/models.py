@@ -2,6 +2,19 @@ from django.db import models
 from django.conf import settings
 
 
+class AuditEvent(models.Model):
+    created_at = models.DateTimeField(auto_now_add=True)
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True)
+    event = models.CharField(max_length=100)
+    reference = models.CharField(max_length=150, blank=True)
+    details = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        verbose_name = 'Событие журнала'
+        verbose_name_plural = 'Журнал'
+        ordering = ['-id']
+
+
 class Category(models.Model):
     name = models.CharField('Название', max_length=200, unique=True)
 
@@ -93,6 +106,7 @@ class Source(models.Model):
                                      choices=[('cost', 'Себестоимость'), ('sale', 'Готовая отпускная цена')])
     trusted_auto_create = models.BooleanField('Создавать новые карточки из доверенного источника', default=False)
     retention_days = models.PositiveIntegerField('Хранить старые загрузки, дней', null=True, blank=True)
+    own_xls_auto_enabled = models.BooleanField('Автоприменение проверенного собственного XLS', default=False)
 
     class Meta:
         verbose_name = 'Источник'
@@ -183,6 +197,7 @@ class SourceTemplate(models.Model):
     delete_values = models.JSONField('Значения операции удаления', default=list, blank=True)
     price_variants = models.JSONField('Варианты цен', default=list, blank=True,
         help_text='Список {"name": "вариант", "price": номер, "stock": номер}; нумерация с нуля')
+    activated_fingerprint = models.CharField(max_length=64, blank=True, editable=False)
 
     class Meta:
         verbose_name = 'Шаблон прайса'
@@ -234,6 +249,7 @@ class PriceProfile(models.Model):
     show_rrp_diagnostics = models.BooleanField(default=False)
     show_unquantified_available = models.BooleanField('Показывать наличие без количества', default=False)
     allow_unquantified_order = models.BooleanField('Разрешить заказ с проверкой менеджером', default=False)
+    allow_sale_without_cost = models.BooleanField('Разрешить фиксированную отпускную цену без себестоимости', default=False)
     retention_days = models.PositiveIntegerField('Хранить старые выпуски, дней', null=True, blank=True)
 
     class Meta:
@@ -449,7 +465,7 @@ class PublicationLine(models.Model):
     product = models.ForeignKey(Product, on_delete=models.PROTECT)
     offer = models.ForeignKey(Offer, on_delete=models.PROTECT)
     offer_updated_at = models.DateTimeField()
-    purchase_base = models.DecimalField(max_digits=18, decimal_places=4, default=0)
+    purchase_base = models.DecimalField(max_digits=18, decimal_places=4, null=True, blank=True)
     exchange_rate = models.DecimalField(max_digits=18, decimal_places=8, default=1)
     exchange_rate_date = models.DateField(null=True, blank=True)
     rule_snapshot = models.JSONField(default=dict)

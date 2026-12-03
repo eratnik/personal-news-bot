@@ -17,6 +17,7 @@ from django.test import TransactionTestCase
 from django.utils import timezone as django_timezone
 from .delivery import deliver, queue_delivery
 from .incoming_mail import poll_mailbox
+from .import_service import apply_snapshot
 from .models import Mailbox, MailFilter, MailMessage, MailRecipient, Offer, Organisation, PriceProfile, Product, Source, SourceMatch, SourceTemplate
 from .sales import publish_profile
 
@@ -144,7 +145,8 @@ class LocalMailProtocolTests(TransactionTestCase):
             poll_mailbox(mailbox)
             poll_mailbox(mailbox)
         self.assertEqual(MailMessage.objects.count(), 1)
-        self.assertEqual(MailMessage.objects.get().status, 'applied')
+        self.assertEqual(MailMessage.objects.get().status, 'review')
+        apply_snapshot(MailMessage.objects.get().import_run_id)
         self.assertTrue(any('BODY.PEEK' in line for line in imap.commands))
         self.assertFalse(any('STORE' in line or 'EXPUNGE' in line for line in imap.commands))
 

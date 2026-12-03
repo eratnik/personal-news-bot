@@ -5,7 +5,7 @@ from django.db import IntegrityError, OperationalError, transaction
 import time
 from django.utils import timezone
 from pricing import Offer as PricingOffer, Rule, calculate_price, select_offer
-from .models import (CustomerOrder, CustomerOrderLine, ExchangeRate, Offer, PriceProfile,
+from .models import (AuditEvent, CustomerOrder, CustomerOrderLine, ExchangeRate, Offer, PriceProfile,
                      Publication, PublicationDiagnostic, PublicationLine)
 
 
@@ -87,6 +87,17 @@ def prepare_profile(profile_id):
         for offer_id, reason in exclusions.items():
             diagnostics.append(PublicationDiagnostic(publication=publication, product_id=product_id,
                                                       offer_id=offer_id, reason=reason))
+        has_cost = selected is not None
+        if selected is None and profile.allow_sale_without_cost and profile.minimum_margin == 0:
+            sale_candidates = [PricingOffer(id=o.id, supplier_id=o.source_id, priority=o.source.priority,
+                               price=o.price, quantity=(Decimal('1') if o.quantity is None and o.stock_status == 'available'
+                               and profile.show_unquantified_available else o.quantity),
+                               rate_to_byn=rates.get(o.currency.upper()), vat_included=o.vat_included,
+                               vat_rate=o.vat_rate, units_per_price=o.units_per_price, fresh=offer_is_fresh(o, now))
+                               for o in group if o.source.price_purpose == 'sale' and o.available and o.source.active]
+            selected, _, _ = select_offer(sale_candidates, profile.strict_priority)
+            if selected is not None:
+                base = Decimal('0')
         if selected is None:
             continue
         offer = next(o for o in group if o.id == selected.id)
@@ -96,7 +107,13 @@ def prepare_profile(profile_id):
                    'category': str(offer.product.category_id), 'manufacturer': offer.product.manufacturer,
                    'supplier': offer.source.supplier}
         applicable = []
-        matches = [rule for rule in rules if rule.matches(base, context)] if product_id not in overrides else []
+        matches = [rule for rule in rules if rule.matches(base, context) and
+                   (has_cost or ((rule.fixed is not None or rule.id in rule_sources) and
+                                 rule.lower is None and rule.upper is None))] if product_id not in overrides else []
+        if not has_cost and product_id not in overrides and not matches:
+            diagnostics.append(PublicationDiagnostic(publication=publication, product_id=product_id,
+                               offer_id=offer.pk, reason='Нет себестоимости и фиксированной отпускной цены'))
+            continue
         rank = lambda rule: (rule.priority, len(rule.filters) + int(rule.lower is not None or rule.upper is not None))
         if matches:
             highest = max(rank(rule) for rule in matches)
@@ -127,7 +144,7 @@ def prepare_profile(profile_id):
                                           sale_vat=profile.sale_vat, step=profile.rounding_step)
         lines.append(PublicationLine(publication=publication, product=offer.product, offer=offer,
                      offer_updated_at=offer.updated_at, sku=offer.product.code, name=offer.product.name,
-                     purchase_base=base, exchange_rate=selected.rate_to_byn,
+                     purchase_base=base if has_cost else None, exchange_rate=selected.rate_to_byn,
                      exchange_rate_date=rate_dates.get(offer.currency.upper()),
                      rule_snapshot={'id': applied.id, 'priority': applied.priority, 'filters': list(applied.filters),
                                     'lower': str(applied.lower) if applied.lower is not None else None,
@@ -150,7 +167,7 @@ def prepare_profile(profile_id):
 
 
 @transaction.atomic
-def publish_draft(publication_id):
+def publish_draft(publication_id, actor=None):
     publication = Publication.objects.select_related('profile').get(pk=publication_id)
     PriceProfile.objects.select_for_update().get(pk=publication.profile_id)
     publication = Publication.objects.select_for_update().get(pk=publication_id)
@@ -163,6 +180,8 @@ def publish_draft(publication_id):
     publication.status = 'published'
     publication.published_at = now
     publication.save(update_fields=['status', 'published_at'])
+    AuditEvent.objects.create(actor=actor, event='publication.published', reference=str(publication.pk),
+                              details={'profile_id': publication.profile_id})
     return publication
 
 
@@ -171,7 +190,7 @@ def publish_profile(profile_id):
 
 
 @transaction.atomic
-def _place_order(organisation, publication_id, idempotency_key, address, contact, comment, quantities):
+def _place_order(organisation, publication_id, idempotency_key, address, contact, comment, quantities, actor=None):
     """Place an order from current immutable snapshot; quantities map line IDs to Decimal."""
     if not idempotency_key or len(idempotency_key) > 64:
         raise ValueError('Требуется ключ заказа')
@@ -212,13 +231,15 @@ def _place_order(organisation, publication_id, idempotency_key, address, contact
              currency=latest.currency, sale_vat=latest.sale_vat)
     CustomerOrderLine.objects.bulk_create([CustomerOrderLine(order=order, source_line=line, sku=line.sku,
              name=line.name, price=line.price, quantity=quantities[line.pk]) for line in lines])
+    AuditEvent.objects.create(actor=actor, event='order.accepted', reference=str(order.pk),
+                              details={'organisation_id': organisation.pk, 'publication_id': latest.pk})
     return order
 
 
-def place_order(organisation, publication_id, idempotency_key, address, contact, comment, quantities):
+def place_order(organisation, publication_id, idempotency_key, address, contact, comment, quantities, actor=None):
     for attempt in range(6):
         try:
-            return _place_order(organisation, publication_id, idempotency_key, address, contact, comment, quantities)
+            return _place_order(organisation, publication_id, idempotency_key, address, contact, comment, quantities, actor)
         except IntegrityError:
             previous = CustomerOrder.objects.filter(organisation=organisation, idempotency_key=idempotency_key).first()
             if previous:

@@ -6,7 +6,7 @@ import re
 import ssl
 from email import policy
 from email.utils import parseaddr
-from .import_service import MAX_BYTES, apply_snapshot, stage_configured, stage_xls
+from .import_service import MAX_BYTES, apply_snapshot, can_auto_apply, stage_configured, stage_xls
 from .models import MailMessage
 
 MAX_MESSAGE_BYTES = 16 * 1024 * 1024
@@ -53,7 +53,7 @@ def process_message(mailbox, uidvalidity, uid, raw):
             run, _ = stage_configured(rule.source, rule.template, content)
         else:
             run, _ = stage_xls(rule.source, content)
-        if run.status == 'review' and run.auto_safe_structure:
+        if run.status == 'review' and can_auto_apply(run):
             try:
                 apply_snapshot(run.pk)
                 run.refresh_from_db()
@@ -69,6 +69,8 @@ def process_message(mailbox, uidvalidity, uid, raw):
 def poll_mailbox(mailbox):
     if not mailbox.active:
         raise ValueError('Ящик отключён')
+    if not mailbox.filters.filter(active=True, source__active=True).exists():
+        raise ValueError('Не настроены активные правила ящика')
     password = os.environ.get(mailbox.password_env)
     if not password:
         raise ValueError('Не настроен пароль ящика')

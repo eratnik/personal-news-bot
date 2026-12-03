@@ -9,7 +9,7 @@ import uuid
 from django.db import transaction
 from django.utils import timezone
 from price_import import parse_xls, validate_own_headers
-from .models import ImportRun, Offer, Product, Source, SourceCategoryMap, SourceMatch
+from .models import AuditEvent, ImportRun, Offer, Product, Source, SourceCategoryMap, SourceMatch
 from .normalize import parse_configured, validate_headers
 from .fetch import download_https
 
@@ -54,11 +54,7 @@ def stage_xls(source, content):
     return run, created
 
 
-def stage_configured(source, template, content):
-    if template.source_id != source.pk:
-        raise ValueError('Шаблон принадлежит другому источнику')
-    if not content or len(content) > MAX_BYTES:
-        raise ValueError('Размер файла должен быть от 1 байта до 10 МиБ')
+def template_configuration(template):
     config = {name: getattr(template, name) for name in ('id', 'version', 'file_type', 'sheet', 'first_row', 'header_row', 'expected_headers',
               'encoding', 'delimiter', 'columns', 'stock_values', 'range_lower_bound', 'currency',
               'vat_included', 'vat_rate', 'units_per_price', 'default_manufacturer', 'mode', 'delete_values', 'price_variants')}
@@ -66,6 +62,25 @@ def stage_configured(source, template, content):
         config['vat_rate'] = format(Decimal(str(config['vat_rate'])).normalize(), 'f')
     config['units_per_price'] = format(Decimal(str(config['units_per_price'])).normalize(), 'f')
     fingerprint = sha256(json.dumps(config, sort_keys=True, default=str, ensure_ascii=False).encode()).hexdigest()
+    return config, fingerprint
+
+
+def can_auto_apply(run):
+    if not run.auto_safe_structure or run.errors:
+        return False
+    if run.template_id:
+        _, current_fingerprint = template_configuration(run.template)
+        return run.template.activated_fingerprint == run.template_fingerprint == current_fingerprint
+    return (run.source.own_xls_auto_enabled and ImportRun.objects.filter(source=run.source, template__isnull=True,
+            template_fingerprint='own-v1', status='applied').exists())
+
+
+def stage_configured(source, template, content):
+    if template.source_id != source.pk:
+        raise ValueError('Шаблон принадлежит другому источнику')
+    if not content or len(content) > MAX_BYTES:
+        raise ValueError('Размер файла должен быть от 1 байта до 10 МиБ')
+    config, fingerprint = template_configuration(template)
     digest = sha256(content).hexdigest()
     previous = ImportRun.objects.filter(source=source, content_hash=digest,
                                         template_fingerprint=fingerprint).first()
@@ -97,7 +112,7 @@ def check_url(source):
 
 
 @transaction.atomic
-def apply_snapshot(run_id):
+def apply_snapshot(run_id, actor=None):
     # Lock source first to serialize snapshot replacements on supporting databases.
     run = ImportRun.objects.select_related('source').get(pk=run_id)
     Source.objects.select_for_update().get(pk=run.source_id)
@@ -189,3 +204,5 @@ def apply_snapshot(run_id):
     run.applied_at = timezone.now()
     run.save(update_fields=['status', 'applied_at'])
     Source.objects.filter(pk=run.source_id).update(last_successful_url_check=None)
+    AuditEvent.objects.create(actor=actor, event='import.applied', reference=str(run.pk),
+                              details={'source_id': run.source_id, 'rows': len(run.rows), 'delta': run.is_delta})

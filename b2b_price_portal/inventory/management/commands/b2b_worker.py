@@ -6,7 +6,7 @@ from django.core.management.base import BaseCommand
 from django.db import close_old_connections, transaction
 from django.utils import timezone
 from inventory.delivery import deliver, queue_delivery
-from inventory.import_service import apply_snapshot, check_url
+from inventory.import_service import apply_snapshot, can_auto_apply, check_url
 from inventory.incoming_mail import poll_mailbox
 from inventory.models import Delivery, Mailbox, MailJob, MailRecipient, MaintenanceJob, PriceProfile, PublicationJob, Source, SourceJob
 from inventory.sales import publish_profile
@@ -57,8 +57,8 @@ def tick(now=None):
         try:
             run, created = check_url(job.source)
             if run.status == 'review':
-                if not run.auto_safe_structure:
-                    raise ValueError('Для автоприменения настройте проверку заголовков')
+                if not can_auto_apply(run):
+                    raise ValueError('Для автоприменения проверьте и активируйте шаблон')
                 apply_snapshot(run.pk)
             if run.status == 'error':
                 raise ValueError('Импорт требует проверки')

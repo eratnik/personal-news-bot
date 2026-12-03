@@ -10,13 +10,14 @@ from urllib.parse import urlsplit
 from django.db import transaction
 from django.utils import timezone
 from export import PublishedRow, customer_xlsx
-from .models import Delivery, DownloadToken
+from .models import AuditEvent, Delivery, DownloadToken
 
 
 def issue_token(organisation, expires_at=None):
     value = secrets.token_urlsafe(32)
     DownloadToken.objects.create(organisation=organisation, digest=hashlib.sha256(value.encode()).hexdigest(),
                                  expires_at=expires_at)
+    AuditEvent.objects.create(event='link.issued', reference=str(organisation.pk))
     return value
 
 

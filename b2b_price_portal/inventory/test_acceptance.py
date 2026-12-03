@@ -34,7 +34,9 @@ class ThreeSourceAcceptance(TestCase):
         message['From'] = 'supplier@example.test'
         message.add_attachment(path.read_bytes(), maintype='application', subtype='vnd.ms-excel', filename='price.xls')
         process_message(mailbox, '1', '1', message.as_bytes())
-        self.assertEqual(MailMessage.objects.get().status, 'applied')
+        mail = MailMessage.objects.get()
+        self.assertEqual(mail.status, 'review')
+        apply_snapshot(mail.import_run_id)
 
         csv_source = Source.objects.create(name='HTTPS CSV', supplier='S2', url='https://supplier.example.test/price.csv',
                                            allowed_hosts=['supplier.example.test'])

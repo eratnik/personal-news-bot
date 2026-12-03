@@ -29,7 +29,17 @@ with tempfile.TemporaryDirectory(prefix='b2b-benchmark-') as directory:
     other = Source.objects.create(name='Initial', supplier='Initial')
     item = Product.objects.create(code='initial', manufacturer='A', article='initial', name='Initial')
     Offer.objects.create(source=other, product=item, source_code='initial', price=100, quantity=5)
+    profile.allowed_products.add(item)
     publish_profile(profile.pk)
+    existing = int(os.environ.get('B2B_BENCH_EXISTING', '150000'))
+    for offset in range(0, existing, 1000):
+        stop = min(offset + 1000, existing)
+        Product.objects.bulk_create([Product(code=f'E{i:06}', manufacturer='A', article=f'E{i:06}',
+                                    manufacturer_norm='a', article_norm=f'e{i:06}', name='Existing')
+                                     for i in range(offset, stop)], batch_size=500)
+        current = Product.objects.filter(code__in=[f'E{i:06}' for i in range(offset, stop)]).values_list('code', 'id')
+        Offer.objects.bulk_create([Offer(source=other, product_id=pk, source_code=code, price=100, quantity=5)
+                                   for code, pk in current], batch_size=500)
     source = Source.objects.create(name='Large', supplier='Large')
     template = SourceTemplate.objects.create(source=source, name='CSV', version=1, file_type='csv',
                   columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3})
@@ -60,7 +70,8 @@ with tempfile.TemporaryDirectory(prefix='b2b-benchmark-') as directory:
             responses.append((response.status_code, time.monotonic() - tick))
             time.sleep(.2)
         future.result()
-    print('rows:', n, 'import_seconds:', round(time.monotonic() - started, 2), 'requests:', len(responses),
+    print('rows_imported:', n, 'previous_active_rows:', existing + 1,
+          'import_seconds:', round(time.monotonic() - started, 2), 'requests:', len(responses),
           'statuses:', sorted(set(status for status, _ in responses)),
           'slowest_request_seconds:', round(max((duration for _, duration in responses), default=0), 3))
     if Offer.objects.filter(source=source, available=True).count() != n or not responses or any(status != 200 for status, _ in responses):

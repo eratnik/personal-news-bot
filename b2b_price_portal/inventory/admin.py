@@ -6,8 +6,8 @@ from django.shortcuts import get_object_or_404, redirect
 from django.template.response import TemplateResponse
 from django.urls import path, reverse
 from django.utils.html import format_html
-from .import_service import MAX_BYTES, apply_snapshot, check_url, stage_configured, stage_xls
-from .models import Category, CompatibleModel, CustomerOrder, CustomerOrderLine, Delivery, DownloadToken, ExchangeRate, ImportRun, Mailbox, MailFilter, MailJob, MailMessage, MailRecipient, MaintenanceJob, OEMCode, Offer, Organisation, PriceOverride, PriceProfile, PriceRule, Product, ProductAnalog, Publication, PublicationDiagnostic, PublicationJob, PublicationLine, RegistrationRequest, Source, SourceCategoryMap, SourceJob, SourceMatch, SourceTemplate
+from .import_service import MAX_BYTES, apply_snapshot, check_url, stage_configured, stage_xls, template_configuration
+from .models import AuditEvent, Category, CompatibleModel, CustomerOrder, CustomerOrderLine, Delivery, DownloadToken, ExchangeRate, ImportRun, Mailbox, MailFilter, MailJob, MailMessage, MailRecipient, MaintenanceJob, OEMCode, Offer, Organisation, PriceOverride, PriceProfile, PriceRule, Product, ProductAnalog, Publication, PublicationDiagnostic, PublicationJob, PublicationLine, RegistrationRequest, Source, SourceCategoryMap, SourceJob, SourceMatch, SourceTemplate
 from .delivery import issue_token, queue_delivery
 from .sales import prepare_profile, publish_draft
 
@@ -56,6 +56,8 @@ class ProductAdmin(admin.ModelAdmin):
         form = CategoryForm(request.POST if 'apply' in request.POST else None)
         if 'apply' in request.POST and form.is_valid():
             count = queryset.update(category=form.cleaned_data['category'])
+            AuditEvent.objects.create(actor=request.user, event='catalog.category_assigned',
+                                      details={'category_id': form.cleaned_data['category'].pk, 'count': count})
             self.message_user(request, f'Категория назначена: {count}', messages.SUCCESS)
             return None
         return TemplateResponse(request, 'admin/inventory/assign_category.html', {
@@ -213,14 +215,35 @@ class ImportRunAdmin(admin.ModelAdmin):
     readonly_fields = ('source', 'created_at', 'content_hash', 'template_version', 'template',
                        'template_fingerprint', 'template_config', 'auto_safe_structure', 'preview_rows', 'errors', 'status', 'applied_at')
     exclude = ('original', 'rows')
-    actions = ['confirm_suggested', 'apply_selected']
+    actions = ['activate_template', 'confirm_suggested', 'apply_selected']
 
     def has_add_permission(self, request): return False
     def has_delete_permission(self, request, obj=None): return False
 
+    def get_queryset(self, request):
+        return super().get_queryset(request).defer('original', 'rows')
+
     @admin.display(description='Первые 50 строк')
     def preview_rows(self, obj):
         return str(obj.rows[:50])
+
+    @admin.action(description='Активировать проверенный шаблон для автоматической обработки')
+    def activate_template(self, request, queryset):
+        if not request.user.has_perm('inventory.change_sourcetemplate'):
+            raise PermissionDenied
+        if queryset.count() != 1:
+            self.message_user(request, 'Выберите одну загрузку.', messages.ERROR)
+            return
+        run = queryset.select_related('template').first()
+        if not run.template_id or run.errors or not run.auto_safe_structure:
+            self.message_user(request, 'Нужна корректная загрузка с полной проверкой заголовков.', messages.ERROR)
+            return
+        _, fingerprint = template_configuration(run.template)
+        if fingerprint != run.template_fingerprint:
+            self.message_user(request, 'Шаблон изменился: повторите проверку.', messages.ERROR)
+            return
+        SourceTemplate.objects.filter(pk=run.template_id).update(activated_fingerprint=fingerprint)
+        self.message_user(request, 'Шаблон активирован для автоматической обработки.', messages.SUCCESS)
 
     @admin.action(description='Подтвердить однозначные совпадения производителя и артикула')
     def confirm_suggested(self, request, queryset):
@@ -264,7 +287,7 @@ class ImportRunAdmin(admin.ModelAdmin):
             self.message_user(request, 'Выберите одну загрузку.', messages.ERROR)
             return
         try:
-            apply_snapshot(queryset.first().pk)
+            apply_snapshot(queryset.first().pk, actor=request.user)
         except ValueError as exc:
             self.message_user(request, str(exc), messages.ERROR)
         else:
@@ -347,7 +370,7 @@ class PublicationAdmin(admin.ModelAdmin):
             self.message_user(request, 'Выберите один черновик', messages.ERROR)
             return
         try:
-            publish_draft(queryset.first().pk)
+            publish_draft(queryset.first().pk, actor=request.user)
             self.message_user(request, 'Выпуск опубликован', messages.SUCCESS)
         except ValueError as exc:
             self.message_user(request, str(exc), messages.ERROR)
@@ -387,15 +410,35 @@ class PublicationDiagnosticAdmin(admin.ModelAdmin):
 
 class JobAdmin(admin.ModelAdmin):
     list_display = ('id', 'scheduled_for', 'status', 'updated_at', 'error')
+    actions = ['retry_failed']
     def has_add_permission(self, request): return False
     def has_delete_permission(self, request, obj=None): return False
-    def has_change_permission(self, request, obj=None): return False
+    def get_readonly_fields(self, request, obj=None):
+        return tuple(field.name for field in self.model._meta.fields)
+
+    @admin.action(description='Повторить завершившиеся ошибкой задания')
+    def retry_failed(self, request, queryset):
+        fields = {'status': 'pending', 'error': ''}
+        if any(field.name == 'attempts' for field in self.model._meta.fields):
+            fields['attempts'] = 0
+        count = queryset.filter(status='failed').update(**fields)
+        self.message_user(request, f'Поставлено на повтор: {count}', messages.SUCCESS)
 
 
 admin.site.register(SourceJob, JobAdmin)
 admin.site.register(MailJob, JobAdmin)
 admin.site.register(PublicationJob, JobAdmin)
 admin.site.register(MaintenanceJob, JobAdmin)
+
+
+@admin.register(AuditEvent)
+class AuditEventAdmin(admin.ModelAdmin):
+    list_display = ('created_at', 'actor', 'event', 'reference')
+    list_filter = ('event',)
+    readonly_fields = ('created_at', 'actor', 'event', 'reference', 'details')
+    def has_add_permission(self, request): return False
+    def has_delete_permission(self, request, obj=None): return False
+    def has_change_permission(self, request, obj=None): return False
 
 
 class OrderLineInline(admin.TabularInline):
@@ -507,8 +550,19 @@ class MailRecipientAdmin(admin.ModelAdmin):
 class DeliveryAdmin(admin.ModelAdmin):
     list_display = ('id', 'recipient', 'publication', 'scheduled_for', 'status', 'attempts', 'updated_at')
     readonly_fields = ('recipient', 'publication', 'scheduled_for', 'status', 'attempts', 'updated_at', 'error')
+    actions = ['retry_failed', 'mark_reviewed_as_sent']
     def has_add_permission(self, request): return False
     def has_delete_permission(self, request, obj=None): return False
+
+    @admin.action(description='Повторить доставки с ошибкой соединения')
+    def retry_failed(self, request, queryset):
+        count = queryset.filter(status='failed').update(status='pending', attempts=0, error='')
+        self.message_user(request, f'Поставлено на повтор: {count}', messages.SUCCESS)
+
+    @admin.action(description='После проверки отметить доставку как отправленную')
+    def mark_reviewed_as_sent(self, request, queryset):
+        count = queryset.filter(status='review').update(status='sent', error='Подтверждено сотрудником')
+        self.message_user(request, f'Подтверждено отправок: {count}', messages.SUCCESS)
 
 
 @admin.register(RegistrationRequest)

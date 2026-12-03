@@ -3,7 +3,7 @@ from django.test import TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from unittest.mock import MagicMock, patch
 from decimal import Decimal
-from .import_service import apply_snapshot, check_url, stage_configured, stage_xls
+from .import_service import apply_snapshot, can_auto_apply, check_url, stage_configured, stage_xls
 from .models import Category, CustomerOrder, Delivery, DownloadToken, ImportRun, Mailbox, MailFilter, MailJob, MailMessage, MailRecipient, Offer, Organisation, PriceOverride, PriceProfile, PriceRule, Product, Publication, PublicationJob, Source, SourceJob, SourceMatch, SourceTemplate
 from .delivery import deliver, issue_token, queue_delivery
 from .incoming_mail import process_message
@@ -103,11 +103,18 @@ class ImportSnapshotTests(TestCase):
         data = b'code;name;price;stock\n001;test;100;2\n'
         good, _ = stage_configured(self.source, template, data)
         self.assertTrue(good.auto_safe_structure)
+        self.assertFalse(can_auto_apply(good))
+        template.activated_fingerprint = good.template_fingerprint
+        template.save()
+        good.refresh_from_db()
+        self.assertTrue(can_auto_apply(good))
         bad, _ = stage_configured(self.source, template, data.replace(b'price', b'changed'))
         self.assertEqual(bad.status, 'error')
         self.assertTrue(Offer.objects.get(source_code='002').available)
         template.expected_headers = {'0': 'code'}
         template.save()
+        good.refresh_from_db()
+        self.assertFalse(can_auto_apply(good))
         incomplete, _ = stage_configured(self.source, template, data)
         self.assertFalse(incomplete.auto_safe_structure)
 
@@ -413,6 +420,21 @@ class PricingAcceptanceTests(TestCase):
         PriceOverride.objects.create(profile=profile, product=product, price=150)
         self.assertEqual(publish_profile(profile.pk).lines.get().price, Decimal('150'))
 
+    def test_explicit_sale_only_profile_never_records_sale_as_cost(self):
+        product = Product.objects.create(code='1', manufacturer='A', article='1', name='Товар')
+        sale = Source.objects.create(name='Продажа', supplier='S', price_purpose='sale')
+        Offer.objects.create(source=sale, product=product, source_code='1', price=180, quantity=1,
+                             vat_included=True, vat_rate=Decimal('.2'))
+        profile = PriceProfile.objects.create(name='Опт', allow_sale_without_cost=True, sale_vat=Decimal('.2'))
+        PriceRule.objects.create(profile=profile, priority=1, sale_source=sale)
+        line = publish_profile(profile.pk).lines.get()
+        self.assertIsNone(line.purchase_base)
+        self.assertEqual(line.price, Decimal('180'))
+        profile.minimum_margin = Decimal('.2')
+        profile.save()
+        with self.assertRaisesRegex(ValueError, 'Нет допустимых'):
+            publish_profile(profile.pk)
+
     def test_unquantified_stock_requires_explicit_show_and_order_policy(self):
         product = Product.objects.create(code='1', manufacturer='A', article='1', name='Товар')
         source = Source.objects.create(name='S', supplier='S')
@@ -473,7 +495,10 @@ class DeliveryTests(TestCase):
         self.assertIn('no-store', response['Cache-Control'])
         self.assertIn('noindex', response['X-Robots-Tag'])
         DownloadToken.objects.update(revoked_at=timezone.now())
-        self.assertEqual(self.client.get(url).status_code, 404)
+        revoked = self.client.get(url)
+        self.assertEqual(revoked.status_code, 404)
+        self.assertIn('no-store', revoked['Cache-Control'])
+        self.assertIn('noindex', revoked['X-Robots-Tag'])
 
     @patch.dict('os.environ', {'B2B_SMTP_HOST': 'smtp.example', 'B2B_SMTP_FROM': 'from@example.test'})
     @patch('inventory.delivery.smtplib.SMTP')
@@ -533,6 +558,24 @@ class DeliveryTests(TestCase):
         self.assertEqual(contents(a)[1][3], 100)
         self.assertEqual(contents(b)[1][3], 125)
         self.assertNotIn('Секретный поставщик', str(contents(sent)))
+
+    @patch.dict('os.environ', {'B2B_SMTP_HOST': 'smtp.example', 'B2B_SMTP_FROM': 'from@example.test',
+                               'B2B_PUBLIC_URL': 'https://portal.example.test', 'B2B_MAX_ATTACHMENT_BYTES': '1'})
+    @patch('inventory.delivery.smtplib.SMTP')
+    def test_explicit_oversize_fallback_sends_link(self, smtp_class):
+        from django.utils import timezone
+        smtp = MagicMock()
+        smtp.send_message.return_value = {}
+        smtp_class.return_value = smtp
+        recipient = MailRecipient.objects.create(organisation=self.org, email='buyer@example.test',
+                         mode='attachment', oversize_policy='link')
+        job, _ = queue_delivery(recipient, self.publication, timezone.now())
+        deliver(job.pk)
+        job.refresh_from_db()
+        self.assertEqual(job.status, 'sent')
+        message = smtp.send_message.call_args.args[0]
+        self.assertEqual(list(message.iter_attachments()), [])
+        self.assertIn('https://portal.example.test/price/', message.get_content())
 
 
 class IncomingMailTests(TestCase):

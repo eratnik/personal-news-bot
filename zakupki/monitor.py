@@ -26,7 +26,7 @@ from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
-from zipfile import BadZipFile, ZipFile
+from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 
 LIMIT = 32 * 1024 * 1024
 DATA = Path(os.getenv("DATA_DIR", "/data"))
@@ -965,6 +965,64 @@ def watch_view(rows, query):
     return sorted(visible, key=lambda row: (ranking(row), row["name"].casefold(), row["item"])), filters
 
 
+def watch_workbook(rows):
+    headers = ("ID", "Товар", "Бренд", "Категория", "Закупка", "Поставщик",
+               "Наличие", "Мин. за 90 дней", "Конкуренты", "Магазины",
+               "Разница с конкурентом", "Цель", "Сигнал", "Комментарий")
+
+    def price(value):
+        return None if value is None else Decimal(value) / 100
+
+    def values(row):
+        buy = row["buy"] if row["buy"] is not None else row["unavailable_buy"]
+        stock = ("В наличии" if row["buy"] is not None else
+                 "Остаток не подтверждён" if buy is not None else "Нет закупочной цены")
+        return (row["item"], row["name"], row["brand"], row["category"], price(buy),
+                row["buy_supplier"], stock, price(row["low_90"]), price(row["market"]),
+                ", ".join(row["market_shops"]), competitor_gap(row), target_label(row),
+                decision(row)[0], row["note"])
+
+    sheet = ET.Element("worksheet", xmlns=XLSX_NS[1:-1])
+    columns = ET.SubElement(sheet, "cols")
+    for index, width in enumerate((16, 36, 20, 24, 14, 24, 27, 16, 15, 26, 32, 24, 38, 40), 1):
+        ET.SubElement(columns, "col", min=str(index), max=str(index), width=str(width), customWidth="1")
+    data = ET.SubElement(sheet, "sheetData")
+    for index, record in enumerate([headers, *(values(row) for row in rows)], 1):
+        line = ET.SubElement(data, "row", r=str(index))
+        for column, value in zip("ABCDEFGHIJKLMN", record):
+            if value is None:
+                continue
+            cell = ET.SubElement(line, "c", r=f"{column}{index}")
+            if isinstance(value, Decimal):
+                ET.SubElement(cell, "v").text = str(value)
+            else:
+                cell.set("t", "inlineStr")
+                string = ET.SubElement(cell, "is")
+                node = ET.SubElement(string, "t", {"xml:space": "preserve"})
+                node.text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]", "", str(value))
+
+    office_rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    package_rel = "http://schemas.openxmlformats.org/package/2006/relationships"
+    workbook = io.BytesIO()
+    with ZipFile(workbook, "w", ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml",
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            '</Types>')
+        archive.writestr("_rels/.rels",
+            f'<Relationships xmlns="{package_rel}"><Relationship Id="rId1" '
+            f'Type="{office_rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>')
+        archive.writestr("xl/_rels/workbook.xml.rels",
+            f'<Relationships xmlns="{package_rel}"><Relationship Id="rId1" '
+            f'Type="{office_rel}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>')
+        archive.writestr("xl/workbook.xml", f'<workbook xmlns="{XLSX_NS[1:-1]}" xmlns:r="{office_rel}">'
+                         '<sheets><sheet name="Список наблюдения" sheetId="1" r:id="rId1"/></sheets></workbook>')
+        archive.writestr("xl/worksheets/sheet1.xml", ET.tostring(sheet, encoding="utf-8"))
+    return workbook.getvalue()
+
+
 def watch_controls(rows, filters):
     def select(key, caption, choices):
         options = "".join(f'<option value="{esc(value)}" {"selected" if value == filters[key] else ""}>'
@@ -983,6 +1041,7 @@ def watch_controls(rows, filters):
         select("order", "Сортировка", WATCH_ORDERS.items()),
     ]
     opened = " open" if filters["price_from"] or filters["price_to"] or filters["order"] != "signal" else ""
+    export_url = esc("?" + urllib.parse.urlencode({**filters, "export": "xlsx"}))
     return (f'<form method="get" action="?#watchlist">'
             f'<div class="fields watch-bar"><label>Поиск в списке<input name="watch_q" maxlength="120" '
             f'value="{esc(filters["watch_q"])}" placeholder="Название или ID"></label>'
@@ -991,7 +1050,8 @@ def watch_controls(rows, filters):
             f'{select("signal_filter", "Сигнал", WATCH_SIGNALS.items())}</div>'
             f'<details class="watch-extra"{opened}><summary>Диапазон цен и сортировка</summary>'
             f'<div class="fields">{"".join(extra)}</div></details>'
-            '<div class="fields watch-submit"><button>Применить</button><a href="?#watchlist">Сбросить</a></div></form>')
+            '<div class="fields watch-submit"><button>Применить</button><a href="?#watchlist">Сбросить</a>'
+            f'<a href="{export_url}">Скачать Excel</a></div></form>')
 
 
 def watch_metrics(row):
@@ -1372,7 +1432,20 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.verify_request():
-            self.render(urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query))
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            if query.get("export") == ["xlsx"]:
+                with database() as db:
+                    rows, _ = watch_view(results(db), query)
+                content = watch_workbook(rows)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                self.send_header("Content-Disposition", 'attachment; filename="purchase-watchlist.xlsx"')
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(content)))
+                self.end_headers()
+                self.wfile.write(content)
+                return
+            self.render(query)
 
     def do_POST(self):
         global LAST_ERROR

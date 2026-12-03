@@ -1,0 +1,31 @@
+name: B2B app container checks
+
+on:
+  push:
+    branches: ["codex/b2b-price-portal"]
+    paths:
+      - "b2b_price_portal/**"
+      - ".github/workflows/b2b-build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Home Assistant app image
+        run: docker build --tag b2b-portal-check ./b2b_price_portal
+      - name: Check nginx configuration
+        run: |
+          docker run --rm --entrypoint sh b2b-portal-check -c \
+            'python -c "import bootstrap; print(bootstrap.nginx_config(\"127.0.0.1/32\"))" > /tmp/check-nginx.conf && nginx -t -c /tmp/check-nginx.conf'
+      - name: Check clean database and customer workflow
+        run: docker run --rm --entrypoint python b2b-portal-check /app/tests/smoke_clean_install.py
+      - name: Run tests with simulated local mail servers
+        run: |
+          docker run --rm --entrypoint sh b2b-portal-check -c \
+            'pip install --no-cache-dir -r requirements-dev.txt && python manage.py makemigrations --check --dry-run && python manage.py test inventory && python -m unittest discover -s tests -q'

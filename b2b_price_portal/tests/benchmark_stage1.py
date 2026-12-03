@@ -46,15 +46,17 @@ with tempfile.TemporaryDirectory(prefix='b2b-benchmark-') as directory:
     if os.environ.get('B2B_BENCH_FULL_CATALOG') == '1':
         profile.allowed_products.clear()
         publish_profile(profile.pk)
-    source = Source.objects.create(name='Large', supplier='Large')
-    unlinked = os.environ.get('B2B_BENCH_UNLINKED') == '1'
+    auto_create = os.environ.get('B2B_BENCH_AUTO_CREATE') == '1'
+    source = Source.objects.create(name='Large', supplier='Large', trusted_auto_create=auto_create)
+    unlinked = os.environ.get('B2B_BENCH_UNLINKED') == '1' or auto_create
     template = SourceTemplate.objects.create(source=source, name='CSV', version=1, file_type='csv',
                   columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3, **({'article': 4, 'gtin': 5} if unlinked else {})},
                   default_manufacturer='A' if unlinked else '')
     n = 50000
-    Product.objects.bulk_create([Product(code=f'P{i:05}', manufacturer='A', article=f'P{i:05}',
-                                manufacturer_norm='a', article_norm=f'p{i:05}', name='Product',
-                                gtin=f'{i:013}' if unlinked else '') for i in range(n)], batch_size=500)
+    if not auto_create:
+        Product.objects.bulk_create([Product(code=f'P{i:05}', manufacturer='A', article=f'P{i:05}',
+                                    manufacturer_norm='a', article_norm=f'p{i:05}', name='Product',
+                                    gtin=f'{i:013}' if unlinked else '') for i in range(n)], batch_size=500)
     if unlinked:
         content = ('sku;name;price;stock;article;gtin\n' +
                    ''.join(f'S{i:05};Product;100;5;P{i:05};{i:013}\n' for i in range(n))).encode()
@@ -117,9 +119,13 @@ with tempfile.TemporaryDirectory(prefix='b2b-benchmark-') as directory:
           'statuses:', sorted(set(status for status, _ in responses)),
           'slowest_request_seconds:', round(max((duration for _, duration in responses), default=0), 3),
           'http_process:', bool(server), 'full_catalog:', os.environ.get('B2B_BENCH_FULL_CATALOG') == '1',
-          'unlinked:', unlinked)
+          'unlinked:', unlinked, 'auto_create:', auto_create)
     if Offer.objects.filter(source=source, available=True).count() != n or not responses or any(status != 200 for status, _ in responses):
         raise RuntimeError('Нагрузочная проверка не пройдена')
-    if unlinked and Offer.objects.get(source=source, source_code='S00003').product.code != 'P00003':
-        raise RuntimeError('Сопоставление тестовой позиции не совпало')
+    if unlinked:
+        product = Offer.objects.get(source=source, source_code='S00003').product
+        if product.article != 'P00003' or (not auto_create and product.code != 'P00003'):
+            raise RuntimeError('Сопоставление тестовой позиции не совпало')
+        if auto_create and (not product.code.startswith('AUTO-') or SourceMatch.objects.filter(source=source).count() != n):
+            raise RuntimeError('Новые карточки и соответствия созданы не полностью')
     connections.close_all()

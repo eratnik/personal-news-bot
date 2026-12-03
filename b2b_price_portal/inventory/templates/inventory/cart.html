@@ -1,0 +1,5 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><title>Корзина</title><body><h1>Корзина — {{ org.name }}</h1>
+<p><a href="{% url 'buyer_catalog' org.pk %}">Каталог</a></p><p>Наличие подтверждает менеджер, резервирование не выполняется.</p>
+{% if error %}<p role="alert">{{ error }}. Вернитесь в каталог и добавьте товары снова.</p>{% endif %}
+{% for line, quantity in items %}<p>{{ line.sku }} — {{ line.name }}: {{ quantity }} × {{ line.price }} BYN</p>{% empty %}<p>Корзина пуста.</p>{% endfor %}
+{% if items %}<form method="post">{% csrf_token %}<p><label>Адрес поставки <input name="address" required maxlength="500"></label></p><p><label>Контакт <input name="contact" required maxlength="200"></label></p><p><label>Комментарий <textarea name="comment"></textarea></label></p><button>Оформить заявку</button></form>{% endif %}</body></html>

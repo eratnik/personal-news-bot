@@ -7,7 +7,8 @@ from django.template.response import TemplateResponse
 from django.urls import path, reverse
 from django.utils.html import format_html
 from .import_service import MAX_BYTES, apply_snapshot, stage_xls
-from .models import Category, ImportRun, Offer, Product, Source, SourceMatch
+from .models import Category, CustomerOrder, ImportRun, Offer, Organisation, PriceProfile, Product, Publication, Source, SourceMatch
+from .sales import publish_profile
 
 
 class CategoryForm(forms.Form):
@@ -110,5 +111,40 @@ class ImportRunAdmin(admin.ModelAdmin):
 
 
 admin.site.register(SourceMatch)
+
+
+@admin.register(PriceProfile)
+class ProfileAdmin(admin.ModelAdmin):
+    list_display = ('name', 'markup', 'maximum_age_hours')
+    actions = ['publish']
+
+    @admin.action(description='Сформировать публикацию (прототип)')
+    def publish(self, request, queryset):
+        for profile in queryset:
+            try:
+                result = publish_profile(profile.pk)
+                self.message_user(request, f'{profile}: выпуск {result.pk}', messages.SUCCESS)
+            except ValueError as exc:
+                self.message_user(request, f'{profile}: {exc}', messages.ERROR)
+
+
+@admin.register(Publication)
+class PublicationAdmin(admin.ModelAdmin):
+    list_display = ('id', 'profile', 'created_at')
+    readonly_fields = ('profile', 'created_at')
+    def has_add_permission(self, request): return False
+    def has_delete_permission(self, request, obj=None): return False
+    def has_change_permission(self, request, obj=None): return False
+
+
+@admin.register(CustomerOrder)
+class CustomerOrderAdmin(admin.ModelAdmin):
+    list_display = ('id', 'organisation', 'created_at', 'address', 'contact', 'total')
+    readonly_fields = ('organisation', 'publication', 'idempotency_key', 'created_at', 'address', 'contact', 'comment', 'total')
+    def has_add_permission(self, request): return False
+    def has_delete_permission(self, request, obj=None): return False
+
+
+admin.site.register(Organisation)
 admin.site.site_header = 'B2B-портал — разработка'
 admin.site.site_title = 'B2B-портал'

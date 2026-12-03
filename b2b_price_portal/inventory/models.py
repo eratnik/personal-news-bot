@@ -1,4 +1,5 @@
 from django.db import models
+from django.conf import settings
 
 
 class Category(models.Model):
@@ -93,3 +94,79 @@ class ImportRun(models.Model):
         verbose_name_plural = 'Загрузки прайсов'
         constraints = [models.UniqueConstraint(fields=['source', 'content_hash', 'template_version'],
                                                name='source_hash_template_unique')]
+
+
+class PriceProfile(models.Model):
+    name = models.CharField('Название', max_length=200, unique=True)
+    markup = models.DecimalField('Наценка, доля', max_digits=7, decimal_places=4, default=0)
+    maximum_age_hours = models.PositiveIntegerField('Возраст публикации, часов', default=24)
+
+    class Meta:
+        verbose_name = 'Профиль цен'
+        verbose_name_plural = 'Профили цен'
+
+    def __str__(self): return self.name
+
+
+class Organisation(models.Model):
+    name = models.CharField('Название', max_length=200)
+    profile = models.ForeignKey(PriceProfile, on_delete=models.PROTECT)
+    users = models.ManyToManyField(settings.AUTH_USER_MODEL, blank=True, related_name='buyer_organisations')
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        verbose_name = 'Покупатель'
+        verbose_name_plural = 'Покупатели'
+
+    def __str__(self): return self.name
+
+
+class Publication(models.Model):
+    profile = models.ForeignKey(PriceProfile, on_delete=models.PROTECT, related_name='publications')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name = 'Выпуск прайса'
+        verbose_name_plural = 'Выпуски прайса'
+        ordering = ['-id']
+
+
+class PublicationLine(models.Model):
+    publication = models.ForeignKey(Publication, on_delete=models.PROTECT, related_name='lines')
+    product = models.ForeignKey(Product, on_delete=models.PROTECT)
+    offer = models.ForeignKey(Offer, on_delete=models.PROTECT)
+    offer_updated_at = models.DateTimeField()
+    sku = models.CharField(max_length=100)
+    category = models.CharField(max_length=200, blank=True)
+    name = models.CharField(max_length=500)
+    price = models.DecimalField(max_digits=18, decimal_places=2)
+    quantity = models.DecimalField(max_digits=18, decimal_places=3)
+    expected_date = models.DateField(null=True, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['publication', 'product'], name='publication_product_unique')]
+
+
+class CustomerOrder(models.Model):
+    organisation = models.ForeignKey(Organisation, on_delete=models.PROTECT)
+    publication = models.ForeignKey(Publication, on_delete=models.PROTECT)
+    idempotency_key = models.CharField(max_length=64)
+    created_at = models.DateTimeField(auto_now_add=True)
+    address = models.CharField(max_length=500)
+    contact = models.CharField(max_length=200)
+    comment = models.TextField(blank=True)
+    total = models.DecimalField(max_digits=18, decimal_places=2)
+
+    class Meta:
+        verbose_name = 'Заказ'
+        verbose_name_plural = 'Заказы'
+        constraints = [models.UniqueConstraint(fields=['organisation', 'idempotency_key'], name='order_idempotency_unique')]
+
+
+class CustomerOrderLine(models.Model):
+    order = models.ForeignKey(CustomerOrder, on_delete=models.PROTECT, related_name='lines')
+    source_line = models.ForeignKey(PublicationLine, on_delete=models.PROTECT)
+    sku = models.CharField(max_length=100)
+    name = models.CharField(max_length=500)
+    quantity = models.DecimalField(max_digits=18, decimal_places=3)
+    price = models.DecimalField(max_digits=18, decimal_places=2)

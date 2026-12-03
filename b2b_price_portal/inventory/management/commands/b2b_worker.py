@@ -41,12 +41,6 @@ def tick(now=None):
         target = datetime.combine(local.date(), profile.scheduled_time, MINSK)
         if local >= target and profile.publications.filter(status='published').exists():
             PublicationJob.objects.get_or_create(profile=profile, scheduled_for=target)
-    for recipient in MailRecipient.objects.select_related('organisation__profile').filter(active=True, scheduled_time__isnull=False):
-        target = datetime.combine(local.date(), recipient.scheduled_time, MINSK)
-        if local >= target:
-            latest = recipient.organisation.profile.publications.filter(status='published').order_by('-published_at', '-id').first()
-            if latest:
-                queue_delivery(recipient, latest, target)
     with transaction.atomic():
         job = SourceJob.objects.select_for_update().filter(status='pending').order_by('scheduled_for', 'id').first()
         if job:
@@ -93,6 +87,19 @@ def tick(now=None):
             PublicationJob.objects.filter(pk=publish_job.pk).update(status='failed', error='Ошибка формирования выпуска')
         else:
             PublicationJob.objects.filter(pk=publish_job.pk).update(status='done', error='')
+    for recipient in MailRecipient.objects.select_related('organisation__profile').filter(active=True, organisation__active=True, scheduled_time__isnull=False):
+        target = datetime.combine(local.date(), recipient.scheduled_time, MINSK)
+        profile = recipient.organisation.profile
+        if local < target or Delivery.objects.filter(recipient=recipient, scheduled_for=target).exists():
+            continue
+        if PublicationJob.objects.filter(profile=profile, scheduled_for__lte=now, status__in=['pending', 'running']).exists():
+            continue
+        latest = profile.publications.filter(status='published').order_by('-published_at', '-id').first()
+        if latest:
+            job, _ = queue_delivery(recipient, latest, target)
+            if job is None:
+                Delivery.objects.get_or_create(recipient=recipient, publication=latest, scheduled_for=target,
+                                               defaults={'status': 'skipped'})
     delivery = Delivery.objects.filter(status='pending', scheduled_for__lte=now).order_by('scheduled_for', 'id').first()
     if delivery:
         deliver(delivery.pk)

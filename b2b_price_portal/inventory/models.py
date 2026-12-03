@@ -362,7 +362,8 @@ class Delivery(models.Model):
     publication = models.ForeignKey('Publication', on_delete=models.PROTECT)
     scheduled_for = models.DateTimeField()
     status = models.CharField(max_length=20, choices=[('pending', 'Ожидает'), ('sending', 'Отправляется'),
-                              ('sent', 'Отправлено'), ('review', 'Требуется проверка'), ('failed', 'Ошибка')], default='pending')
+                              ('sent', 'Отправлено'), ('skipped', 'Пропущено: выпуск уже отправлен'),
+                              ('review', 'Требуется проверка'), ('failed', 'Ошибка')], default='pending')
     attempts = models.PositiveIntegerField(default=0)
     updated_at = models.DateTimeField(auto_now=True)
     error = models.CharField(max_length=250, blank=True)

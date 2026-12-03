@@ -318,6 +318,69 @@ class RegistrationTests(TestCase):
 
 
 class WorkerRecoveryTests(TestCase):
+    def test_delivery_waits_for_queued_publication_of_its_profile(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from inventory.management.commands.b2b_worker import MINSK, tick
+        now = timezone.now()
+        scheduled = now.astimezone(MINSK).time().replace(tzinfo=None, microsecond=0)
+        source = Source.objects.create(name='S', supplier='S')
+        product = Product.objects.create(code='P', manufacturer='A', article='P', name='P')
+        Offer.objects.create(source=source, product=product, source_code='P', price=100, quantity=1)
+        first_profile = PriceProfile.objects.create(name='First')
+        profile = PriceProfile.objects.create(name='P')
+        publish_profile(profile.pk)
+        org = Organisation.objects.create(name='O', profile=profile)
+        recipient = MailRecipient.objects.create(organisation=org, email='buyer@example.test', mode='attachment', scheduled_time=scheduled)
+        PublicationJob.objects.create(profile=first_profile, scheduled_for=now-timedelta(seconds=2))
+        PublicationJob.objects.create(profile=profile, scheduled_for=now-timedelta(seconds=1))
+        with patch('inventory.management.commands.b2b_worker.deliver'):
+            tick(now)
+            self.assertFalse(Delivery.objects.filter(recipient=recipient).exists())
+            tick(now)
+        self.assertTrue(Delivery.objects.filter(recipient=recipient).exists())
+
+    def test_scheduled_delivery_uses_new_publication_once(self):
+        from django.utils import timezone
+        from inventory.management.commands.b2b_worker import MINSK, tick
+        now = timezone.now()
+        scheduled = now.astimezone(MINSK).time().replace(tzinfo=None, microsecond=0)
+        source = Source.objects.create(name='S', supplier='S')
+        product = Product.objects.create(code='P', manufacturer='A', article='P', name='P')
+        Offer.objects.create(source=source, product=product, source_code='P', price=100, quantity=1)
+        profile = PriceProfile.objects.create(name='P', auto_publish=True, scheduled_time=scheduled)
+        old = publish_profile(profile.pk)
+        org = Organisation.objects.create(name='O', profile=profile)
+        recipient = MailRecipient.objects.create(organisation=org, email='buyer@example.test', mode='attachment', scheduled_time=scheduled)
+        with patch('inventory.management.commands.b2b_worker.deliver'):
+            tick(now)
+            first = Delivery.objects.get(recipient=recipient)
+            self.assertNotEqual(first.publication_id, old.pk)
+            publish_profile(profile.pk)
+            tick(now)
+        self.assertEqual(Delivery.objects.filter(recipient=recipient).count(), 1)
+
+    def test_skipped_scheduled_delivery_does_not_send_later_new_version(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from inventory.management.commands.b2b_worker import MINSK, tick
+        now = timezone.now()
+        scheduled = now.astimezone(MINSK).time().replace(tzinfo=None, microsecond=0)
+        source = Source.objects.create(name='S', supplier='S')
+        product = Product.objects.create(code='P', manufacturer='A', article='P', name='P')
+        Offer.objects.create(source=source, product=product, source_code='P', price=100, quantity=1)
+        profile = PriceProfile.objects.create(name='P')
+        publication = publish_profile(profile.pk)
+        org = Organisation.objects.create(name='O', profile=profile)
+        recipient = MailRecipient.objects.create(organisation=org, email='buyer@example.test', mode='attachment', scheduled_time=scheduled)
+        Delivery.objects.create(recipient=recipient, publication=publication, scheduled_for=now-timedelta(days=1), status='sent')
+        with patch('inventory.management.commands.b2b_worker.deliver'):
+            tick(now)
+            self.assertEqual(Delivery.objects.get(recipient=recipient, status='skipped').publication_id, publication.pk)
+            publish_profile(profile.pk)
+            tick(now)
+        self.assertEqual(Delivery.objects.filter(recipient=recipient).count(), 2)
+
     def test_successful_mail_batch_resets_retry_count(self):
         from django.utils import timezone
         from inventory.management.commands.b2b_worker import tick

@@ -139,9 +139,9 @@ class LocalMailProtocolTests(TransactionTestCase):
         message.add_attachment(b'code;name;price;stock\n001;test;100;2\n', maintype='text', subtype='csv', filename='price.csv')
         imap = self.server(ImapHandler)
         imap.message = message.as_bytes()
-        mailbox = Mailbox.objects.create(name='M', host='localhost', port=imap.server_address[1], username='user', password_env='TEST_IMAP_PASSWORD')
+        mailbox = Mailbox.objects.create(name='M', host='localhost', port=imap.server_address[1], username='user', password_env='B2B_IMAP_TEST_PASSWORD')
         MailFilter.objects.create(mailbox=mailbox, source=source, template=template, sender='supplier@example.test')
-        with patch.dict(os.environ, {'SSL_CERT_FILE': str(self.certfile), 'TEST_IMAP_PASSWORD': 'secret'}):
+        with patch.dict(os.environ, {'SSL_CERT_FILE': str(self.certfile), 'B2B_IMAP_TEST_PASSWORD': 'secret'}):
             poll_mailbox(mailbox)
             poll_mailbox(mailbox)
         self.assertEqual(MailMessage.objects.count(), 1)

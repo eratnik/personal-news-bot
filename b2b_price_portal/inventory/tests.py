@@ -759,9 +759,20 @@ class IncomingMailTests(TestCase):
         self.source = Source.objects.create(name='Прайс', supplier='Компания')
         self.template = SourceTemplate.objects.create(source=self.source, name='CSV', version=1, file_type='csv',
                          columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3})
-        self.mailbox = Mailbox.objects.create(name='Почта', host='imap.example.test', username='u', password_env='TEST_PASSWORD')
+        self.mailbox = Mailbox.objects.create(name='Почта', host='imap.example.test', username='u', password_env='B2B_IMAP_TEST_PASSWORD')
         MailFilter.objects.create(mailbox=self.mailbox, source=self.source, template=self.template,
                                   sender='supplier@example.test', subject_contains='прайс')
+
+    @patch('inventory.incoming_mail.imaplib.IMAP4_SSL')
+    def test_mailbox_rejects_non_imap_environment_secret_before_connecting(self, connect):
+        from django.core.exceptions import ValidationError
+        from inventory.incoming_mail import poll_mailbox
+        self.mailbox.password_env = 'B2B_SECRET_KEY'
+        with self.assertRaises(ValidationError):
+            self.mailbox.full_clean()
+        with self.assertRaisesRegex(ValueError, 'B2B_IMAP_'):
+            poll_mailbox(self.mailbox)
+        connect.assert_not_called()
 
     def message(self, attachments=1):
         from email.message import EmailMessage

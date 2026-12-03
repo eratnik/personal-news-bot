@@ -1,5 +1,6 @@
 from django.db import models
 from django.conf import settings
+from django.core.validators import RegexValidator
 
 
 class AuditEvent(models.Model):
@@ -392,7 +393,9 @@ class Mailbox(models.Model):
     host = models.CharField('IMAP-сервер', max_length=255)
     port = models.PositiveIntegerField('Порт TLS', default=993)
     username = models.CharField('Имя пользователя', max_length=255)
-    password_env = models.CharField('Имя секрета', max_length=100, help_text='Имя переменной окружения с паролем, например B2B_IMAP_PASSWORD')
+    password_env = models.CharField('Имя секрета', max_length=41,
+        validators=[RegexValidator(r'\AB2B_IMAP_[A-Z0-9_]{1,32}\Z', 'Используйте имя секрета B2B_IMAP_...')],
+        help_text='Имя секрета IMAP, например B2B_IMAP_PASSWORD')
     folder = models.CharField('Папка', max_length=200, default='INBOX')
     active = models.BooleanField('Активен', default=True)
     scheduled_time = models.TimeField('Ежедневная проверка', null=True, blank=True)

@@ -71,6 +71,8 @@ def poll_mailbox(mailbox):
         raise ValueError('Ящик отключён')
     if not mailbox.filters.filter(active=True, source__active=True).exists():
         raise ValueError('Не настроены активные правила ящика')
+    if not re.fullmatch(r'B2B_IMAP_[A-Z0-9_]{1,32}', mailbox.password_env):
+        raise ValueError('Имя секрета должно начинаться с B2B_IMAP_')
     password = os.environ.get(mailbox.password_env)
     if not password:
         raise ValueError('Не настроен пароль ящика')

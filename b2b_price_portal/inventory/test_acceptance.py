@@ -72,9 +72,10 @@ class SupplierWorkbookAcceptance(TestCase):
     def test_isolated_review_import_publication_and_customer_export(self):
         from django.contrib.auth import get_user_model
         from django.urls import reverse
+        from django.utils import timezone
         from openpyxl import load_workbook
-        from .delivery import issue_token
-        from .models import Category, ImportRowExclusion, Organisation, PriceProfile, SourceCategoryMap
+        from .delivery import deliver, issue_token, queue_delivery
+        from .models import Category, CustomerOrder, Delivery, ImportRowExclusion, MailRecipient, Organisation, PriceProfile, SourceCategoryMap
         from .sales import publish_profile
 
         content = Path(os.environ['B2B_SUPPLIER_SAMPLE_XLSX']).read_bytes()
@@ -121,3 +122,28 @@ class SupplierWorkbookAcceptance(TestCase):
         second = list(load_workbook(BytesIO(by_link.content), read_only=True, data_only=True).active.values)
         self.assertEqual(first, second)
         self.assertEqual(len(first) - 1, publication.lines.count())
+        recipient = MailRecipient.objects.create(organisation=org, email='buyer@example.test', mode='attachment')
+        job, created = queue_delivery(recipient, publication, timezone.now())
+        self.assertTrue(created)
+        with patch.dict('os.environ', {'B2B_SMTP_HOST': 'smtp.example.test', 'B2B_SMTP_FROM': 'from@example.test'}), \
+             patch('inventory.delivery.smtplib.SMTP') as smtp_class:
+            smtp = smtp_class.return_value
+            smtp.send_message.return_value = {}
+            deliver(job.pk)
+            sent = next(smtp.send_message.call_args.args[0].iter_attachments()).get_payload(decode=True)
+        self.assertEqual(Delivery.objects.get(pk=job.pk).status, 'sent')
+        mailed = list(load_workbook(BytesIO(sent), read_only=True, data_only=True).active.values)
+        self.assertEqual(first, mailed)
+
+        line = publication.lines.filter(quantity__gte=1).first()
+        self.assertIsNotNone(line)
+        self.assertEqual(self.client.post(reverse('buyer_add', args=[org.pk, line.pk]), {'quantity': '1'}).status_code, 302)
+        key = self.client.session['cart'][str(org.pk)]['key']
+        checkout = {'address': 'Тестовый адрес', 'contact': 'Тестовый контакт', 'idempotency_key': key}
+        cart_url = reverse('buyer_cart', args=[org.pk])
+        order_response = self.client.post(cart_url, checkout)
+        self.assertEqual(order_response.status_code, 302)
+        self.assertEqual(self.client.post(cart_url, checkout).url, order_response.url)
+        order = CustomerOrder.objects.get(organisation=org)
+        self.assertEqual(order.address, 'Тестовый адрес')
+        self.assertEqual(order.lines.get().sku, line.sku)

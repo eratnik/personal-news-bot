@@ -463,17 +463,22 @@ class MailMessageAdmin(admin.ModelAdmin):
     @admin.action(description='Повторно проверить письма после настройки фильтров')
     def retry_unmatched_messages(self, request, queryset):
         from django.db import transaction
+        from django.utils import timezone
         if not request.user.has_perm('inventory.change_mailbox') or not request.user.has_perm('inventory.change_mailmessage'):
             raise PermissionDenied
-        count = 0
+        count, mailbox_ids = 0, set()
         with transaction.atomic():
-            for item in queryset.select_for_update().filter(status__in=['ignored', 'review'], import_run__isnull=True):
+            for item in queryset.select_for_update().filter(status__in=['ignored', 'review'], import_run__isnull=True,
+                                                             mailbox__active=True):
                 AuditEvent.objects.create(actor=request.user, event='mail.retry_requested', reference=str(item.mailbox_id),
                     details={'uidvalidity': item.uidvalidity, 'uid': item.uid, 'previous_status': item.status,
                              'previous_detail': item.detail})
+                mailbox_ids.add(item.mailbox_id)
                 item.delete()
                 count += 1
-        self.message_user(request, f'Писем поставлено на повторную проверку: {count}. Почтовый ящик не изменён.')
+            for mailbox_id in mailbox_ids:
+                MailJob.objects.get_or_create(mailbox_id=mailbox_id, scheduled_for=timezone.now())
+        self.message_user(request, f'Писем поставлено на повторную проверку: {count}. Отключённые ящики и письма с загрузкой пропущены.')
 admin.site.register(ExchangeRate)
 @admin.register(PriceRule)
 class PriceRuleAdmin(admin.ModelAdmin):

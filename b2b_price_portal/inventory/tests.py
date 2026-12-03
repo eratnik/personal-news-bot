@@ -1197,6 +1197,8 @@ class IncomingMailTests(TestCase):
 
     def test_staff_can_retry_ambiguous_mail_after_filter_change_without_removing_import_history(self):
         from .models import AuditEvent
+        from django.utils import timezone
+        from inventory.management.commands.b2b_worker import tick
         user = get_user_model().objects.create_superuser('mail-reviewer', password='test-password')
         self.client.force_login(user)
         review = MailMessage.objects.create(mailbox=self.mailbox, uidvalidity='1', uid='123', status='review',
@@ -1209,7 +1211,15 @@ class IncomingMailTests(TestCase):
         self.assertFalse(MailMessage.objects.filter(pk=review.pk).exists())
         self.assertTrue(MailMessage.objects.filter(pk=linked.pk, import_run=run).exists())
         self.assertTrue(AuditEvent.objects.filter(event='mail.retry_requested', actor=user).exists())
-        process_message(self.mailbox, '1', '123', self.message())
+        job = MailJob.objects.get(mailbox=self.mailbox)
+        self.assertEqual(job.status, 'pending')
+        def recheck(mailbox):
+            process_message(mailbox, '1', '123', self.message())
+            return 1
+        with patch('inventory.management.commands.b2b_worker.poll_mailbox', side_effect=recheck):
+            tick(timezone.now())
+        job.refresh_from_db()
+        self.assertEqual(job.status, 'done')
         self.assertIsNotNone(MailMessage.objects.get(mailbox=self.mailbox, uid='123').import_run_id)
 
     @patch('inventory.incoming_mail.imaplib.IMAP4_SSL')

@@ -8,7 +8,8 @@ from django.utils import timezone
 from inventory.delivery import deliver, queue_delivery
 from inventory.import_service import apply_snapshot, check_url
 from inventory.incoming_mail import poll_mailbox
-from inventory.models import Delivery, Mailbox, MailJob, MailRecipient, Source, SourceJob
+from inventory.models import Delivery, Mailbox, MailJob, MailRecipient, PriceProfile, PublicationJob, Source, SourceJob
+from inventory.sales import publish_profile
 
 MINSK = ZoneInfo('Europe/Minsk')
 
@@ -24,17 +25,22 @@ def tick(now=None):
         target = datetime.combine(local.date(), mailbox.scheduled_time, MINSK)
         if local >= target:
             MailJob.objects.get_or_create(mailbox=mailbox, scheduled_for=target)
+    for profile in PriceProfile.objects.filter(auto_publish=True, scheduled_time__isnull=False):
+        target = datetime.combine(local.date(), profile.scheduled_time, MINSK)
+        if local >= target and profile.publications.filter(status='published').exists():
+            PublicationJob.objects.get_or_create(profile=profile, scheduled_for=target)
     for recipient in MailRecipient.objects.select_related('organisation__profile').filter(active=True, scheduled_time__isnull=False):
         target = datetime.combine(local.date(), recipient.scheduled_time, MINSK)
         if local >= target:
-            latest = recipient.organisation.profile.publications.order_by('-id').first()
+            latest = recipient.organisation.profile.publications.filter(status='published').order_by('-published_at', '-id').first()
             if latest:
                 queue_delivery(recipient, latest, target)
     with transaction.atomic():
         job = SourceJob.objects.select_for_update().filter(status='pending').order_by('scheduled_for', 'id').first()
         if job:
             job.status = 'running'
-            job.save(update_fields=['status', 'updated_at'])
+            job.attempts += 1
+            job.save(update_fields=['status', 'attempts', 'updated_at'])
     if job:
         try:
             run, created = check_url(job.source)
@@ -43,21 +49,36 @@ def tick(now=None):
             if run.status == 'error':
                 raise ValueError('Импорт требует проверки')
         except Exception:
-            SourceJob.objects.filter(pk=job.pk).update(status='failed', error='Загрузка требует проверки')
+            SourceJob.objects.filter(pk=job.pk).update(status='pending' if job.attempts < 3 else 'failed',
+                                                       error='Загрузка требует проверки')
         else:
             SourceJob.objects.filter(pk=job.pk).update(status='done', error='')
     with transaction.atomic():
         mail_job = MailJob.objects.select_for_update().filter(status='pending').order_by('scheduled_for', 'id').first()
         if mail_job:
             mail_job.status = 'running'
-            mail_job.save(update_fields=['status', 'updated_at'])
+            mail_job.attempts += 1
+            mail_job.save(update_fields=['status', 'attempts', 'updated_at'])
     if mail_job:
         try:
             count = poll_mailbox(mail_job.mailbox)
         except Exception:
-            MailJob.objects.filter(pk=mail_job.pk).update(status='failed', error='Проверить подключение IMAP')
+            MailJob.objects.filter(pk=mail_job.pk).update(status='pending' if mail_job.attempts < 3 else 'failed',
+                                                         error='Проверить подключение IMAP')
         else:
             MailJob.objects.filter(pk=mail_job.pk).update(status='pending' if count >= 200 else 'done', error='')
+    with transaction.atomic():
+        publish_job = PublicationJob.objects.select_for_update().filter(status='pending').order_by('scheduled_for', 'id').first()
+        if publish_job:
+            publish_job.status = 'running'
+            publish_job.save(update_fields=['status', 'updated_at'])
+    if publish_job:
+        try:
+            publish_profile(publish_job.profile_id)
+        except Exception:
+            PublicationJob.objects.filter(pk=publish_job.pk).update(status='failed', error='Ошибка формирования выпуска')
+        else:
+            PublicationJob.objects.filter(pk=publish_job.pk).update(status='done', error='')
     delivery = Delivery.objects.filter(status='pending', scheduled_for__lte=now).order_by('scheduled_for', 'id').first()
     if delivery:
         deliver(delivery.pk)
@@ -67,9 +88,19 @@ class Command(BaseCommand):
     help = 'Обрабатывает очередь прайсов и рассылок одним процессом.'
 
     def handle(self, *args, **options):
+        import fcntl
+        import os
+        lock_path = os.environ.get('B2B_WORKER_LOCK', '/data/worker.lock')
+        lock = open(lock_path, 'w')
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError('Другой обработчик уже запущен')
         # URL imports are idempotent; an interrupted SMTP send has an uncertain result.
         SourceJob.objects.filter(status='running').update(status='pending')
         MailJob.objects.filter(status='running').update(status='pending')
+        # If interrupted after publication, require review to avoid a duplicate release.
+        PublicationJob.objects.filter(status='running').update(status='review', error='Проверьте выпуск после перезапуска')
         Delivery.objects.filter(status='sending').update(status='review', error='Отправка прервана; проверьте результат')
         while True:
             try:

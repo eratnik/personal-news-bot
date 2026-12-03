@@ -7,9 +7,9 @@ from django.template.response import TemplateResponse
 from django.urls import path, reverse
 from django.utils.html import format_html
 from .import_service import MAX_BYTES, apply_snapshot, check_url, stage_configured, stage_xls
-from .models import Category, CustomerOrder, Delivery, DownloadToken, ExchangeRate, ImportRun, Mailbox, MailFilter, MailMessage, MailRecipient, Offer, Organisation, PriceOverride, PriceProfile, PriceRule, Product, Publication, RegistrationRequest, Source, SourceMatch, SourceTemplate
+from .models import Category, CustomerOrder, CustomerOrderLine, Delivery, DownloadToken, ExchangeRate, ImportRun, Mailbox, MailFilter, MailJob, MailMessage, MailRecipient, Offer, Organisation, PriceOverride, PriceProfile, PriceRule, Product, Publication, PublicationDiagnostic, PublicationJob, PublicationLine, RegistrationRequest, Source, SourceCategoryMap, SourceJob, SourceMatch, SourceTemplate
 from .delivery import issue_token, queue_delivery
-from .sales import publish_profile
+from .sales import prepare_profile, publish_draft
 
 
 class CategoryForm(forms.Form):
@@ -58,9 +58,14 @@ class UploadForm(forms.Form):
         self.fields['template'].queryset = SourceTemplate.objects.filter(source=source)
 
 
+class MappingUploadForm(forms.Form):
+    file = forms.FileField(label='CSV: source_code;product_code')
+    encoding = forms.ChoiceField(choices=[('utf-8-sig', 'UTF-8'), ('cp1251', 'Windows-1251')])
+
+
 @admin.register(Source)
 class SourceAdmin(admin.ModelAdmin):
-    list_display = ('name', 'supplier', 'active', 'upload_link')
+    list_display = ('name', 'supplier', 'active', 'last_successful_url_check', 'upload_link', 'mapping_link')
     actions = ['fetch_url']
 
     @admin.action(description='Проверить URL и загрузить файл')
@@ -76,12 +81,69 @@ class SourceAdmin(admin.ModelAdmin):
 
     def get_urls(self):
         return [path('<int:source_id>/upload/', self.admin_site.admin_view(self.upload),
-                     name='inventory_source_upload')] + super().get_urls()
+                     name='inventory_source_upload'),
+                path('<int:source_id>/mapping/', self.admin_site.admin_view(self.mapping_upload),
+                     name='inventory_source_mapping')] + super().get_urls()
 
     @admin.display(description='Проверка XLS')
     def upload_link(self, obj):
         return format_html('<a href="{}">Загрузить для проверки</a>',
                            reverse('admin:inventory_source_upload', args=[obj.pk]))
+
+    @admin.display(description='Связи')
+    def mapping_link(self, obj):
+        return format_html('<a href="{}">Импорт CSV</a>', reverse('admin:inventory_source_mapping', args=[obj.pk]))
+
+    def mapping_upload(self, request, source_id):
+        import csv
+        import io
+        from django.db import transaction
+        source = get_object_or_404(Source, pk=source_id)
+        if not self.has_change_permission(request, source) or not request.user.has_perm('inventory.add_sourcematch'):
+            raise PermissionDenied
+        form = MappingUploadForm(request.POST or None, request.FILES or None)
+        if request.method == 'POST' and form.is_valid():
+            file = form.cleaned_data['file']
+            try:
+                if not file.size or file.size > 2 * 1024 * 1024:
+                    raise ValueError('Размер CSV должен быть от 1 байта до 2 МиБ')
+                decoded = file.read().decode(form.cleaned_data['encoding'])
+                reader = csv.DictReader(io.StringIO(decoded), delimiter=';')
+                if reader.fieldnames != ['source_code', 'product_code']:
+                    raise ValueError('Заголовок должен быть source_code;product_code')
+                proposed = {}
+                for number, row in enumerate(reader, 2):
+                    if number > 50001:
+                        raise ValueError('Слишком много строк')
+                    external, code = (row.get('source_code') or '').strip(), (row.get('product_code') or '').strip()
+                    if not external or not code or external in proposed or len(external) > 200:
+                        raise ValueError(f'Некорректный или повторяющийся код в строке {number}')
+                    proposed[external] = code
+                if not proposed:
+                    raise ValueError('Файл не содержит соответствий')
+                codes = list(set(proposed.values()))
+                products = {}
+                for start in range(0, len(codes), 500):
+                    products.update(Product.objects.filter(code__in=codes[start:start + 500]).values_list('code', 'pk'))
+                if len(products) != len(set(proposed.values())):
+                    raise ValueError('Одна или несколько карточек не найдены')
+                external_codes = list(proposed)
+                existing = {}
+                for start in range(0, len(external_codes), 500):
+                    existing.update(SourceMatch.objects.filter(source=source, source_code__in=external_codes[start:start + 500]).values_list('source_code', 'product_id'))
+                if any(external in existing and existing[external] != products[code] for external, code in proposed.items()):
+                    raise ValueError('Файл противоречит ранее подтверждённым соответствиям')
+                additions = [SourceMatch(source=source, source_code=external, product_id=products[code])
+                             for external, code in proposed.items() if external not in existing]
+                with transaction.atomic():
+                    SourceMatch.objects.bulk_create(additions, batch_size=500)
+                self.message_user(request, f'Добавлено соответствий: {len(additions)}', messages.SUCCESS)
+                return redirect('admin:inventory_sourcematch_changelist')
+            except (ValueError, UnicodeError, csv.Error) as exc:
+                form.add_error('file', str(exc))
+        return TemplateResponse(request, 'admin/inventory/mapping_upload.html', {
+            **self.admin_site.each_context(request), 'title': 'Импорт соответствий',
+            'form': form, 'source': source, 'opts': self.model._meta})
 
     def upload(self, request, source_id):
         source = get_object_or_404(Source, pk=source_id)
@@ -110,12 +172,50 @@ class SourceAdmin(admin.ModelAdmin):
 class ImportRunAdmin(admin.ModelAdmin):
     list_display = ('id', 'source', 'created_at', 'status', 'applied_at')
     readonly_fields = ('source', 'created_at', 'content_hash', 'template_version', 'template',
-                       'template_fingerprint', 'template_config', 'rows', 'errors', 'status', 'applied_at')
-    exclude = ('original',)
-    actions = ['apply_selected']
+                       'template_fingerprint', 'template_config', 'preview_rows', 'errors', 'status', 'applied_at')
+    exclude = ('original', 'rows')
+    actions = ['confirm_suggested', 'apply_selected']
 
     def has_add_permission(self, request): return False
     def has_delete_permission(self, request, obj=None): return False
+
+    @admin.display(description='Первые 50 строк')
+    def preview_rows(self, obj):
+        return str(obj.rows[:50])
+
+    @admin.action(description='Подтвердить однозначные совпадения производителя и артикула')
+    def confirm_suggested(self, request, queryset):
+        if not request.user.has_perm('inventory.add_sourcematch'):
+            raise PermissionDenied
+        if queryset.count() != 1:
+            self.message_user(request, 'Выберите одну загрузку.', messages.ERROR)
+            return
+        run = queryset.first()
+        if run.errors:
+            self.message_user(request, 'Сначала устраните ошибки загрузки.', messages.ERROR)
+            return
+        products, gtins = {}, {}
+        for product in Product.objects.all().iterator():
+            products.setdefault((product.manufacturer_norm, product.article_norm), []).append(product)
+            if product.gtin:
+                gtins.setdefault(product.gtin, set()).add(product.pk)
+        known = set(SourceMatch.objects.filter(source=run.source).values_list('source_code', flat=True))
+        suggestions = []
+        for row in run.rows:
+            if row.get('operation') == 'delete' or row['sku'] in known:
+                continue
+            key = (row.get('manufacturer', '').strip().casefold(), row.get('article', '').strip().casefold())
+            candidates = products.get(key, []) if all(key) else []
+            if len(candidates) != 1:
+                continue
+            product = candidates[0]
+            gtin = row.get('gtin', '')
+            if gtin and ((product.gtin and product.gtin != gtin) or (gtins.get(gtin, set()) - {product.pk})):
+                continue
+            suggestions.append(SourceMatch(source=run.source, source_code=row['sku'], product=product))
+            known.add(row['sku'])
+        SourceMatch.objects.bulk_create(suggestions, batch_size=500, ignore_conflicts=True)
+        self.message_user(request, f'Обработано однозначных соответствий: {len(suggestions)}', messages.SUCCESS)
 
     @admin.action(description='Применить один проверенный полный снимок')
     def apply_selected(self, request, queryset):
@@ -133,6 +233,7 @@ class ImportRunAdmin(admin.ModelAdmin):
 
 
 admin.site.register(SourceMatch)
+admin.site.register(SourceCategoryMap)
 admin.site.register(SourceTemplate)
 admin.site.register(Mailbox)
 admin.site.register(MailFilter)
@@ -154,31 +255,121 @@ class ProfileAdmin(admin.ModelAdmin):
     list_display = ('name', 'markup', 'maximum_age_hours')
     actions = ['publish']
 
-    @admin.action(description='Сформировать публикацию (прототип)')
+    @admin.action(description='Подготовить черновик выпуска')
     def publish(self, request, queryset):
+        if not request.user.has_perm('inventory.add_publication'):
+            raise PermissionDenied
         for profile in queryset:
             try:
-                result = publish_profile(profile.pk)
-                self.message_user(request, f'{profile}: выпуск {result.pk}', messages.SUCCESS)
+                result = prepare_profile(profile.pk)
+                self.message_user(request, f'{profile}: черновик {result.pk}; проверьте его и опубликуйте', messages.SUCCESS)
             except ValueError as exc:
                 self.message_user(request, f'{profile}: {exc}', messages.ERROR)
 
 
 @admin.register(Publication)
 class PublicationAdmin(admin.ModelAdmin):
-    list_display = ('id', 'profile', 'created_at')
-    readonly_fields = ('profile', 'created_at')
+    list_display = ('id', 'profile', 'created_at', 'status', 'published_at', 'preview_link')
+    readonly_fields = ('profile', 'created_at', 'status', 'published_at')
+    actions = ['publish_selected']
     def has_add_permission(self, request): return False
     def has_delete_permission(self, request, obj=None): return False
+
+    @admin.display(description='Предпросмотр')
+    def preview_link(self, obj):
+        return format_html('<a href="{}?publication__id__exact={}">Строки</a>',
+                           reverse('admin:inventory_publicationline_changelist'), obj.pk)
+
+    @admin.action(description='Опубликовать проверенный черновик')
+    def publish_selected(self, request, queryset):
+        if not request.user.has_perm('inventory.add_publication'):
+            raise PermissionDenied
+        if queryset.count() != 1:
+            self.message_user(request, 'Выберите один черновик', messages.ERROR)
+            return
+        try:
+            publish_draft(queryset.first().pk)
+            self.message_user(request, 'Выпуск опубликован', messages.SUCCESS)
+        except ValueError as exc:
+            self.message_user(request, str(exc), messages.ERROR)
+
+
+@admin.register(PublicationLine)
+class PublicationLineAdmin(admin.ModelAdmin):
+    list_display = ('publication', 'sku', 'name', 'price', 'quantity', 'purchase_base', 'offer', 'pricing_rule')
+    list_filter = ('publication',)
+    search_fields = ('sku', 'name')
+    def has_add_permission(self, request): return False
+    def has_delete_permission(self, request, obj=None): return False
+    def has_change_permission(self, request, obj=None): return False
+
+
+@admin.register(PublicationDiagnostic)
+class PublicationDiagnosticAdmin(admin.ModelAdmin):
+    list_display = ('publication', 'product', 'offer', 'reason')
+    list_filter = ('publication',)
+    def has_add_permission(self, request): return False
+    def has_delete_permission(self, request, obj=None): return False
+    def has_change_permission(self, request, obj=None): return False
+
+
+class JobAdmin(admin.ModelAdmin):
+    list_display = ('id', 'scheduled_for', 'status', 'updated_at', 'error')
+    def has_add_permission(self, request): return False
+    def has_delete_permission(self, request, obj=None): return False
+    def has_change_permission(self, request, obj=None): return False
+
+
+admin.site.register(SourceJob, JobAdmin)
+admin.site.register(MailJob, JobAdmin)
+admin.site.register(PublicationJob, JobAdmin)
+
+
+class OrderLineInline(admin.TabularInline):
+    model = CustomerOrderLine
+    extra = 0
+    can_delete = False
+    readonly_fields = ('sku', 'name', 'quantity', 'price', 'source_line')
+    def has_add_permission(self, request, obj=None): return False
     def has_change_permission(self, request, obj=None): return False
 
 
 @admin.register(CustomerOrder)
 class CustomerOrderAdmin(admin.ModelAdmin):
     list_display = ('id', 'organisation', 'created_at', 'address', 'contact', 'total')
-    readonly_fields = ('organisation', 'publication', 'idempotency_key', 'created_at', 'address', 'contact', 'comment', 'total')
+    readonly_fields = ('organisation', 'publication', 'idempotency_key', 'created_at', 'address', 'contact', 'comment', 'total', 'currency', 'sale_vat')
+    inlines = [OrderLineInline]
+    actions = ['export_orders']
     def has_add_permission(self, request): return False
     def has_delete_permission(self, request, obj=None): return False
+
+    @admin.action(description='Скачать выбранные заказы XLSX')
+    def export_orders(self, request, queryset):
+        from io import BytesIO
+        from openpyxl import Workbook
+        from openpyxl.cell import WriteOnlyCell
+        from django.http import HttpResponse
+        wb = Workbook(write_only=True)
+        sheet = wb.create_sheet('Заказы')
+        sheet.append(['Номер', 'Покупатель', 'Адрес', 'Контакт', 'Артикул', 'Наименование',
+                      'Количество', 'Цена', 'Валюта', 'НДС (доля)', 'Источник'])
+        for order in queryset.select_related('organisation').prefetch_related('lines__source_line__offer__source'):
+            for line in order.lines.all():
+                values = [order.pk, order.organisation.name, order.address, order.contact, line.sku, line.name,
+                          line.quantity, line.price, order.currency, order.sale_vat, line.source_line.offer.source.name]
+                cells = []
+                for value in values:
+                    cell = WriteOnlyCell(sheet, value=value)
+                    if isinstance(value, str):
+                        cell.data_type = 's'
+                    cells.append(cell)
+                sheet.append(cells)
+        output = BytesIO()
+        wb.save(output)
+        response = HttpResponse(output.getvalue(), content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+        response['Content-Disposition'] = 'attachment; filename="orders.xlsx"'
+        response['Cache-Control'] = 'no-store'
+        return response
 
 
 @admin.register(Organisation)
@@ -188,6 +379,8 @@ class OrganisationAdmin(admin.ModelAdmin):
 
     @admin.action(description='Выпустить персональную ссылку (30 дней)')
     def new_link(self, request, queryset):
+        if not request.user.has_perm('inventory.add_downloadtoken'):
+            raise PermissionDenied
         if queryset.count() != 1:
             self.message_user(request, 'Выберите одну организацию', messages.ERROR)
             return
@@ -232,7 +425,7 @@ class MailRecipientAdmin(admin.ModelAdmin):
         from django.utils import timezone
         now = timezone.now()
         for recipient in queryset.select_related('organisation__profile'):
-            publication = recipient.organisation.profile.publications.order_by('-id').first()
+            publication = recipient.organisation.profile.publications.filter(status='published').order_by('-published_at', '-id').first()
             if publication:
                 queue_delivery(recipient, publication, now)
 

@@ -1,3 +1,4 @@
 xlrd==2.0.2
 openpyxl==3.1.5
-Django>=5.2,<5.3
+Django==5.2.20
+gunicorn==23.0.0

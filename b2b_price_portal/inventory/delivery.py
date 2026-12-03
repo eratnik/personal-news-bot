@@ -34,11 +34,12 @@ def resolve_token(value):
 def publication_xlsx(publication):
     rows = (PublishedRow(x.sku, x.category, x.name, x.price, x.quantity, x.expected_date)
             for x in publication.lines.all().iterator())
-    return customer_xlsx(list(rows))
+    return customer_xlsx(rows, sale_vat=publication.sale_vat)
 
 
 def queue_delivery(recipient, publication, scheduled_for):
-    if not recipient.active or not recipient.organisation.active or publication.profile_id != recipient.organisation.profile_id:
+    if (not recipient.active or not recipient.organisation.active or publication.status != 'published' or
+            publication.profile_id != recipient.organisation.profile_id):
         raise ValueError('Получатель не имеет доступа к выпуску')
     if recipient.skip_identical and Delivery.objects.filter(recipient=recipient, publication=publication, status='sent').exists():
         return None, False
@@ -57,8 +58,9 @@ def deliver(delivery_id):
     recipient = delivery.recipient
     org = recipient.organisation
     now = timezone.now()
-    if (not recipient.active or not org.active or delivery.publication.profile_id != org.profile_id or
-            delivery.publication.created_at < now - timedelta(hours=org.profile.maximum_age_hours)):
+    if (not recipient.active or not org.active or delivery.publication.status != 'published' or
+            delivery.publication.profile_id != org.profile_id or
+            delivery.publication.published_at < now - timedelta(hours=org.profile.maximum_age_hours)):
         Delivery.objects.filter(pk=delivery_id).update(status='failed', error='Получатель или выпуск недоступен')
         return
     try:

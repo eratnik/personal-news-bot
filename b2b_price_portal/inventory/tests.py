@@ -1,5 +1,5 @@
 from django.contrib.auth import get_user_model
-from django.test import TestCase
+from django.test import TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from unittest.mock import MagicMock, patch
 from decimal import Decimal
@@ -7,7 +7,7 @@ from .import_service import apply_snapshot, check_url, stage_configured, stage_x
 from .models import Category, CustomerOrder, DownloadToken, ImportRun, Mailbox, MailFilter, MailMessage, MailRecipient, Offer, Organisation, PriceProfile, PriceRule, Product, Source, SourceMatch, SourceTemplate
 from .delivery import deliver, issue_token, queue_delivery
 from .incoming_mail import process_message
-from .sales import place_order, publish_profile
+from .sales import place_order, prepare_profile, publish_draft, publish_profile
 
 
 class StaffCatalogueTests(TestCase):
@@ -70,7 +70,7 @@ class ImportSnapshotTests(TestCase):
         row = dict(self.row, sku='002', purchase_price=Decimal('151'))
         parser.return_value = ([row], [], 0)
         run, _ = stage_xls(self.source, b'large-price-change')
-        with self.assertRaisesRegex(ValueError, '50%'):
+        with self.assertRaisesRegex(ValueError, 'порога'):
             apply_snapshot(run.pk)
         old = Offer.objects.get(source_code='002')
         self.assertTrue(old.available)
@@ -111,6 +111,34 @@ class ImportSnapshotTests(TestCase):
         self.source.refresh_from_db()
         self.assertIsNotNone(self.source.last_successful_url_check)
 
+    def test_exact_brand_article_and_conflicting_gtin(self):
+        self.product.gtin = '0012345678905'
+        self.product.save()
+        template = SourceTemplate.objects.create(source=self.source, name='CSV', version=1, file_type='csv',
+                    default_manufacturer='a', columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3, 'gtin': 4})
+        data = b'code;name;price;stock;gtin\n001;test;100;2;999\n'
+        run, _ = stage_configured(self.source, template, data)
+        with self.assertRaisesRegex(ValueError, 'GTIN'):
+            apply_snapshot(run.pk)
+        self.assertTrue(Offer.objects.get(source_code='002').available)
+        other, _ = stage_configured(self.source, template, data.replace(b'999', b'0012345678905'))
+        apply_snapshot(other.pk)
+        self.assertEqual(Offer.objects.get(source_code='001').product_id, self.product.pk)
+
+    def test_explicit_delta_deletes_only_named_rows(self):
+        self.source.row_change_limit = Decimal('1')
+        self.source.save()
+        SourceMatch.objects.create(source=self.source, source_code='001', product=self.product)
+        Offer.objects.create(source=self.source, product=self.product, source_code='001', price=100, quantity=3)
+        template = SourceTemplate.objects.create(source=self.source, name='delta', version=1, file_type='csv', mode='delta',
+                    delete_values=['delete'], columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3, 'operation': 4})
+        data = b'code;name;price;stock;op\n002;;;;delete\n'
+        run, _ = stage_configured(self.source, template, data)
+        self.assertEqual(run.errors, [])
+        apply_snapshot(run.pk)
+        self.assertFalse(Offer.objects.get(source_code='002').available)
+        self.assertTrue(Offer.objects.get(source_code='001').available)
+
 
 class PublicationOrderTests(TestCase):
     def setUp(self):
@@ -146,6 +174,16 @@ class PublicationOrderTests(TestCase):
         with self.assertRaisesRegex(ValueError, 'изменились'):
             place_order(self.org, publication.pk, 'key', 'Адрес', 'Контакт', '', {line.pk: Decimal('1')})
 
+    def test_quantity_must_match_pack_size(self):
+        self.offer.pack_size = Decimal('2')
+        self.offer.save()
+        publication = publish_profile(self.profile.pk)
+        line = publication.lines.get()
+        with self.assertRaisesRegex(ValueError, 'количество'):
+            place_order(self.org, publication.pk, 'key', 'Адрес', 'Контакт', '', {line.pk: Decimal('1')})
+        order = place_order(self.org, publication.pk, 'key', 'Адрес', 'Контакт', '', {line.pk: Decimal('2')})
+        self.assertEqual(order.total, Decimal('230'))
+
     def test_customer_cannot_view_other_organisation_or_order(self):
         user = get_user_model().objects.create_user('buyer', password='test-password')
         own = Organisation.objects.create(name='Своя', profile=self.profile)
@@ -159,6 +197,35 @@ class PublicationOrderTests(TestCase):
         self.assertEqual(self.client.get(reverse('buyer_catalog', args=[own.pk])).status_code, 200)
         self.assertEqual(self.client.get(reverse('buyer_download', args=[own.pk])).status_code, 200)
 
+    def test_draft_does_not_change_customer_snapshot(self):
+        published = publish_profile(self.profile.pk)
+        draft = prepare_profile(self.profile.pk)
+        self.assertEqual(self.profile.publications.filter(status='published').get().pk, published.pk)
+        publish_draft(draft.pk)
+        self.assertEqual(self.profile.publications.filter(status='published').count(), 2)
+
+    def test_cart_displays_and_requires_acceptance_of_new_price(self):
+        user = get_user_model().objects.create_user('buyer', password='test-password')
+        self.org.users.add(user)
+        initial = publish_profile(self.profile.pk)
+        line = initial.lines.get()
+        self.client.force_login(user)
+        self.client.post(reverse('buyer_add', args=[self.org.pk, line.pk]), {'quantity': '1'})
+        self.offer.price = Decimal('120')
+        self.offer.save()
+        latest = publish_profile(self.profile.pk)
+        cart_url = reverse('buyer_cart', args=[self.org.pk])
+        page = self.client.get(cart_url)
+        self.assertContains(page, 'Прайс изменился')
+        self.assertContains(page, '138')
+        self.client.post(cart_url, {'accept_changes': '1'})
+        response = self.client.post(cart_url, {'address': 'Новый адрес', 'contact': 'Контакт'})
+        self.assertEqual(response.status_code, 302)
+        order = CustomerOrder.objects.get()
+        self.assertEqual(order.publication, latest)
+        self.assertEqual(order.address, 'Новый адрес')
+        self.assertEqual(order.total, Decimal('138'))
+
 
 class RegistrationTests(TestCase):
     def test_registration_is_inactive_until_review(self):
@@ -170,6 +237,12 @@ class RegistrationTests(TestCase):
         self.assertFalse(user.is_active)
         self.assertEqual(user.registrationrequest.organisation_name, 'Компания')
         self.assertFalse(self.client.login(username='newbuyer', password='long-enough-pass-123'))
+
+    @override_settings(ROOT_URLCONF='portal.public_urls')
+    def test_public_urls_do_not_expose_admin(self):
+        self.assertEqual(self.client.get('/admin/').status_code, 404)
+        self.assertEqual(self.client.get('/').status_code, 404)
+        self.assertEqual(self.client.get('/buyer/login/').status_code, 200)
 
 
 class PricingAcceptanceTests(TestCase):
@@ -204,6 +277,20 @@ class PricingAcceptanceTests(TestCase):
         with self.assertRaisesRegex(ValueError, 'Конфликт'):
             publish_profile(profile.pk)
         self.assertEqual(profile.publications.count(), 0)
+
+    def test_sale_price_source_is_not_used_as_purchase_cost(self):
+        product = Product.objects.create(code='1', manufacturer='A', article='1', name='Товар')
+        purchase = Source.objects.create(name='Закупка', supplier='S')
+        retail = Source.objects.create(name='Отпускная цена', supplier='Свой', price_purpose='sale')
+        Offer.objects.create(source=purchase, product=product, source_code='1', price=100, quantity=1)
+        Offer.objects.create(source=retail, product=product, source_code='1', price=180, quantity=None,
+                             vat_included=True, vat_rate=Decimal('.2'))
+        profile = PriceProfile.objects.create(name='Опт', sale_vat=Decimal('.2'))
+        PriceRule.objects.create(profile=profile, priority=1, sale_source=retail)
+        line = publish_profile(profile.pk).lines.get()
+        self.assertEqual(line.purchase_base, Decimal('100'))
+        self.assertEqual(line.price, Decimal('180'))
+        self.assertEqual(line.offer.source, purchase)
 
 
 class DeliveryTests(TestCase):
@@ -283,3 +370,29 @@ class IncomingMailTests(TestCase):
         item = MailMessage.objects.get()
         self.assertEqual(item.status, 'review')
         self.assertIsNone(item.import_run)
+
+
+class ConcurrentOrderTests(TransactionTestCase):
+    def test_same_idempotency_key_from_two_threads(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from django.db import close_old_connections
+        source = Source.objects.create(name='S', supplier='S')
+        product = Product.objects.create(code='1', manufacturer='A', article='1', name='Товар')
+        Offer.objects.create(source=source, product=product, source_code='1', price=100, quantity=3)
+        profile = PriceProfile.objects.create(name='Опт')
+        org = Organisation.objects.create(name='Организация', profile=profile)
+        publication = publish_profile(profile.pk)
+        line = publication.lines.get()
+        barrier = Barrier(2)
+        def submit():
+            close_old_connections()
+            barrier.wait()
+            try:
+                return place_order(org, publication.pk, 'same-key', 'Адрес', 'Контакт', '', {line.pk: Decimal('1')}).pk
+            finally:
+                close_old_connections()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: submit(), range(2)))
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(CustomerOrder.objects.count(), 1)

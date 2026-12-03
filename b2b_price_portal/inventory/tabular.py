@@ -4,6 +4,7 @@ import io
 import zipfile
 from dataclasses import dataclass
 from openpyxl import load_workbook
+import xlrd
 
 MAX_BYTES = 10 * 1024 * 1024
 MAX_UNCOMPRESSED = 80 * 1024 * 1024
@@ -59,3 +60,22 @@ def rows_from_xlsx(data: bytes, config: TableConfig):
             wb.close()
     except (zipfile.BadZipFile, KeyError) as exc:
         raise ValueError('Некорректный XLSX') from exc
+
+
+def rows_from_xls(data: bytes, config: TableConfig):
+    if not data or len(data) > MAX_BYTES or config.first_row < 1 or config.sheet < 0:
+        raise ValueError('Некорректный файл или настройки XLS')
+    try:
+        wb = xlrd.open_workbook(file_contents=data, on_demand=True)
+        try:
+            if wb.nsheets > MAX_SHEETS or config.sheet >= wb.nsheets:
+                raise ValueError('Некорректное число листов или выбранный лист')
+            sheet = wb.sheet_by_index(config.sheet)
+            if sheet.nrows > MAX_ROWS + config.first_row - 1:
+                raise ValueError('Превышено ограничение числа строк')
+            for index in range(config.first_row - 1, sheet.nrows):
+                yield index + 1, sheet.row_values(index)
+        finally:
+            wb.release_resources()
+    except xlrd.XLRDError as exc:
+        raise ValueError('Некорректный XLS') from exc

@@ -4,4 +4,5 @@
 <p><a href="{% url 'buyer_cart' org.pk %}">Корзина</a> · <a href="{% url 'buyer_orders' org.pk %}">Заказы</a> · <a href="{% url 'buyer_download' org.pk %}">Скачать XLSX</a></p>
 {% if publication %}<table><tr><th>Артикул</th><th>Категория</th><th>Товар</th><th>Цена BYN</th><th>Количество</th><th>Поступление</th><th></th></tr>
 {% for line in lines %}<tr><td>{{ line.sku }}</td><td>{{ line.category }}</td><td>{{ line.name }}</td><td>{{ line.price }}</td><td>{{ line.quantity }}</td><td>{{ line.expected_date|default_if_none:"" }}</td><td><form method="post" action="{% url 'buyer_add' org.pk line.pk %}">{% csrf_token %}<input name="quantity" value="1" size="4"><button>В корзину</button></form></td></tr>{% endfor %}</table>
+{% if page.has_previous %}<a href="?q={{ query|urlencode }}&amp;page={{ page.previous_page_number }}">Назад</a>{% endif %} Страница {{ page.number }} из {{ page.paginator.num_pages }} {% if page.has_next %}<a href="?q={{ query|urlencode }}&amp;page={{ page.next_page_number }}">Далее</a>{% endif %}
 {% else %}<p>Опубликованного прайса пока нет.</p>{% endif %}</body></html>

@@ -1,0 +1,1 @@
+{% extends "admin/base_site.html" %}{% block content %}<p>Источник: {{ source }}. CSV с заголовком source_code;product_code; коды хранятся как текст.</p><form method="post" enctype="multipart/form-data">{% csrf_token %}{{ form.as_p }}<button>Проверить и импортировать</button></form>{% endblock %}

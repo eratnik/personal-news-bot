@@ -8,6 +8,7 @@ from datetime import date
 from decimal import Decimal
 from io import BytesIO
 from openpyxl import Workbook
+from openpyxl.cell import WriteOnlyCell
 
 
 @dataclass(frozen=True)
@@ -20,33 +21,43 @@ class PublishedRow:
     expected_date: date | None = None
 
 
-def customer_xlsx(rows: list[PublishedRow]) -> bytes:
-    wb = Workbook()
-    ws = wb.active
-    ws.title = 'Прайс'
-    ws.append(['Артикул', 'Категория', 'Наименование', 'Цена, BYN', 'Количество', 'Ожидаемая дата поступления'])
-    for row in rows:
-        if not isinstance(row.sku, str) or not row.sku.strip():
-            raise ValueError('Артикул должен быть непустым текстом')
-        if not isinstance(row.price, Decimal) or not row.price.is_finite() or row.price < 0:
-            raise ValueError('Цена должна быть неотрицательным Decimal')
-        if row.quantity is not None and (not isinstance(row.quantity, Decimal) or
-                                         not row.quantity.is_finite() or row.quantity < 0):
-            raise ValueError('Количество должно быть неотрицательным Decimal или отсутствовать')
-        if row.expected_date is not None and type(row.expected_date) is not date:
-            raise ValueError('Дата поступления должна быть датой или отсутствовать')
-        ws.append([row.sku, row.category, row.name, row.price, row.quantity, row.expected_date])
-        for column in (1, 2, 3):
-            cell = ws.cell(ws.max_row, column)
-            # Explicit string type prevents untrusted input from becoming an Excel formula.
-            cell.data_type = 's'
-            cell.number_format = '@'
-        ws.cell(ws.max_row, 4).number_format = '0.00'
-        ws.cell(ws.max_row, 6).number_format = 'dd.mm.yyyy'
+def customer_xlsx(rows: list[PublishedRow], sale_vat: Decimal = Decimal('0')) -> bytes:
+    wb = Workbook(write_only=True)
+    ws = wb.create_sheet('Прайс')
     ws.freeze_panes = 'A2'
-    ws.auto_filter.ref = ws.dimensions
     for column, width in {'A': 20, 'B': 25, 'C': 55, 'D': 15, 'E': 15, 'F': 27}.items():
         ws.column_dimensions[column].width = width
+    ws.append(['Артикул', 'Категория', 'Наименование', f'Цена, BYN (НДС {sale_vat * 100:g}%)', 'Количество', 'Ожидаемая дата поступления'])
+    count = 1
+    try:
+        for row in rows:
+            if not isinstance(row.sku, str) or not row.sku.strip():
+                raise ValueError('Артикул должен быть непустым текстом')
+            if not isinstance(row.price, Decimal) or not row.price.is_finite() or row.price < 0:
+                raise ValueError('Цена должна быть неотрицательным Decimal')
+            if row.quantity is not None and (not isinstance(row.quantity, Decimal) or
+                                             not row.quantity.is_finite() or row.quantity < 0):
+                raise ValueError('Количество должно быть неотрицательным Decimal или отсутствовать')
+            if row.expected_date is not None and type(row.expected_date) is not date:
+                raise ValueError('Дата поступления должна быть датой или отсутствовать')
+            text_cells = []
+            for value in (row.sku, row.category, row.name):
+                cell = WriteOnlyCell(ws, value=value)
+                cell.data_type = 's'
+                cell.number_format = '@'
+                text_cells.append(cell)
+            price_cell = WriteOnlyCell(ws, value=row.price)
+            price_cell.number_format = '0.00'
+            date_cell = WriteOnlyCell(ws, value=row.expected_date)
+            date_cell.number_format = 'dd.mm.yyyy'
+            ws.append([*text_cells, price_cell, row.quantity, date_cell])
+            count += 1
+    except Exception:
+        # Finalize the streaming writer and remove its temporary file on failure.
+        ws.close()
+        wb.save(BytesIO())
+        raise
+    ws.auto_filter.ref = f'A1:F{count}'
     output = BytesIO()
     wb.save(output)
     return output.getvalue()

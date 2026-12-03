@@ -1,7 +1,8 @@
 """Transactional draft sales primitives; not a complete pricing or order workflow."""
 from datetime import timedelta
 from decimal import Decimal
-from django.db import transaction
+from django.db import IntegrityError, OperationalError, transaction
+import time
 from django.utils import timezone
 from pricing import Offer as PricingOffer, Rule, calculate_price, select_offer
 from .models import (CustomerOrder, CustomerOrderLine, ExchangeRate, Offer, PriceProfile,
@@ -15,17 +16,28 @@ def offer_is_fresh(offer, now):
 
 
 @transaction.atomic
-def publish_profile(profile_id):
+def prepare_profile(profile_id):
     profile = PriceProfile.objects.select_for_update().get(pk=profile_id)
     now = timezone.now()
     offers = Offer.objects.select_related('source', 'product', 'product__category').filter(available=True, source__active=True)
+    allowed_source_ids = set(profile.allowed_sources.values_list('id', flat=True))
+    allowed_category_ids = set(profile.allowed_categories.values_list('id', flat=True))
+    if allowed_source_ids:
+        offers = offers.filter(source_id__in=allowed_source_ids)
+    if allowed_category_ids:
+        offers = offers.filter(product__category_id__in=allowed_category_ids)
     rates = {'BYN': Decimal('1')}
+    rate_dates = {'BYN': None}
     for rate in ExchangeRate.objects.filter(date__lte=timezone.localdate(now)).order_by('currency', '-date', '-id'):
-        rates.setdefault(rate.currency.upper(), rate.rate)
+        code = rate.currency.upper()
+        if code not in rates:
+            rates[code] = rate.rate
+            rate_dates[code] = rate.date
     grouped = {}
     for offer in offers.iterator():
         grouped.setdefault(offer.product_id, []).append(offer)
     rules = []
+    rule_sources = {}
     for item in profile.rules.all():
         if (item.active_from and item.active_from > now) or (item.active_until and item.active_until <= now):
             continue
@@ -34,15 +46,21 @@ def publish_profile(profile_id):
             ('manufacturer', item.manufacturer or None)) if value is not None)
         rules.append(Rule(item.pk, item.priority, filters, item.lower, item.upper,
                           item.percent, item.addend, item.fixed))
+        if item.sale_source_id:
+            if item.fixed is not None or item.percent != 0 or item.addend != 0:
+                raise ValueError('Правило отпускной цены содержит несовместимые операции')
+            rule_sources[item.pk] = item.sale_source_id
     rules.append(Rule(0, -2147483648, percent=profile.markup))
     overrides = dict(profile.overrides.values_list('product_id', 'price'))
-    publication = Publication.objects.create(profile=profile)
+    publication = Publication.objects.create(profile=profile, sale_vat=profile.sale_vat,
+                                              minimum_margin=profile.minimum_margin, rounding_step=profile.rounding_step)
     lines, diagnostics = [], []
     for product_id, group in grouped.items():
         candidates = [PricingOffer(id=o.id, supplier_id=o.source_id, priority=o.source.priority,
                        price=o.price, quantity=o.quantity, rate_to_byn=rates.get(o.currency.upper()),
                        vat_included=o.vat_included, vat_rate=o.vat_rate,
-                       units_per_price=o.units_per_price, fresh=offer_is_fresh(o, now)) for o in group]
+                       units_per_price=o.units_per_price, fresh=offer_is_fresh(o, now))
+                       for o in group if o.source.price_purpose == 'cost']
         selected, base, exclusions = select_offer(candidates, profile.strict_priority)
         for offer_id, reason in exclusions.items():
             diagnostics.append(PublicationDiagnostic(publication=publication, product_id=product_id,
@@ -52,17 +70,38 @@ def publish_profile(profile_id):
         offer = next(o for o in group if o.id == selected.id)
         context = {'source': str(offer.source_id), 'product': str(product_id),
                    'category': str(offer.product.category_id), 'manufacturer': offer.product.manufacturer}
-        applicable = rules
+        applicable = []
+        for rule in rules:
+            if rule.id in rule_sources and rule.matches(base, context):
+                sale = next((o for o in group if o.source_id == rule_sources[rule.id] and
+                             o.source.price_purpose == 'sale' and offer_is_fresh(o, now)), None)
+                if (sale is None or sale.price < 0 or sale.units_per_price <= 0 or
+                        rates.get(sale.currency.upper()) is None or rates[sale.currency.upper()] <= 0):
+                    raise ValueError('Недоступна отпускная цена из заданного источника')
+                if sale.vat_included and (sale.vat_rate is None or sale.vat_rate < 0):
+                    raise ValueError('Для отпускной цены не задан НДС')
+                net = sale.price * rates[sale.currency.upper()] / sale.units_per_price
+                if sale.vat_included:
+                    net /= Decimal('1') + sale.vat_rate
+                applicable.append(Rule(rule.id, rule.priority, rule.filters, rule.lower, rule.upper, fixed=net))
+            else:
+                applicable.append(rule)
         if product_id in overrides:
             applicable = [Rule(-1, 2147483647, fixed=overrides[product_id])]
-        price, applied = calculate_price(base, applicable, context, min_margin=profile.minimum_margin,
+        price, applied = calculate_price(base, applicable, context, min_margin=profile.minimum_margin, floor=profile.minimum_price,
                                           sale_vat=profile.sale_vat, step=profile.rounding_step)
         lines.append(PublicationLine(publication=publication, product=offer.product, offer=offer,
                      offer_updated_at=offer.updated_at, sku=offer.product.code, name=offer.product.name,
                      purchase_base=base, exchange_rate=selected.rate_to_byn,
+                     exchange_rate_date=rate_dates.get(offer.currency.upper()),
+                     rule_snapshot={'id': applied.id, 'priority': applied.priority, 'filters': list(applied.filters),
+                                    'lower': str(applied.lower) if applied.lower is not None else None,
+                                    'upper': str(applied.upper) if applied.upper is not None else None,
+                                    'percent': str(applied.percent), 'addend': str(applied.addend),
+                                    'fixed': str(applied.fixed) if applied.fixed is not None else None},
                      pricing_rule_id=applied.id if applied.id > 0 else None,
                      category=offer.product.category.name if offer.product.category else '', price=price,
-                     quantity=offer.quantity, expected_date=offer.expected_date))
+                     quantity=offer.quantity, pack_size=offer.pack_size, expected_date=offer.expected_date))
     if not lines:
         raise ValueError('Нет допустимых предложений для публикации')
     PublicationLine.objects.bulk_create(lines, batch_size=500)
@@ -71,7 +110,28 @@ def publish_profile(profile_id):
 
 
 @transaction.atomic
-def place_order(organisation, publication_id, idempotency_key, address, contact, comment, quantities):
+def publish_draft(publication_id):
+    publication = Publication.objects.select_related('profile').get(pk=publication_id)
+    PriceProfile.objects.select_for_update().get(pk=publication.profile_id)
+    publication = Publication.objects.select_for_update().get(pk=publication_id)
+    if publication.status != 'draft':
+        raise ValueError('Этот выпуск уже опубликован')
+    now = timezone.now()
+    for line in publication.lines.select_related('offer__source').iterator():
+        if not offer_is_fresh(line.offer, now) or line.offer.updated_at != line.offer_updated_at:
+            raise ValueError('Исходные предложения изменились; подготовьте новый черновик')
+    publication.status = 'published'
+    publication.published_at = now
+    publication.save(update_fields=['status', 'published_at'])
+    return publication
+
+
+def publish_profile(profile_id):
+    return publish_draft(prepare_profile(profile_id).pk)
+
+
+@transaction.atomic
+def _place_order(organisation, publication_id, idempotency_key, address, contact, comment, quantities):
     """Place an order from current immutable snapshot; quantities map line IDs to Decimal."""
     if not idempotency_key or len(idempotency_key) > 64:
         raise ValueError('Требуется ключ заказа')
@@ -81,11 +141,11 @@ def place_order(organisation, publication_id, idempotency_key, address, contact,
     if not organisation.active or not address.strip() or not contact.strip() or not quantities:
         raise ValueError('Укажите адрес, контакт и товары')
     profile = PriceProfile.objects.select_for_update().get(pk=organisation.profile_id)
-    latest = profile.publications.order_by('-id').first()
+    latest = profile.publications.filter(status='published').order_by('-published_at', '-id').first()
     now = timezone.now()
     if not latest or latest.pk != publication_id:
         raise ValueError('Прайс изменился: требуется повторное подтверждение')
-    if latest.created_at < now - timedelta(hours=profile.maximum_age_hours):
+    if latest.published_at < now - timedelta(hours=profile.maximum_age_hours):
         raise ValueError('Прайс устарел')
     lines = list(latest.lines.select_related('offer', 'offer__source').filter(pk__in=quantities))
     if len(lines) != len(quantities):
@@ -94,7 +154,7 @@ def place_order(organisation, publication_id, idempotency_key, address, contact,
     for line in lines:
         amount = quantities[line.pk]
         if (not isinstance(amount, Decimal) or not amount.is_finite() or amount <= 0 or
-                amount > line.quantity or amount.as_tuple().exponent < -3):
+                amount > line.quantity or amount.as_tuple().exponent < -3 or line.pack_size <= 0 or amount % line.pack_size):
             raise ValueError('Некорректное количество')
         if (not offer_is_fresh(line.offer, now) or line.offer.updated_at != line.offer_updated_at or
                 line.offer.quantity is None or amount > line.offer.quantity):
@@ -102,7 +162,23 @@ def place_order(organisation, publication_id, idempotency_key, address, contact,
         total += line.price * amount
     total = total.quantize(Decimal('.01'))
     order = CustomerOrder.objects.create(organisation=organisation, publication=latest,
-             idempotency_key=idempotency_key, address=address.strip(), contact=contact.strip(), comment=comment, total=total)
+             idempotency_key=idempotency_key, address=address.strip(), contact=contact.strip(), comment=comment, total=total,
+             currency=latest.currency, sale_vat=latest.sale_vat)
     CustomerOrderLine.objects.bulk_create([CustomerOrderLine(order=order, source_line=line, sku=line.sku,
              name=line.name, price=line.price, quantity=quantities[line.pk]) for line in lines])
     return order
+
+
+def place_order(organisation, publication_id, idempotency_key, address, contact, comment, quantities):
+    for attempt in range(6):
+        try:
+            return _place_order(organisation, publication_id, idempotency_key, address, contact, comment, quantities)
+        except IntegrityError:
+            previous = CustomerOrder.objects.filter(organisation=organisation, idempotency_key=idempotency_key).first()
+            if previous:
+                return previous
+            raise
+        except OperationalError as exc:
+            if 'locked' not in str(exc).lower() or attempt == 5:
+                raise
+            time.sleep(.05 * (attempt + 1))

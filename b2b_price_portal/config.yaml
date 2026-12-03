@@ -1,0 +1,43 @@
+name: "B2B Price Portal"
+description: "Каталог, прайсы и заказы B2B — экспериментальная сборка"
+version: "0.1.0-alpha.1"
+slug: b2b_price_portal
+arch:
+  - amd64
+stage: experimental
+startup: application
+boot: manual
+init: true
+ingress: true
+ingress_port: 8099
+ingress_stream: true
+panel_admin: true
+panel_icon: mdi:storefront-outline
+ports:
+  8098/tcp: null
+ports_description:
+  8098/tcp: "Публичный порт за доверенным HTTPS-прокси"
+options:
+  public_url: ""
+  ha_url: ""
+  trusted_proxy_cidr: "127.0.0.1/32"
+  admin_username: "admin"
+  admin_password: ""
+  imap_password: ""
+  smtp_host: ""
+  smtp_port: 587
+  smtp_username: ""
+  smtp_password: ""
+  smtp_from: ""
+schema:
+  public_url: str
+  ha_url: str
+  trusted_proxy_cidr: str
+  admin_username: str
+  admin_password: password
+  imap_password: password
+  smtp_host: str
+  smtp_port: port
+  smtp_username: str
+  smtp_password: password
+  smtp_from: str

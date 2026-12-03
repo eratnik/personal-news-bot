@@ -8,7 +8,7 @@ import json
 from django.db import transaction
 from django.utils import timezone
 from price_import import parse_xls
-from .models import ImportRun, Offer, Source, SourceMatch
+from .models import ImportRun, Offer, Product, Source, SourceCategoryMap, SourceMatch
 from .normalize import parse_configured
 from .fetch import download_https
 
@@ -55,7 +55,7 @@ def stage_configured(source, template, content):
         raise ValueError('Размер файла должен быть от 1 байта до 10 МиБ')
     config = {name: getattr(template, name) for name in ('id', 'version', 'file_type', 'sheet', 'first_row',
               'encoding', 'delimiter', 'columns', 'stock_values', 'range_lower_bound', 'currency',
-              'vat_included', 'vat_rate')}
+              'vat_included', 'vat_rate', 'default_manufacturer', 'mode', 'delete_values')}
     if config['vat_rate'] is not None:
         config['vat_rate'] = str(config['vat_rate'])
     fingerprint = sha256(json.dumps(config, sort_keys=True, default=str, ensure_ascii=False).encode()).hexdigest()
@@ -70,7 +70,7 @@ def stage_configured(source, template, content):
         rows, errors = [], [{'error': 'Не удалось прочитать файл по выбранному шаблону'}]
     return ImportRun.objects.get_or_create(source=source, content_hash=digest, template_fingerprint=fingerprint,
              defaults={'template': template, 'template_version': template.version, 'original': content,
-                       'template_config': config, 'rows': rows, 'errors': errors,
+                       'template_config': config, 'is_delta': template.mode == 'delta', 'rows': rows, 'errors': errors,
                        'status': 'error' if errors else 'review'})
 
 
@@ -96,32 +96,74 @@ def apply_snapshot(run_id):
         raise ValueError('Загрузка не готова к применению')
     if ImportRun.objects.filter(source_id=run.source_id, status='applied', created_at__gt=run.created_at).exists():
         raise ValueError('Существует более новый применённый снимок')
-    mappings = dict(SourceMatch.objects.filter(source_id=run.source_id).values_list('source_code', 'product_id'))
-    missing = [row['sku'] for row in run.rows if row['sku'] not in mappings]
+    updates = [row for row in run.rows if row.get('operation', 'update') == 'update']
+    deletes = [row['sku'] for row in run.rows if row.get('operation') == 'delete']
+    if deletes and not run.is_delta:
+        raise ValueError('Операция удаления разрешена только в режиме дельты')
+    matches = {item.source_code: item.product for item in SourceMatch.objects.filter(source_id=run.source_id).select_related('product')}
+    mappings, missing = {}, []
+    for row in updates:
+        product = matches.get(row['sku'])
+        if product is None and row.get('manufacturer') and row.get('article'):
+            possible = list(Product.objects.filter(manufacturer_norm=row['manufacturer'].strip().casefold(),
+                            article_norm=row['article'].strip().casefold())[:2])
+            product = possible[0] if len(possible) == 1 else None
+        if product is not None and row.get('gtin') and product.gtin and row['gtin'] != product.gtin:
+            raise ValueError(f"Конфликт GTIN, строка {row['source_row']}")
+        if product is not None and row.get('gtin') and Product.objects.filter(gtin=row['gtin']).exclude(pk=product.pk).exists():
+            raise ValueError(f"Конфликт GTIN с другой карточкой, строка {row['source_row']}")
+        if product is None:
+            missing.append(row['sku'])
+        else:
+            mappings[row['sku']] = product.pk
     if missing:
         raise ValueError(f'Нет подтверждённых соответствий: {len(missing)}')
     codes = [row['sku'] for row in run.rows]
     if len(codes) != len(set(codes)):
         raise ValueError('Обнаружены повторяющиеся коды')
     existing = {o.source_code: o for o in Offer.objects.filter(source_id=run.source_id, available=True)}
-    if existing and abs(len(run.rows) - len(existing)) / len(existing) > 0.30:
-        raise ValueError('Число строк изменилось более чем на 30%; требуется разбор')
-    for row in run.rows:
+    change_count = len(deletes) if run.is_delta else abs(len(run.rows) - len(existing))
+    if existing and Decimal(change_count) / Decimal(len(existing)) > run.source.row_change_limit:
+        raise ValueError('Число строк изменилось сверх порога; требуется разбор')
+    for row in updates:
         old = existing.get(row['sku'])
         if old is not None:
             if old.currency != row.get('currency', 'BYN') or old.vat_included != row.get('vat_included', False):
                 raise ValueError('Предыдущая цена несовместима с шаблоном')
             new_price = Decimal(row['purchase_price'])
-            if (old.price == 0 and new_price != 0) or (old.price and abs(new_price - old.price) / old.price > Decimal('0.50')):
-                raise ValueError('Цена изменилась более чем на 50%; требуется разбор')
+            if (old.price == 0 and new_price != 0) or (old.price and abs(new_price - old.price) / old.price > run.source.price_change_limit):
+                raise ValueError('Цена изменилась сверх порога; требуется разбор')
+    category_map = dict(SourceCategoryMap.objects.filter(source_id=run.source_id).values_list('normalized', 'category_id'))
+    products = Product.objects.in_bulk(set(mappings.values()))
+    category_changes = {}
+    for row in updates:
+        product = products[mappings[row['sku']]]
+        category_id = category_map.get(row.get('source_category', '').strip().casefold())
+        if product.category_id is None and category_id:
+            if product.pk in category_changes and category_changes[product.pk] != category_id:
+                raise ValueError('Конфликт категорий для одной карточки')
+            category_changes[product.pk] = category_id
+    for product_id, category_id in category_changes.items():
+        products[product_id].category_id = category_id
+    if category_changes:
+        Product.objects.bulk_update([products[pk] for pk in category_changes], ['category'], batch_size=500)
     # A full replacement deactivates disappeared rows only within the transaction.
-    Offer.objects.filter(source_id=run.source_id).update(available=False)
-    for row in run.rows:
-        Offer.objects.update_or_create(source_id=run.source_id, source_code=row['sku'], defaults={
-            'product_id': mappings[row['sku']], 'price': Decimal(row['purchase_price']),
-            'quantity': None if row['stock'] is None else Decimal(row['stock']),
-            'currency': row.get('currency', 'BYN'), 'vat_included': row.get('vat_included', False),
-            'vat_rate': row.get('vat_rate'), 'available': True})
+    if run.is_delta:
+        for start in range(0, len(deletes), 500):
+            Offer.objects.filter(source_id=run.source_id, source_code__in=deletes[start:start + 500]).update(available=False)
+    else:
+        Offer.objects.filter(source_id=run.source_id).update(available=False)
+    pending = [Offer(source_id=run.source_id, source_code=row['sku'], product_id=mappings[row['sku']],
+                    price=Decimal(row['purchase_price']),
+                    quantity=None if row['stock'] is None else Decimal(row['stock']),
+                    currency=row.get('currency', 'BYN'), vat_included=row.get('vat_included', False),
+                    stock_status=row.get('stock_status', 'unknown' if row['stock'] is None else 'quantity'),
+                    vat_rate=row.get('vat_rate'), pack_size=Decimal(row.get('pack_size', '1')),
+                    expected_date=row.get('expected_date'), available=True) for row in updates]
+    Offer.objects.bulk_create(pending, batch_size=500, update_conflicts=True,
+                              unique_fields=['source', 'source_code'],
+                              update_fields=['product', 'price', 'quantity', 'currency', 'vat_included',
+                                             'vat_rate', 'stock_status', 'pack_size', 'expected_date', 'available', 'updated_at'])
     run.status = 'applied'
     run.applied_at = timezone.now()
     run.save(update_fields=['status', 'applied_at'])

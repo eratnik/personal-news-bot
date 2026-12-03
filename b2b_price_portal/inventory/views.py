@@ -44,7 +44,7 @@ def buyer_org(request, org_id):
 
 
 def latest_publication(org):
-    return org.profile.publications.order_by('-id').first()
+    return org.profile.publications.filter(status='published').order_by('-published_at', '-id').first()
 
 
 @never_cache
@@ -64,8 +64,10 @@ def catalog(request, org_id):
     if query and publication:
         from django.db.models import Q
         lines = lines.filter(Q(name__icontains=query) | Q(sku__icontains=query))
+    from django.core.paginator import Paginator
+    page = Paginator(lines.order_by('sku', 'pk') if publication else [], 100).get_page(request.GET.get('page'))
     return render(request, 'inventory/catalog.html', {'org': org, 'publication': publication,
-                  'lines': lines[:200], 'query': query})
+                  'lines': page, 'page': page, 'query': query})
 
 
 @never_cache
@@ -81,7 +83,7 @@ def download_for_org(org):
         raise Http404
     from django.utils import timezone
     from datetime import timedelta
-    if publication.created_at < timezone.now() - timedelta(hours=org.profile.maximum_age_hours):
+    if publication.published_at < timezone.now() - timedelta(hours=org.profile.maximum_age_hours):
         return HttpResponse('Прайс устарел. Обратитесь к менеджеру.', status=409)
     response = HttpResponse(publication_xlsx(publication), content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
     response['Content-Disposition'] = 'attachment; filename="price.xlsx"'
@@ -108,7 +110,7 @@ def add_to_cart(request, org_id, line_id):
     line = get_object_or_404(publication.lines, pk=line_id)
     try:
         amount = Decimal(request.POST.get('quantity', ''))
-        if not amount.is_finite() or amount <= 0 or amount > line.quantity or amount.as_tuple().exponent < -3:
+        if not amount.is_finite() or amount <= 0 or amount > line.quantity or amount.as_tuple().exponent < -3 or line.pack_size <= 0 or amount % line.pack_size:
             raise ValueError
     except (InvalidOperation, ValueError):
         return HttpResponse('Некорректное количество', status=400)
@@ -135,17 +137,43 @@ def cart_view(request, org_id):
     items = [(line, cart['items'][str(line.pk)]) for line in publication.lines.filter(pk__in=cart['items'])]
     error = None
     if request.method == 'POST':
-        try:
-            order = place_order(org, publication.pk, cart['key'], request.POST.get('address', ''),
-                    request.POST.get('contact', ''), request.POST.get('comment', ''),
-                    {int(k): Decimal(v) for k, v in cart['items'].items()})
+        if 'remove' in request.POST:
+            cart['items'].pop(request.POST['remove'], None)
             all_carts = request.session.get('cart', {})
-            all_carts.pop(str(org.pk), None)
+            all_carts[str(org.pk)] = cart
             request.session['cart'] = all_carts
-            return redirect('buyer_order', org_id=org.pk, order_id=order.pk)
-        except ValueError as exc:
-            error = str(exc)
-    return render(request, 'inventory/cart.html', {'org': org, 'items': items, 'error': error})
+            return redirect('buyer_cart', org_id=org.pk)
+        if 'accept_changes' in request.POST:
+            latest = latest_publication(org)
+            replacements = {line.product_id: line for line in latest.lines.filter(product_id__in=[item[0].product_id for item in items])} if latest else {}
+            if len(items) != len(cart['items']) or any(line.product_id not in replacements or
+                    (Decimal(quantity) > replacements[line.product_id].quantity or replacements[line.product_id].pack_size <= 0 or
+                     Decimal(quantity) % replacements[line.product_id].pack_size) for line, quantity in items):
+                error = 'Некоторые товары недоступны или их количество уменьшилось; удалите их из корзины'
+            else:
+                cart = {'publication': latest.pk, 'key': uuid.uuid4().hex,
+                        'items': {str(replacements[line.product_id].pk): quantity for line, quantity in items}}
+                all_carts = request.session.get('cart', {})
+                all_carts[str(org.pk)] = cart
+                request.session['cart'] = all_carts
+                return redirect('buyer_cart', org_id=org.pk)
+        else:
+            try:
+                order = place_order(org, publication.pk, cart['key'], request.POST.get('address', ''),
+                        request.POST.get('contact', ''), request.POST.get('comment', ''),
+                        {int(k): Decimal(v) for k, v in cart['items'].items()})
+                all_carts = request.session.get('cart', {})
+                all_carts.pop(str(org.pk), None)
+                request.session['cart'] = all_carts
+                return redirect('buyer_order', org_id=org.pk, order_id=order.pk)
+            except ValueError as exc:
+                error = str(exc)
+    latest = latest_publication(org)
+    changed = latest is not None and latest.pk != publication.pk
+    replacements = {line.product_id: line for line in latest.lines.filter(product_id__in=[item[0].product_id for item in items])} if changed else {}
+    changes = [(line, quantity, replacements.get(line.product_id)) for line, quantity in items] if changed else []
+    return render(request, 'inventory/cart.html', {'org': org, 'items': items, 'error': error,
+                  'changed': changed, 'changes': changes})
 
 
 @never_cache

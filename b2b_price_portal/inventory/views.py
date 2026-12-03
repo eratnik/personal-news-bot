@@ -203,6 +203,49 @@ def order_list(request, org_id):
 
 
 @never_cache
+def staff_status(request):
+    from datetime import timedelta
+    from django.contrib import admin
+    from django.db.models import Count, Max, Min, Q
+    from django.utils import timezone
+    from .models import Delivery, MailJob, MaintenanceJob, PriceProfile, PublicationJob, Source, SourceJob
+    user, now = request.user, timezone.now()
+    sources = []
+    if user.has_perm('inventory.view_source'):
+        for source in Source.objects.annotate(
+                oldest=Min('offers__updated_at', filter=Q(offers__available=True)),
+                newest=Max('offers__updated_at', filter=Q(offers__available=True))).order_by('name'):
+            threshold = now - timedelta(hours=source.max_age_hours)
+            if not source.active:
+                state = 'Отключён'
+            elif source.oldest is None:
+                state = 'Нет активных предложений'
+            elif max(source.newest, source.last_successful_url_check or source.newest) < threshold:
+                state = 'Просрочен'
+            elif max(source.oldest, source.last_successful_url_check or source.oldest) < threshold:
+                state = 'Часть предложений просрочена'
+            else:
+                state = 'Актуален'
+            sources.append((source, state))
+    jobs = []
+    for model, label in ((SourceJob, 'Загрузка по URL'), (MailJob, 'Почта'),
+                         (PublicationJob, 'Публикации'), (MaintenanceJob, 'Обслуживание'), (Delivery, 'Рассылка')):
+        if user.has_perm(f'inventory.view_{model._meta.model_name}'):
+            counts = {row['status']: row['count'] for row in model.objects.values('status').annotate(count=Count('id'))}
+            jobs.append((label, counts.get('pending', 0), counts.get('running', 0) + counts.get('sending', 0),
+                         counts.get('failed', 0), counts.get('review', 0)))
+    publications = []
+    if user.has_perm('inventory.view_publication'):
+        for profile in PriceProfile.objects.order_by('name'):
+            publications.append((profile, profile.publications.filter(status='published').order_by('-published_at', '-id').first()))
+    errors = (Delivery.objects.select_related('recipient__organisation').filter(status__in=['failed', 'review'])
+              .order_by('-updated_at', '-id')[:20] if user.has_perm('inventory.view_delivery') else [])
+    return render(request, 'admin/inventory/status.html', {**admin.site.each_context(request),
+                  'title': 'Состояние портала', 'sources': sources, 'jobs': jobs,
+                  'publications': publications, 'delivery_errors': errors})
+
+
+@never_cache
 @require_http_methods(['GET', 'POST'])
 def staff_backups(request):
     import os

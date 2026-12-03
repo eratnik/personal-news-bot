@@ -1,0 +1,18 @@
+{% extends "admin/base_site.html" %}{% block content %}
+<h2>Источники</h2>
+<table><thead><tr><th>Источник</th><th>Состояние</th><th>Последняя проверка URL</th></tr></thead><tbody>
+{% for source, state in sources %}<tr><td>{{ source.name }}</td><td>{{ state }}</td><td>{{ source.last_successful_url_check|default_if_none:'—' }}</td></tr>{% empty %}<tr><td colspan="3">Нет доступных источников</td></tr>{% endfor %}
+</tbody></table>
+<h2>Очередь и ошибки</h2>
+<table><thead><tr><th>Задания</th><th>Ожидают</th><th>Выполняются</th><th>Ошибки</th><th>Нужна проверка</th></tr></thead><tbody>
+{% for label, pending, running, failed, review in jobs %}<tr><td>{{ label }}</td><td>{{ pending }}</td><td>{{ running }}</td><td>{{ failed }}</td><td>{{ review }}</td></tr>{% empty %}<tr><td colspan="5">Нет доступных заданий</td></tr>{% endfor %}
+</tbody></table>
+<h2>Последние выпуски</h2>
+<table><thead><tr><th>Профиль</th><th>Выпуск</th><th>Дата</th></tr></thead><tbody>
+{% for profile, publication in publications %}<tr><td>{{ profile.name }}</td><td>{{ publication.pk|default_if_none:'—' }}</td><td>{{ publication.published_at|default_if_none:'—' }}</td></tr>{% empty %}<tr><td colspan="3">Нет доступных профилей</td></tr>{% endfor %}
+</tbody></table>
+<h2>Последние проблемы доставки</h2>
+<table><thead><tr><th>Покупатель</th><th>Получатель</th><th>Состояние</th><th>Описание</th><th>Время</th></tr></thead><tbody>
+{% for delivery in delivery_errors %}<tr><td>{{ delivery.recipient.organisation.name }}</td><td>{{ delivery.recipient.email }}</td><td>{{ delivery.get_status_display }}</td><td>{{ delivery.error }}</td><td>{{ delivery.updated_at }}</td></tr>{% empty %}<tr><td colspan="5">Нет доступных ошибок</td></tr>{% endfor %}
+</tbody></table>
+{% endblock %}

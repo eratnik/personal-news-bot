@@ -108,7 +108,7 @@ def check_url(source):
         raise ValueError('Настройте URL и шаблон этого источника')
     content = download_https(source.url, source.allowed_hosts)
     run, created = stage_configured(source, source.url_template, content)
-    if not created and run.status == 'applied':
+    if not created and run.status == 'applied' and not run.is_delta:
         # A previous applied version only remains current if no newer version was applied.
         if not ImportRun.objects.filter(source=source, status='applied', applied_at__gt=run.applied_at).exists():
             Source.objects.filter(pk=source.pk).update(last_successful_url_check=timezone.now())

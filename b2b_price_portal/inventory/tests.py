@@ -30,6 +30,36 @@ class StaffCatalogueTests(TestCase):
         self.product.refresh_from_db()
         self.assertEqual(self.product.category_id, self.category.pk)
 
+    def test_status_shows_partial_expiry_queue_and_latest_publication_only_to_authorized_staff(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        now = timezone.now()
+        source = Source.objects.create(name='Частично устаревший', supplier='S', max_age_hours=1)
+        old = Offer.objects.create(source=source, product=self.product, source_code='old', price=100, quantity=1)
+        Offer.objects.filter(pk=old.pk).update(updated_at=now - timedelta(hours=2))
+        other = Product.objects.create(code='002', manufacturer='A', article='002', name='Другой')
+        Offer.objects.create(source=source, product=other, source_code='fresh', price=100, quantity=1)
+        SourceJob.objects.create(source=source, scheduled_for=now, status='pending')
+        profile = PriceProfile.objects.create(name='Профиль статуса')
+        publication = publish_profile(profile.pk)
+        org = Organisation.objects.create(name='Покупатель', profile=profile)
+        recipient = MailRecipient.objects.create(organisation=org, email='buyer@example.test', mode='attachment')
+        Delivery.objects.create(recipient=recipient, publication=publication, scheduled_for=now,
+                                status='failed', error='Ошибка SMTP')
+        url = reverse('staff_status')
+        self.assertEqual(self.client.get(url).status_code, 302)
+        self.client.force_login(self.user)
+        response = self.client.get(url)
+        self.assertContains(response, 'Часть предложений просрочена')
+        self.assertContains(response, 'Профиль статуса')
+        self.assertContains(response, 'Ошибка SMTP')
+        self.assertEqual(response.context['jobs'][0][1], 1)
+        no_permissions = get_user_model().objects.create_user('restricted', password='test-password', is_staff=True)
+        self.client.force_login(no_permissions)
+        restricted = self.client.get(url)
+        self.assertNotContains(restricted, 'Частично устаревший')
+        self.assertNotContains(restricted, 'buyer@example.test')
+
 
 class ImportSnapshotTests(TestCase):
     def setUp(self):
@@ -180,6 +210,30 @@ class ImportSnapshotTests(TestCase):
         check_url(self.source)
         self.source.refresh_from_db()
         self.assertIsNotNone(self.source.last_successful_url_check)
+
+    @patch('inventory.import_service.download_https')
+    def test_repeated_delta_url_does_not_refresh_other_stale_offers(self, download):
+        from datetime import timedelta
+        from django.utils import timezone
+        from .sales import offer_is_fresh
+        template = SourceTemplate.objects.create(source=self.source, name='Delta', version=1, file_type='csv', mode='delta',
+                    columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3, 'operation': 4})
+        self.source.url = 'https://example.test/price.csv'
+        self.source.url_template = template
+        self.source.allowed_hosts = ['example.test']
+        self.source.max_age_hours = 1
+        self.source.save()
+        SourceMatch.objects.create(source=self.source, source_code='001', product=self.product)
+        stale = Offer.objects.get(source_code='002')
+        Offer.objects.filter(pk=stale.pk).update(updated_at=timezone.now() - timedelta(hours=2))
+        download.return_value = b'code;name;price;stock;op\n001;test;100;2;update\n'
+        run, _ = check_url(self.source)
+        apply_snapshot(run.pk)
+        check_url(self.source)
+        self.source.refresh_from_db()
+        stale.refresh_from_db()
+        self.assertIsNone(self.source.last_successful_url_check)
+        self.assertFalse(offer_is_fresh(stale, timezone.now()))
 
     def test_exact_brand_article_and_conflicting_gtin(self):
         self.product.gtin = '0012345678905'

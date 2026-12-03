@@ -1,1 +1,1 @@
-{% extends "admin/index.html" %}{% block content %}{{ block.super }}{% if user.is_superuser %}<p><a href="{% url 'staff_backups' %}">Резервные копии</a></p>{% endif %}{% endblock %}
+{% extends "admin/index.html" %}{% block content %}{{ block.super }}<p><a href="{% url 'staff_status' %}">Состояние портала</a></p>{% if user.is_superuser %}<p><a href="{% url 'staff_backups' %}">Резервные копии</a></p>{% endif %}{% endblock %}

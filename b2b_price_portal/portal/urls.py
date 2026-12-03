@@ -15,6 +15,7 @@ urlpatterns = [
     path('buyer/<int:org_id>/order/<int:order_id>/', views.order_view, name='buyer_order'),
     path('buyer/<int:org_id>/orders/', views.order_list, name='buyer_orders'),
     path('backup/', admin.site.admin_view(views.staff_backups), name='staff_backups'),
+    path('status/', admin.site.admin_view(views.staff_status), name='staff_status'),
     path('backup/<str:filename>/', admin.site.admin_view(views.staff_backup_download), name='staff_backup_download'),
     path('', admin.site.urls),
 ]

@@ -90,6 +90,31 @@ class ImportSnapshotTests(TestCase):
         self.assertContains(second, 'Новый 100')
         self.assertContains(second, 'Нет соответствующей карточки')
         self.assertContains(second, 'source_code=S100')
+        new_product = Product.objects.create(code='INTERNAL100', manufacturer='B', article='NEW100', name='Новый 100')
+        add_url = reverse('admin:inventory_sourcematch_add')
+        created = self.client.post(add_url, {'source': self.source.pk, 'source_code': 'S100', 'product': new_product.pk})
+        self.assertEqual(created.status_code, 302)
+        self.assertEqual(SourceMatch.objects.get(source=self.source, source_code='S100').product, new_product)
+        reviewed = self.client.post(url, data)
+        self.assertContains(reviewed, 'Найдено позиций для проверки: 100')
+
+    @patch('inventory.import_service.parse_xls')
+    def test_auto_created_card_and_source_match_roll_back_on_later_identity_conflict(self, parser):
+        self.source.trusted_auto_create = True
+        self.source.save()
+        self.product.gtin = 'CONFLICT-GTIN'
+        self.product.save()
+        rows = [dict(self.row, source_row=1, sku='NEW1', manufacturer='Новый', article='A1', gtin='NEW-GTIN'),
+                dict(self.row, source_row=2, sku='NEW2', manufacturer='Другой', article='A2', gtin='CONFLICT-GTIN')]
+        parser.return_value = (rows, [], 0)
+        run, _ = stage_xls(self.source, b'rollback-created-products')
+        with self.assertRaisesRegex(ValueError, 'Конфликт GTIN'):
+            apply_snapshot(run.pk)
+        self.assertFalse(Product.objects.filter(manufacturer='Новый', article='A1').exists())
+        self.assertFalse(SourceMatch.objects.filter(source=self.source, source_code='NEW1').exists())
+        self.assertTrue(Offer.objects.get(source=self.source, source_code='002').available)
+        run.refresh_from_db()
+        self.assertEqual(run.status, 'review')
 
     @patch('inventory.import_service.parse_xls')
     def test_many_unlinked_products_with_gtins_match_without_per_row_queries(self, parser):

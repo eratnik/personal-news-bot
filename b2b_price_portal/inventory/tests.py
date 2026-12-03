@@ -407,6 +407,27 @@ class PublicationOrderTests(TestCase):
         self.assertEqual(order.total, Decimal('230'))
         self.assertEqual(CustomerOrder.objects.count(), 1)
 
+    def test_staff_order_export_includes_delivery_comment_and_stored_total_as_data(self):
+        from io import BytesIO
+        from openpyxl import load_workbook
+        publication = publish_profile(self.profile.pk)
+        line = publication.lines.get()
+        order = place_order(self.org, publication.pk, 'export', '=Адрес', 'Контакт', '=Комментарий',
+                            {line.pk: Decimal('2')})
+        self.client.force_login(get_user_model().objects.create_superuser('staff', password='test-password'))
+        response = self.client.post(reverse('admin:inventory_customerorder_changelist'),
+                                    {'action': 'export_orders', '_selected_action': [str(order.pk)]})
+        self.assertEqual(response.status_code, 200)
+        sheet = load_workbook(BytesIO(response.content), data_only=False).active
+        headers = [cell.value for cell in sheet[1]]
+        columns = {name: index + 1 for index, name in enumerate(headers)}
+        self.assertEqual(sheet.cell(2, columns['Комментарий к доставке']).value, '=Комментарий')
+        self.assertEqual(sheet.cell(2, columns['Комментарий к доставке']).data_type, 's')
+        self.assertEqual(sheet.cell(2, columns['Адрес']).data_type, 's')
+        self.assertEqual(sheet.cell(2, columns['Итого заказа (повтор)']).value, 230)
+        self.assertEqual(sheet.cell(2, columns['Выпуск']).value, publication.pk)
+        self.assertIsNotNone(sheet.cell(2, columns['Дата заказа (Минск)']).value)
+
     def test_new_publication_requires_confirmation(self):
         old = publish_profile(self.profile.pk)
         line = old.lines.get()

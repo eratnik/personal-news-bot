@@ -558,19 +558,24 @@ class CustomerOrderAdmin(admin.ModelAdmin):
         from openpyxl import Workbook
         from openpyxl.cell import WriteOnlyCell
         from django.http import HttpResponse
+        from django.utils import timezone
         wb = Workbook(write_only=True)
         sheet = wb.create_sheet('Заказы')
         sheet.append(['Номер', 'Покупатель', 'Адрес', 'Контакт', 'Артикул', 'Наименование',
-                      'Количество', 'Цена', 'Валюта', 'НДС (доля)', 'Источник'])
+                      'Количество', 'Цена', 'Валюта', 'НДС (доля)', 'Источник',
+                      'Комментарий к доставке', 'Дата заказа (Минск)', 'Итого заказа (повтор)', 'Выпуск'])
         for order in queryset.select_related('organisation').prefetch_related('lines__source_line__offer__source'):
             for line in order.lines.all():
                 values = [order.pk, order.organisation.name, order.address, order.contact, line.sku, line.name,
-                          line.quantity, line.price, order.currency, order.sale_vat, line.source_line.offer.source.name]
+                          line.quantity, line.price, order.currency, order.sale_vat, line.source_line.offer.source.name,
+                          order.comment, timezone.localtime(order.created_at).replace(tzinfo=None), order.total, order.publication_id]
                 cells = []
                 for value in values:
                     cell = WriteOnlyCell(sheet, value=value)
                     if isinstance(value, str):
                         cell.data_type = 's'
+                    elif value is not None and hasattr(value, 'hour'):
+                        cell.number_format = 'dd.mm.yyyy hh:mm'
                     cells.append(cell)
                 sheet.append(cells)
         output = BytesIO()

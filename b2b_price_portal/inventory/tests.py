@@ -475,6 +475,53 @@ class PublicationOrderTests(TestCase):
         self.assertEqual(order.address, 'Новый адрес')
         self.assertEqual(order.total, Decimal('138'))
 
+    def test_adding_after_publication_keeps_existing_cart_until_confirmation(self):
+        user = get_user_model().objects.create_user('buyer', password='test-password')
+        self.org.users.add(user)
+        second = Product.objects.create(code='002', manufacturer='A', article='002', name='Другой товар')
+        Offer.objects.create(source=self.source, product=second, source_code='002', price=50, quantity=3)
+        initial = publish_profile(self.profile.pk)
+        old_line = initial.lines.get(product=self.product)
+        self.client.force_login(user)
+        self.client.post(reverse('buyer_add', args=[self.org.pk, old_line.pk]), {'quantity': '1'})
+        latest = publish_profile(self.profile.pk)
+        new_line = latest.lines.get(product=second)
+        response = self.client.post(reverse('buyer_add', args=[self.org.pk, new_line.pk]), {'quantity': '1'}, follow=True)
+        self.assertContains(response, 'Проверьте корзину')
+        cart = self.client.session['cart'][str(self.org.pk)]
+        self.assertEqual(cart['publication'], initial.pk)
+        self.assertEqual(list(cart['items']), [str(old_line.pk)])
+        self.client.post(reverse('buyer_cart', args=[self.org.pk]), {'accept_changes': '1'})
+        self.client.post(reverse('buyer_add', args=[self.org.pk, new_line.pk]), {'quantity': '1'})
+        cart = self.client.session['cart'][str(self.org.pk)]
+        self.assertEqual(cart['publication'], latest.pk)
+        self.assertEqual(len(cart['items']), 2)
+
+    def test_customer_can_reduce_quantity_after_stock_decreases(self):
+        user = get_user_model().objects.create_user('buyer', password='test-password')
+        self.org.users.add(user)
+        initial = publish_profile(self.profile.pk)
+        old_line = initial.lines.get()
+        self.client.force_login(user)
+        self.client.post(reverse('buyer_add', args=[self.org.pk, old_line.pk]), {'quantity': '3'})
+        self.offer.quantity = 1
+        self.offer.save()
+        latest = publish_profile(self.profile.pk)
+        url = reverse('buyer_cart', args=[self.org.pk])
+        refused = self.client.post(url, {'accept_changes': '1'})
+        self.assertContains(refused, 'количество уменьшилось')
+        invalid = self.client.post(url, {'update_quantity': str(old_line.pk), 'quantity': '2'})
+        self.assertContains(invalid, 'Некорректное количество')
+        self.assertEqual(self.client.post(url, {'update_quantity': str(old_line.pk), 'quantity': '1'}).status_code, 302)
+        self.assertEqual(self.client.post(url, {'accept_changes': '1'}).status_code, 302)
+        missing_address = self.client.post(url, {'address': '', 'contact': 'Контакт покупателя'})
+        self.assertContains(missing_address, 'Контакт покупателя')
+        self.assertFalse(CustomerOrder.objects.exists())
+        self.assertEqual(self.client.post(url, {'address': 'Новый адрес', 'contact': 'Контакт покупателя'}).status_code, 302)
+        order = CustomerOrder.objects.get()
+        self.assertEqual(order.publication, latest)
+        self.assertEqual(order.lines.get().quantity, Decimal('1'))
+
 
 class RegistrationTests(TestCase):
     def test_registration_is_inactive_until_review(self):

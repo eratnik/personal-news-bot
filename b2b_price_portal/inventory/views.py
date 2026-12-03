@@ -104,6 +104,19 @@ def token_download(request, token):
     return response
 
 
+def checked_cart_quantity(raw, line):
+    try:
+        amount = Decimal(raw)
+        if (not amount.is_finite() or amount <= 0 or amount > Decimal('999999999999999.999') or
+                (line.quantity is not None and amount > line.quantity) or
+                (line.quantity is None and not line.allow_unquantified_order) or
+                amount.as_tuple().exponent < -3 or line.pack_size <= 0 or amount % line.pack_size):
+            raise ValueError
+    except (InvalidOperation, ValueError, TypeError):
+        raise ValueError('Некорректное количество')
+    return amount
+
+
 @never_cache
 @login_required
 @require_POST
@@ -114,17 +127,16 @@ def add_to_cart(request, org_id, line_id):
         raise Http404
     line = get_object_or_404(publication.lines, pk=line_id)
     try:
-        amount = Decimal(request.POST.get('quantity', ''))
-        if (not amount.is_finite() or amount <= 0 or amount > Decimal('999999999999999.999') or
-                (line.quantity is not None and amount > line.quantity) or
-                (line.quantity is None and not line.allow_unquantified_order) or
-                amount.as_tuple().exponent < -3 or line.pack_size <= 0 or amount % line.pack_size):
-            raise ValueError
-    except (InvalidOperation, ValueError):
+        amount = checked_cart_quantity(request.POST.get('quantity', ''), line)
+    except ValueError:
         return HttpResponse('Некорректное количество', status=400)
     cart = request.session.get('cart', {})
     key = str(org.pk)
     if cart.get(key, {}).get('publication') != publication.pk:
+        if cart.get(key, {}).get('items'):
+            from django.contrib import messages
+            messages.warning(request, 'Прайс изменился. Проверьте корзину и примите новые условия перед добавлением товара.')
+            return redirect('buyer_cart', org_id=org.pk)
         cart[key] = {'publication': publication.pk, 'items': {}, 'key': uuid.uuid4().hex}
     cart[key]['items'][str(line.pk)] = str(amount)
     request.session['cart'] = cart
@@ -151,7 +163,23 @@ def cart_view(request, org_id):
             all_carts[str(org.pk)] = cart
             request.session['cart'] = all_carts
             return redirect('buyer_cart', org_id=org.pk)
-        if 'accept_changes' in request.POST:
+        if 'update_quantity' in request.POST:
+            old_line = next((line for line, _ in items if str(line.pk) == request.POST['update_quantity']), None)
+            latest = latest_publication(org)
+            current_line = (latest.lines.filter(product_id=old_line.product_id).first()
+                            if latest and old_line else None)
+            try:
+                if current_line is None:
+                    raise ValueError('Товар больше недоступен')
+                quantity = checked_cart_quantity(request.POST.get('quantity', ''), current_line)
+                cart['items'][str(old_line.pk)] = str(quantity)
+                all_carts = request.session.get('cart', {})
+                all_carts[str(org.pk)] = cart
+                request.session['cart'] = all_carts
+                return redirect('buyer_cart', org_id=org.pk)
+            except ValueError as exc:
+                error = str(exc)
+        elif 'accept_changes' in request.POST:
             latest = latest_publication(org)
             replacements = {line.product_id: line for line in latest.lines.filter(product_id__in=[item[0].product_id for item in items])} if latest else {}
             if len(items) != len(cart['items']) or any(line.product_id not in replacements or
@@ -183,6 +211,8 @@ def cart_view(request, org_id):
     replacements = {line.product_id: line for line in latest.lines.filter(product_id__in=[item[0].product_id for item in items])} if changed else {}
     changes = [(line, quantity, replacements.get(line.product_id)) for line, quantity in items] if changed else []
     return render(request, 'inventory/cart.html', {'org': org, 'items': items, 'error': error,
+                  'address': request.POST.get('address', ''), 'contact': request.POST.get('contact', ''),
+                  'comment': request.POST.get('comment', ''),
                   'changed': changed, 'changes': changes})
 
 

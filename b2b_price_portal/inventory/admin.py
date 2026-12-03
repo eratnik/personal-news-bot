@@ -249,7 +249,7 @@ class ImportRunAdmin(admin.ModelAdmin):
     readonly_fields = ('source', 'created_at', 'content_hash', 'template_version', 'template',
                        'template_fingerprint', 'template_config', 'auto_safe_structure', 'preview_rows', 'errors', 'excluded_rows', 'status', 'applied_at')
     exclude = ('original', 'rows')
-    actions = ['activate_template', 'exclude_error_row', 'confirm_suggested', 'apply_selected', 'apply_after_threshold_review']
+    actions = ['activate_template', 'exclude_error_row', 'review_unmatched', 'confirm_suggested', 'apply_selected', 'apply_after_threshold_review']
 
     def has_add_permission(self, request): return False
     def has_delete_permission(self, request, obj=None): return False
@@ -264,6 +264,64 @@ class ImportRunAdmin(admin.ModelAdmin):
     @admin.display(description='Исключённые строки')
     def excluded_rows(self, obj):
         return '; '.join(f'{item.row_number}: {item.reason}' for item in obj.row_exclusions.order_by('row_number'))
+
+    @admin.action(description='Разобрать несопоставленные позиции')
+    def review_unmatched(self, request, queryset):
+        from django.core.paginator import Paginator
+        from urllib.parse import urlencode
+        if not request.user.has_perm('inventory.view_product') or not request.user.has_perm('inventory.add_sourcematch'):
+            raise PermissionDenied
+        if queryset.count() != 1:
+            self.message_user(request, 'Выберите одну загрузку.', messages.ERROR)
+            return
+        run = queryset.select_related('source').first()
+        rows, _, _ = reviewed_rows(run)
+        wanted = {(row.get('manufacturer', '').strip().casefold(), row.get('article', '').strip().casefold())
+                  for row in rows if row.get('manufacturer') and row.get('article')}
+        wanted_gtins = {row['gtin'] for row in rows if row.get('gtin')}
+        pairs, gtins = {}, {}
+        for product in Product.objects.only('id', 'manufacturer_norm', 'article_norm', 'gtin').iterator(chunk_size=2000):
+            key = (product.manufacturer_norm, product.article_norm)
+            if key in wanted:
+                pairs.setdefault(key, []).append(product)
+            if product.gtin in wanted_gtins:
+                gtins.setdefault(product.gtin, set()).add(product.pk)
+        confirmed = {item.source_code: item.product for item in
+                     SourceMatch.objects.filter(source=run.source).select_related('product')}
+        issues, seen = [], set()
+        for row in rows:
+            code = row['sku']
+            if row.get('operation') == 'delete' or code in seen:
+                continue
+            seen.add(code)
+            key = (row.get('manufacturer', '').strip().casefold(), row.get('article', '').strip().casefold())
+            product = confirmed.get(code)
+            reason = ''
+            if product:
+                if row.get('manufacturer_explicit') and key[0] and product.manufacturer_norm != key[0]:
+                    reason = 'Конфликт производителя с подтверждённой связью'
+                elif row.get('article_explicit') and key[1] and product.article_norm != key[1]:
+                    reason = 'Конфликт артикула с подтверждённой связью'
+            else:
+                candidates = pairs.get(key, []) if all(key) else []
+                if len(candidates) > 1:
+                    reason = 'Неоднозначные производитель и артикул'
+                elif not candidates:
+                    reason = 'Нет соответствующей карточки'
+                else:
+                    product = candidates[0]
+            gtin = row.get('gtin', '')
+            if product and gtin and ((product.gtin and product.gtin != gtin) or (gtins.get(gtin, set()) - {product.pk})):
+                reason = reason or 'Конфликт GTIN'
+            if reason:
+                add_url = reverse('admin:inventory_sourcematch_add') + '?' + urlencode({'source': run.source_id, 'source_code': code})
+                issues.append({'row': row.get('source_row'), 'code': code, 'name': row.get('name', ''),
+                               'manufacturer': row.get('manufacturer', ''), 'article': row.get('article', ''),
+                               'reason': reason, 'add_url': add_url if code not in confirmed else None})
+        page = Paginator(issues, 100).get_page(request.POST.get('page', 1))
+        return TemplateResponse(request, 'admin/inventory/review_unmatched.html', {
+            **self.admin_site.each_context(request), 'title': 'Разбор сопоставлений', 'run': run,
+            'page': page, 'action_checkbox_name': ACTION_CHECKBOX_NAME, 'opts': self.model._meta})
 
     @admin.action(description='Исключить проверенную ошибочную строку')
     def exclude_error_row(self, request, queryset):

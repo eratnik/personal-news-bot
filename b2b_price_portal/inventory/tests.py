@@ -74,6 +74,24 @@ class ImportSnapshotTests(TestCase):
                     'stock': Decimal('3'), 'rrp': None}
 
     @patch('inventory.import_service.parse_xls')
+    def test_staff_can_review_unmatched_rows_beyond_first_preview_page(self, parser):
+        rows = [dict(self.row, source_row=i + 1, sku=f'S{i}', name=f'Новый {i}',
+                     manufacturer='B', article=f'NEW{i}') for i in range(101)]
+        parser.return_value = (rows, [], 0)
+        run, _ = stage_xls(self.source, b'items-for-review')
+        user = get_user_model().objects.create_superuser('reviewer', password='test-password')
+        self.client.force_login(user)
+        url = reverse('admin:inventory_importrun_changelist')
+        data = {'action': 'review_unmatched', '_selected_action': str(run.pk)}
+        first = self.client.post(url, data)
+        self.assertContains(first, 'Найдено позиций для проверки: 101')
+        self.assertContains(first, 'Новый 0')
+        second = self.client.post(url, {**data, 'page': '2'})
+        self.assertContains(second, 'Новый 100')
+        self.assertContains(second, 'Нет соответствующей карточки')
+        self.assertContains(second, 'source_code=S100')
+
+    @patch('inventory.import_service.parse_xls')
     def test_many_unlinked_products_with_gtins_match_without_per_row_queries(self, parser):
         from django.db import connection
         from django.test.utils import CaptureQueriesContext

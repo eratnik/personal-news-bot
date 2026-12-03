@@ -1,0 +1,13 @@
+{% extends "admin/base_site.html" %}
+{% block content %}
+<p>Источник: {{ run.source }}. Загрузка № {{ run.pk }}. Найдено позиций для проверки: {{ page.paginator.count }}.</p>
+<p>Создайте карточку товара при необходимости, затем привяжите к ней код источника. После исправления повторите проверку и применение загрузки. При включённом автосоздании доверенного источника новые однозначные товары могут создаваться при применении.</p>
+<p><a href="{% url 'admin:inventory_product_changelist' %}" target="_blank" rel="noopener">Открыть каталог товаров</a> · <a href="{% url 'admin:inventory_sourcematch_changelist' %}" target="_blank" rel="noopener">Открыть подтверждённые соответствия</a></p>
+<table><thead><tr><th>Строка</th><th>Код источника</th><th>Наименование</th><th>Производитель</th><th>Артикул</th><th>Причина</th><th>Действие</th></tr></thead><tbody>
+{% for item in page %}<tr><td>{{ item.row }}</td><td>{{ item.code }}</td><td>{{ item.name }}</td><td>{{ item.manufacturer }}</td><td>{{ item.article }}</td><td>{{ item.reason }}</td><td>{% if item.add_url %}<a href="{{ item.add_url }}" target="_blank" rel="noopener">Добавить соответствие</a>{% else %}Проверить существующую связь{% endif %}</td></tr>{% empty %}<tr><td colspan="7">Позиций для проверки не найдено.</td></tr>{% endfor %}
+</tbody></table>
+<p>Страница {{ page.number }} из {{ page.paginator.num_pages }}.</p>
+<form method="post">{% csrf_token %}<input type="hidden" name="{{ action_checkbox_name }}" value="{{ run.pk }}"><input type="hidden" name="action" value="review_unmatched">
+{% if page.has_previous %}<button type="submit" name="page" value="{{ page.previous_page_number }}">Назад</button>{% endif %}
+{% if page.has_next %}<button type="submit" name="page" value="{{ page.next_page_number }}">Далее</button>{% endif %}</form>
+{% endblock %}

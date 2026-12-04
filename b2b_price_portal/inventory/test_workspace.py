@@ -144,3 +144,36 @@ class WorkspaceTests(TestCase):
         data['stock_unavailable'] = 'нет'
         self.assertEqual(self.client.post(url, data).status_code, 302)
         self.assertEqual(ImportRun.objects.get().rows[0]['stock_status'], 'available')
+
+    def test_setup_recognizes_section_with_numeric_stock_total(self):
+        source = Source.objects.create(name='Прайс', supplier='Пример')
+        workbook = Workbook()
+        workbook.active.append(['Код', 'Название', 'Цена', 'Наличие'])
+        workbook.active.append(['', 'Холодильники', '', 12])
+        workbook.active.append(['A-1', 'Товар', 100, 4])
+        buffer = BytesIO()
+        workbook.save(buffer)
+        response = self.client.post(reverse('workspace_source_setup', args=[source.pk]),
+            {'file': SimpleUploadedFile('price.xlsx', buffer.getvalue()), 'col_sku': 1, 'col_name': 2,
+             'col_price': 3, 'col_stock': 4, 'category_header_rows': 'on'})
+        self.assertEqual(response.status_code, 302)
+        run = ImportRun.objects.get()
+        self.assertEqual(run.errors, [])
+        self.assertEqual(run.rows[0]['source_category'], 'Холодильники')
+
+    def test_setup_checks_headers_on_different_rows(self):
+        source = Source.objects.create(name='Прайс', supplier='Пример')
+        workbook = Workbook()
+        workbook.active.append(['Код', 'Название', 'Цена', ''])
+        workbook.active.append(['', '', '', 'Остаток'])
+        workbook.active.append(['A-1', 'Товар', 100, 4])
+        buffer = BytesIO()
+        workbook.save(buffer)
+        response = self.client.post(reverse('workspace_source_setup', args=[source.pk]),
+            {'file': SimpleUploadedFile('price.xlsx', buffer.getvalue()), 'col_sku': 1, 'col_name': 2,
+             'col_price': 3, 'col_stock': 4, 'header_row': 1, 'stock_header_row': 2, 'first_row': 3})
+        self.assertEqual(response.status_code, 302)
+        run = ImportRun.objects.get()
+        self.assertEqual(run.errors, [])
+        self.assertTrue(run.auto_safe_structure)
+        self.assertEqual(run.template.expected_headers['2:3'], 'Остаток')

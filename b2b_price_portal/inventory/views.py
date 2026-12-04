@@ -137,7 +137,8 @@ def workspace_source_setup(request, source_id):
             sheet = int(request.POST.get('sheet', '1')) - 1
             first_row = int(request.POST.get('first_row', '2'))
             header_row = int(request.POST.get('header_row', '1'))
-            if not 0 <= sheet < 20 or not 1 <= first_row <= 50000 or not 1 <= header_row <= 50000:
+            stock_header_row = int(request.POST.get('stock_header_row') or header_row)
+            if not 0 <= sheet < 20 or not all(1 <= row <= 50000 for row in (first_row, header_row, stock_header_row)):
                 raise ValueError('Проверьте номера листа и строк')
             content = file.read()
             cfg = TableConfig(sheet=sheet, first_row=1, encoding=request.POST.get('encoding', 'utf-8-sig'),
@@ -182,10 +183,16 @@ def workspace_source_setup(request, source_id):
                     stock_values[key] = value
             if len(stock_values) > 100:
                 raise ValueError('Слишком много значений наличия')
-            header = next((row for number, row in reader(content, cfg) if number == header_row), [])
+            headers = {number: row for number, row in islice(reader(content, cfg), max(header_row, stock_header_row))
+                       if number in {header_row, stock_header_row}}
             indexes = set(columns.values()) | {variant[key] for variant in variants for key in ('price', 'stock')}
-            expected = {str(index): str(header[index]).strip() for index in indexes
-                        if index < len(header) and isinstance(header[index], str) and header[index].strip()}
+            stock_indexes = {columns['stock']} | {variant['stock'] for variant in variants}
+            expected = {}
+            for index in indexes:
+                row_number = stock_header_row if index in stock_indexes else header_row
+                row = headers.get(row_number, [])
+                if index < len(row) and isinstance(row[index], str) and row[index].strip():
+                    expected[f'{row_number}:{index}'] = row[index].strip()
             with transaction.atomic():
                 version = (SourceTemplate.objects.filter(source=source, name='Мастер настройки')
                            .order_by('-version').values_list('version', flat=True).first() or 0) + 1
@@ -194,6 +201,7 @@ def workspace_source_setup(request, source_id):
                     expected_headers=expected, encoding=cfg.encoding, delimiter=cfg.delimiter,
                     currency=currency, stock_values=stock_values,
                     vat_included=request.POST.get('vat_included') == 'on',
+                    category_header_rows=request.POST.get('category_header_rows') == 'on',
                     default_manufacturer=request.POST.get('default_manufacturer', '').strip()[:200])
                 run, _ = stage_configured(source, template, content)
                 if source.url and not source.url_template_id and run.status == 'review':

@@ -159,10 +159,17 @@ def parse_configured(data, template, *, allow_empty_variant=False):
         if not any(value is not None and value != '' for value in values):
             continue
         present = [(index, value) for index, value in enumerate(values) if value is not None and value != '']
-        if (template.category_header_rows and len(present) == 1 and present[0][0] == columns['name']
-                and isinstance(present[0][1], str) and present[0][1].strip()):
-            current_category = present[0][1].strip()
-            continue
+        if template.category_header_rows:
+            name_index, stock_index = columns['name'], columns['stock']
+            group_name = values[name_index] if name_index < len(values) else None
+            # Some spreadsheets include a section total in the stock column.
+            # This opt-in rule treats a row as a section only when the name
+            # and an optional numeric stock cell are its only populated cells.
+            if (isinstance(group_name, str) and group_name.strip() and
+                    all(index == name_index or (index == stock_index and isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0)
+                        for index, value in present)):
+                current_category = group_name.strip()
+                continue
         try:
             if columns['sku'] >= len(values):
                 raise ValueError('Отсутствует код источника')

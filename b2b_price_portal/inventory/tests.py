@@ -54,6 +54,11 @@ class StaffCatalogueTests(TestCase):
                          {'action': 'revoke', '_selected_action': [str(token.pk)]})
         token.refresh_from_db()
         self.assertIsNone(token.revoked_at)
+        self.client.force_login(self.user)
+        self.client.post(reverse('admin:inventory_downloadtoken_changelist'),
+                         {'action': 'revoke', '_selected_action': [str(token.pk)]})
+        token.refresh_from_db()
+        self.assertIsNotNone(token.revoked_at)
 
     def test_status_shows_partial_expiry_queue_and_latest_publication_only_to_authorized_staff(self):
         from datetime import timedelta

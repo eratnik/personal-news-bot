@@ -482,6 +482,20 @@ class PublicationOrderTests(TestCase):
         self.profile = PriceProfile.objects.create(name='Опт', markup=Decimal('.15'))
         self.org = Organisation.objects.create(name='Покупатель', profile=self.profile)
 
+    def test_staff_cannot_modify_published_snapshot_parameters(self):
+        publication = publish_profile(self.profile.pk)
+        self.client.force_login(get_user_model().objects.create_superuser('publisher', password='test-password'))
+        url = reverse('admin:inventory_publication_change', args=[publication.pk])
+        response = self.client.post(url, {'sale_vat': '0.99', 'currency': 'USD',
+                                         'minimum_margin': '0.9', 'rounding_step': '5', '_save': 'Save'})
+        self.assertEqual(response.status_code, 302)
+        publication.refresh_from_db()
+        self.profile.refresh_from_db()
+        self.assertEqual(publication.currency, 'BYN')
+        self.assertEqual(publication.sale_vat, self.profile.sale_vat)
+        self.assertEqual(publication.minimum_margin, self.profile.minimum_margin)
+        self.assertEqual(publication.rounding_step, self.profile.rounding_step)
+
     def test_fractional_pack_size_can_be_added_and_edited_using_displayed_values(self):
         import re
         self.offer.pack_size = Decimal('0.5')

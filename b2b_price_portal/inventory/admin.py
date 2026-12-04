@@ -522,7 +522,8 @@ class ProfileAdmin(admin.ModelAdmin):
 @admin.register(Publication)
 class PublicationAdmin(admin.ModelAdmin):
     list_display = ('id', 'profile', 'created_at', 'status', 'published_at', 'preview_link', 'diagnostic_link')
-    readonly_fields = ('profile', 'created_at', 'status', 'published_at')
+    readonly_fields = ('profile', 'created_at', 'status', 'published_at', 'currency', 'sale_vat',
+                       'minimum_margin', 'rounding_step', 'customer_content_hash')
     actions = ['publish_selected']
     def has_add_permission(self, request): return False
     def has_delete_permission(self, request, obj=None): return False

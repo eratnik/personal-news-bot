@@ -31,6 +31,8 @@ ready() {
   return 1
 }
 ready
+missing_code="$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' -H 'Host: portal.example.test' http://127.0.0.1:18098/buyer/login/)"
+[ "$missing_code" = 403 ]
 root_headers="$(curl --noproxy '*' -s -D - -o /dev/null -H 'Host: portal.example.test' \
   -H 'X-Forwarded-Proto: https' http://127.0.0.1:18098/)"
 printf '%s\n' "$root_headers" | grep -q '^HTTP/1.1 302 '
@@ -71,4 +73,18 @@ docker start "$container_id" >/dev/null
 ready
 docker exec -e B2B_DB_PATH=/data/portal.sqlite3 "$container_id" python manage.py shell -c \
   'from decimal import Decimal; from inventory.models import *; assert Publication.objects.filter(status="published").count() == 1; assert CustomerOrder.objects.get().address == "Тестовый адрес"; assert SourceMatch.objects.count() == 1; assert PriceProfile.objects.get(name="DEMO — покупатель А").markup == Decimal("0.15")' >/dev/null
+docker exec "$container_id" python -c 'import json; p="/data/options.json"; d=json.load(open(p)); d.update(trusted_proxy_https_only=True, trusted_proxy_cidr="172.30.32.2/32"); json.dump(d,open(p,"w"))'
+docker restart "$container_id" >/dev/null
+docker run --rm --network "$network" --ip 172.30.32.2 --entrypoint python "$image" -c \
+  'import http.client,time; target="172.30.32.10"; ok=False
+for i in range(60):
+ try:
+  c=http.client.HTTPConnection(target,8098,timeout=2); c.request("GET","/buyer/login/",headers={"Host":"portal.example.test"}); r=c.getresponse(); r.read(); c.close()
+  if r.status == 200: ok=True; break
+ except OSError: pass
+ time.sleep(2)
+assert ok, "trusted proxy without protocol header was not accepted"
+c=http.client.HTTPConnection(target,8098,timeout=2); c.request("GET","/buyer/login/",headers={"Host":"portal.example.test","X-Forwarded-Proto":"http"}); assert c.getresponse().status == 403'
+docker run --rm --network "$network" --ip 172.30.32.3 --entrypoint python "$image" -c \
+  'import http.client; c=http.client.HTTPConnection("172.30.32.10",8098,timeout=5); c.request("GET","/buyer/login/",headers={"Host":"portal.example.test"}); assert c.getresponse().status == 403'
 printf '%s\n' 'Container startup, ingress, queue recovery, offline backup restore and published data passed.'

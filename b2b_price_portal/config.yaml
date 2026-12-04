@@ -1,6 +1,6 @@
 name: "B2B Price Portal"
 description: "Каталог, прайсы и заказы B2B — экспериментальная сборка"
-version: "0.1.0-alpha.7"
+version: "0.1.0-alpha.8"
 slug: b2b_price_portal
 arch:
   - amd64
@@ -21,6 +21,7 @@ options:
   public_url: ""
   ha_url: ""
   trusted_proxy_cidr: "127.0.0.1/32"
+  trusted_proxy_https_only: false
   admin_username: "admin"
   admin_password: ""
   imap_password: ""
@@ -36,6 +37,7 @@ schema:
   public_url: str
   ha_url: str
   trusted_proxy_cidr: str
+  trusted_proxy_https_only: bool
   admin_username: str
   admin_password: password
   imap_password: password

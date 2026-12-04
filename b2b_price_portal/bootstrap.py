@@ -46,8 +46,11 @@ def environment(options):
     return env
 
 
-def nginx_config(proxy_network):
+def nginx_config(proxy_network, trusted_proxy_https_only=False):
     network = str(ipaddress.ip_network(proxy_network, strict=False))
+    if not isinstance(trusted_proxy_https_only, bool):
+        raise ValueError('Некорректный режим доверенного прокси')
+    missing_protocol = 'yes' if trusted_proxy_https_only else 'no'
     return '''
 worker_processes 1;
 error_log /dev/null crit;
@@ -58,6 +61,7 @@ http {
  default_type application/octet-stream;
  access_log off;
  map $http_x_forwarded_proto $forwarded_https { default no; https yes; }
+ map $http_x_forwarded_proto $trusted_protocol { default no; https yes; "" MISSING_PROTOCOL; }
  map $status $log_denied { default 0; 403 1; }
  log_format proxy_denied 'b2b_proxy_denied peer=$remote_addr forwarded_https=$forwarded_https';
  limit_req_zone $binary_remote_addr zone=logins:10m rate=10r/m;
@@ -74,7 +78,7 @@ http {
   absolute_redirect off;
   access_log /dev/stdout proxy_denied if=$log_denied;
   allow NETWORK; deny all;
-  if ($http_x_forwarded_proto != https) { return 403; }
+  if ($trusted_protocol != yes) { return 403; }
   location = / { return 302 /buyer/; }
   location = /buyer/login/ { limit_req zone=logins burst=5 nodelay; proxy_set_header Host $http_host;
     proxy_set_header X-Forwarded-Proto https; proxy_set_header X-Ingress-Path ""; proxy_pass http://127.0.0.1:8001; }
@@ -87,7 +91,7 @@ http {
   location / { return 404; }
  }
 }
-'''.replace('NETWORK', network)
+'''.replace('NETWORK', network).replace('MISSING_PROTOCOL', missing_protocol)
 
 
 def migrate(env):
@@ -126,7 +130,8 @@ def main():
         marker.write_text(restore_name)
         os.chmod(marker, 0o600)
         env = environment(options)
-    config = nginx_config(options.get('trusted_proxy_cidr', '127.0.0.1/32'))
+    config = nginx_config(options.get('trusted_proxy_cidr', '127.0.0.1/32'),
+                          options.get('trusted_proxy_https_only', False))
     Path('/tmp/b2b-nginx.conf').write_text(config)
     migrate(env)
     username, password = options.get('admin_username', ''), options.get('admin_password', '')

@@ -30,6 +30,31 @@ class StaffCatalogueTests(TestCase):
         self.product.refresh_from_db()
         self.assertEqual(self.product.category_id, self.category.pk)
 
+    def test_batch_category_requires_change_permission(self):
+        from django.contrib.auth.models import Permission
+        viewer = get_user_model().objects.create_user('viewer', password='test-password', is_staff=True)
+        viewer.user_permissions.add(Permission.objects.get(content_type__app_label='inventory', codename='view_product'))
+        self.client.force_login(viewer)
+        data = {'action': 'assign_category', '_selected_action': [str(self.product.pk)],
+                'category': str(self.category.pk), 'apply': '1'}
+        self.client.post(self.url, data)
+        self.product.refresh_from_db()
+        self.assertIsNone(self.product.category_id)
+
+    def test_revoke_link_requires_change_permission(self):
+        from django.contrib.auth.models import Permission
+        viewer = get_user_model().objects.create_user('tokenviewer', password='test-password', is_staff=True)
+        viewer.user_permissions.add(Permission.objects.get(content_type__app_label='inventory', codename='view_downloadtoken'))
+        profile = PriceProfile.objects.create(name='P')
+        org = Organisation.objects.create(name='O', profile=profile)
+        issue_token(org)
+        token = DownloadToken.objects.get(organisation=org)
+        self.client.force_login(viewer)
+        self.client.post(reverse('admin:inventory_downloadtoken_changelist'),
+                         {'action': 'revoke', '_selected_action': [str(token.pk)]})
+        token.refresh_from_db()
+        self.assertIsNone(token.revoked_at)
+
     def test_status_shows_partial_expiry_queue_and_latest_publication_only_to_authorized_staff(self):
         from datetime import timedelta
         from django.utils import timezone

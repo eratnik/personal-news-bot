@@ -85,7 +85,7 @@ class ProductAdmin(admin.ModelAdmin):
     actions = ['assign_category']
     inlines = [OEMInline, CompatibilityInline, AnalogInline, OfferInline]
 
-    @admin.action(description='Назначить выбранным товарам категорию')
+    @admin.action(permissions=['change'], description='Назначить выбранным товарам категорию')
     def assign_category(self, request, queryset):
         form = CategoryForm(request.POST if 'apply' in request.POST else None)
         if 'apply' in request.POST and form.is_valid():
@@ -706,7 +706,7 @@ class DownloadTokenAdmin(admin.ModelAdmin):
     actions = ['revoke']
     def has_add_permission(self, request): return False
     def has_delete_permission(self, request, obj=None): return False
-    @admin.action(description='Отозвать ссылки')
+    @admin.action(permissions=['change'], description='Отозвать ссылки')
     def revoke(self, request, queryset):
         from django.utils import timezone
         queryset.filter(revoked_at__isnull=True).update(revoked_at=timezone.now())

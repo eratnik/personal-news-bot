@@ -1,0 +1,12 @@
+{% extends "admin/base_site.html" %}
+{% block content %}
+<p>Результат отправки этих писем неизвестен. Проверьте у почтового сервера или получателя, что письмо не было доставлено: повтор может создать дубликат.</p>
+<table><thead><tr><th>Получатель</th><th>Организация</th><th>Выпуск</th><th>Время задания</th></tr></thead><tbody>
+{% for delivery in deliveries %}<tr><td>{{ delivery.recipient.email }}</td><td>{{ delivery.recipient.organisation }}</td><td>{{ delivery.publication_id }}</td><td>{{ delivery.scheduled_for }}</td></tr>{% endfor %}
+</tbody></table>
+<form method="post">{% csrf_token %}
+{% for delivery in deliveries %}<input type="hidden" name="{{ action_checkbox_name }}" value="{{ delivery.pk }}">{% endfor %}
+<input type="hidden" name="action" value="retry_reviewed">
+<button type="submit" name="confirm_review_retry" value="1">Проверено: повторить отправку</button>
+</form>
+{% endblock %}

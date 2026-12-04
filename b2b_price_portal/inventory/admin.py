@@ -733,16 +733,38 @@ class MailRecipientAdmin(admin.ModelAdmin):
 class DeliveryAdmin(admin.ModelAdmin):
     list_display = ('id', 'recipient', 'publication', 'scheduled_for', 'status', 'attempts', 'updated_at')
     readonly_fields = ('recipient', 'publication', 'scheduled_for', 'status', 'attempts', 'updated_at', 'error')
-    actions = ['retry_failed', 'mark_reviewed_as_sent']
+    actions = ['retry_failed', 'retry_reviewed', 'mark_reviewed_as_sent']
     def has_add_permission(self, request): return False
     def has_delete_permission(self, request, obj=None): return False
 
-    @admin.action(description='Повторить доставки с ошибкой соединения')
+    @admin.action(description='Повторить доставки с ошибкой соединения', permissions=['change'])
     def retry_failed(self, request, queryset):
         count = queryset.filter(status='failed').update(status='pending', attempts=0, error='')
         self.message_user(request, f'Поставлено на повтор: {count}', messages.SUCCESS)
 
-    @admin.action(description='После проверки отметить доставку как отправленную')
+    @admin.action(description='После проверки повторить неоднозначные доставки', permissions=['change'])
+    def retry_reviewed(self, request, queryset):
+        from django.db import transaction
+        if not self.has_change_permission(request):
+            raise PermissionDenied
+        if 'confirm_review_retry' not in request.POST:
+            deliveries = list(queryset.filter(status='review').select_related('recipient__organisation', 'publication'))
+            if not deliveries:
+                self.message_user(request, 'Выберите доставки, требующие проверки.', messages.WARNING)
+                return
+            return TemplateResponse(request, 'admin/inventory/confirm_delivery_retry.html', {
+                **self.admin_site.each_context(request), 'title': 'Повтор после проверки доставки',
+                'deliveries': deliveries, 'action_checkbox_name': ACTION_CHECKBOX_NAME, 'opts': self.model._meta})
+        count = 0
+        with transaction.atomic():
+            for delivery in queryset.select_for_update().filter(status='review'):
+                delivery.status, delivery.attempts, delivery.error = 'pending', 0, ''
+                delivery.save(update_fields=['status', 'attempts', 'error', 'updated_at'])
+                AuditEvent.objects.create(actor=request.user, event='delivery.review_retry', reference=str(delivery.pk))
+                count += 1
+        self.message_user(request, f'Поставлено на повтор после проверки: {count}', messages.SUCCESS)
+
+    @admin.action(description='После проверки отметить доставку как отправленную', permissions=['change'])
     def mark_reviewed_as_sent(self, request, queryset):
         count = queryset.filter(status='review').update(status='sent', error='Подтверждено сотрудником')
         self.message_user(request, f'Подтверждено отправок: {count}', messages.SUCCESS)

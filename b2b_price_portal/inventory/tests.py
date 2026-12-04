@@ -1209,6 +1209,25 @@ class DeliveryTests(TestCase):
         self.org = Organisation.objects.create(name='Покупатель', profile=self.profile)
         self.publication = publish_profile(self.profile.pk)
 
+    def test_staff_must_confirm_retry_for_ambiguous_delivery(self):
+        from django.utils import timezone
+        from .models import AuditEvent
+        recipient = MailRecipient.objects.create(organisation=self.org, email='buyer@example.test', mode='attachment')
+        delivery = Delivery.objects.create(recipient=recipient, publication=self.publication,
+                                           scheduled_for=timezone.now(), status='review', attempts=1)
+        user = get_user_model().objects.create_superuser('delivery-reviewer', password='test-password')
+        self.client.force_login(user)
+        url = reverse('admin:inventory_delivery_changelist')
+        action = {'action': 'retry_reviewed', '_selected_action': str(delivery.pk)}
+        response = self.client.post(url, action)
+        self.assertContains(response, 'повтор может создать дубликат')
+        delivery.refresh_from_db()
+        self.assertEqual(delivery.status, 'review')
+        self.assertEqual(self.client.post(url, {**action, 'confirm_review_retry': '1'}).status_code, 302)
+        delivery.refresh_from_db()
+        self.assertEqual((delivery.status, delivery.attempts), ('pending', 0))
+        self.assertTrue(AuditEvent.objects.filter(event='delivery.review_retry', actor=user, reference=str(delivery.pk)).exists())
+
     def test_skip_identical_republication_but_send_changed_price(self):
         from datetime import timedelta
         from django.utils import timezone

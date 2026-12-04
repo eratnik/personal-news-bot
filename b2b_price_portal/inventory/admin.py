@@ -759,15 +759,21 @@ class RegistrationAdmin(admin.ModelAdmin):
             raise PermissionDenied
         from django.db import transaction
         from django.utils import timezone
-        for item in queryset.select_related('user'):
-            if not item.user.buyer_organisations.filter(active=True).exists():
-                self.message_user(request, f'{item.user}: сначала привяжите организацию', messages.ERROR)
-                continue
+        for item_id in queryset.values_list('pk', flat=True):
             with transaction.atomic():
+                item = RegistrationRequest.objects.select_for_update().select_related('user').get(pk=item_id)
+                if item.reviewed_at is not None:
+                    self.message_user(request, f'{item.user}: заявка уже рассмотрена', messages.WARNING)
+                    continue
+                if not item.user.buyer_organisations.filter(active=True).exists():
+                    self.message_user(request, f'{item.user}: сначала привяжите организацию', messages.ERROR)
+                    continue
                 item.user.is_active = True
                 item.user.save(update_fields=['is_active'])
                 item.reviewed_at = timezone.now()
                 item.save(update_fields=['reviewed_at'])
+                AuditEvent.objects.create(actor=request.user, event='registration.approved', reference=str(item.pk),
+                                          details={'user_id': item.user_id})
 admin.site.site_header = 'B2B-портал — разработка'
 admin.site.site_title = 'B2B-портал'
 admin.site.index_template = 'admin/b2b_index.html'

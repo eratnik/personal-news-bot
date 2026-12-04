@@ -714,6 +714,31 @@ class PublicationOrderTests(TestCase):
 
 
 class RegistrationTests(TestCase):
+    def test_reviewed_registration_cannot_reactivate_a_disabled_buyer(self):
+        from .models import AuditEvent, RegistrationRequest
+        user = get_user_model().objects.create_user('requester', password='test-password', is_active=False)
+        profile = PriceProfile.objects.create(name='Профиль')
+        organisation = Organisation.objects.create(name='Покупатель', profile=profile)
+        organisation.users.add(user)
+        registration = RegistrationRequest.objects.create(user=user, organisation_name=organisation.name)
+        staff = get_user_model().objects.create_superuser('approver', password='test-password')
+        self.client.force_login(staff)
+        url = reverse('admin:inventory_registrationrequest_changelist')
+        action = {'action': 'approve', '_selected_action': str(registration.pk)}
+        self.assertEqual(self.client.post(url, action).status_code, 302)
+        user.refresh_from_db(); registration.refresh_from_db()
+        self.assertTrue(user.is_active)
+        reviewed_at = registration.reviewed_at
+        self.assertEqual(AuditEvent.objects.filter(event='registration.approved', actor=staff).count(), 1)
+        user.is_active = False
+        user.save(update_fields=['is_active'])
+        self.assertEqual(self.client.post(url, action).status_code, 302)
+        user.refresh_from_db(); registration.refresh_from_db()
+        self.assertFalse(user.is_active)
+        self.assertEqual(registration.reviewed_at, reviewed_at)
+        self.assertEqual(AuditEvent.objects.filter(event='registration.approved', actor=staff).count(), 1)
+        self.assertFalse(self.client.login(username='requester', password='test-password'))
+
     def test_registration_is_inactive_until_review(self):
         response = self.client.post(reverse('buyer_register'), {'username': 'newbuyer',
             'email': 'buyer@example.test', 'organisation_name': 'Компания',

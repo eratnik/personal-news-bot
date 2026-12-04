@@ -47,7 +47,8 @@ class ImapHandler(socketserver.StreamRequestHandler):
             elif upper.startswith(b'LOGIN'):
                 reply = tag + b' OK authenticated\r\n'
             elif upper.startswith(b'EXAMINE'):
-                reply = b'* FLAGS (\\Seen)\r\n* 1 EXISTS\r\n* OK [UIDVALIDITY 77] valid\r\n' + tag + b' OK [READ-ONLY] selected\r\n'
+                validity = str(getattr(self.server, 'uidvalidity', 77)).encode('ascii')
+                reply = b'* FLAGS (\\Seen)\r\n* 1 EXISTS\r\n* OK [UIDVALIDITY ' + validity + b'] valid\r\n' + tag + b' OK [READ-ONLY] selected\r\n'
             elif upper.startswith(b'UID SEARCH'):
                 reply = b'* SEARCH 1\r\n' + tag + b' OK search\r\n'
             elif upper.startswith(b'UID FETCH') and b'RFC822.SIZE' in upper:
@@ -311,6 +312,36 @@ class LocalMailProtocolTests(TransactionTestCase):
         self.assertEqual(len(rows), 2)
         self.assertEqual(rows[1][0], '00123')
         self.assertEqual(Decimal(str(rows[1][3])), publication.lines.get().price)
+
+    def test_verified_mail_template_auto_applies_later_price(self):
+        source = Source.objects.create(name='Поставщик', supplier='Тест')
+        product = Product.objects.create(code='001', manufacturer='A', article='001', name='Товар')
+        SourceMatch.objects.create(source=source, source_code='001', product=product)
+        template = SourceTemplate.objects.create(source=source, name='CSV', version=1, file_type='csv',
+            columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3},
+            expected_headers={'0': 'code', '1': 'name', '2': 'price', '3': 'stock'})
+        def message(price):
+            mail = EmailMessage(); mail['From'] = 'supplier@example.test'; mail['Subject'] = 'Price'
+            data = f'code;name;price;stock\n001;test;{price};2\n'.encode()
+            mail.add_attachment(data, maintype='text', subtype='csv', filename='price.csv')
+            return mail.as_bytes()
+        imap = self.server(ImapHandler); imap.message = message(100)
+        mailbox = Mailbox.objects.create(name='Входящая', host='localhost', port=imap.server_address[1],
+                    username='update@example.test', password_env='B2B_IMAP_TEST_PASSWORD')
+        MailFilter.objects.create(mailbox=mailbox, source=source, template=template, sender='supplier@example.test')
+        with patch.dict(os.environ, {'SSL_CERT_FILE': str(self.certfile), 'B2B_IMAP_TEST_PASSWORD': 'incoming-secret'}):
+            poll_mailbox(mailbox)
+            first = MailMessage.objects.get(mailbox=mailbox).import_run
+            self.assertEqual(first.status, 'review')
+            apply_snapshot(first.pk)
+            template.activated_fingerprint = first.template_fingerprint
+            template.save(update_fields=['activated_fingerprint'])
+            imap.uidvalidity = 78
+            imap.message = message(105)
+            poll_mailbox(mailbox)
+        updated = MailMessage.objects.get(mailbox=mailbox, uidvalidity='78')
+        self.assertEqual(updated.status, 'applied')
+        self.assertEqual(Offer.objects.get(source=source, source_code='001').price, Decimal('105'))
 
     @skipUnless(os.environ.get('B2B_ACCEPTANCE_XLS'), 'Передайте путь к частному XLS-образцу')
     def test_own_xls_received_by_imap_and_sent_as_published_xlsx(self):

@@ -127,3 +127,20 @@ class WorkspaceTests(TestCase):
         self.assertEqual(run.errors, [])
         self.assertEqual(len(run.rows), 2)
         self.assertEqual({row['variant'] for row in run.rows}, {'1', '2'})
+
+    def test_setup_maps_text_stock_and_rejects_conflicting_labels(self):
+        source = Source.objects.create(name='Прайс', supplier='Пример')
+        workbook = Workbook()
+        workbook.active.append(['Код', 'Название', 'Цена', 'Наличие'])
+        workbook.active.append(['A-1', 'Товар', 100, 'Есть'])
+        buffer = BytesIO()
+        workbook.save(buffer)
+        url = reverse('workspace_source_setup', args=[source.pk])
+        data = {'file': SimpleUploadedFile('price.xlsx', buffer.getvalue()), 'col_sku': 1, 'col_name': 2,
+                'col_price': 3, 'col_stock': 4, 'stock_available': 'есть', 'stock_unavailable': 'ЕСТЬ'}
+        self.assertContains(self.client.post(url, data), 'не должны повторяться')
+        self.assertEqual(SourceTemplate.objects.count(), 0)
+        data['file'] = SimpleUploadedFile('price.xlsx', buffer.getvalue())
+        data['stock_unavailable'] = 'нет'
+        self.assertEqual(self.client.post(url, data).status_code, 302)
+        self.assertEqual(ImportRun.objects.get().rows[0]['stock_status'], 'available')

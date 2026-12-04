@@ -171,6 +171,17 @@ def workspace_source_setup(request, source_id):
             currency = request.POST.get('currency', 'BYN').upper().strip()
             if currency not in ('BYN', 'RUB', 'USD', 'EUR'):
                 raise ValueError('Выберите валюту из списка')
+            stock_values = {}
+            for name, value in (('stock_available', 'available'), ('stock_unavailable', 0)):
+                for item in request.POST.get(name, '').split(','):
+                    key = item.strip().casefold()
+                    if not key:
+                        continue
+                    if len(key) > 100 or key in stock_values and stock_values[key] != value:
+                        raise ValueError('Проверьте значения наличия: они не должны повторяться в обоих списках')
+                    stock_values[key] = value
+            if len(stock_values) > 100:
+                raise ValueError('Слишком много значений наличия')
             header = next((row for number, row in reader(content, cfg) if number == header_row), [])
             indexes = set(columns.values()) | {variant[key] for variant in variants for key in ('price', 'stock')}
             expected = {str(index): str(header[index]).strip() for index in indexes
@@ -181,7 +192,7 @@ def workspace_source_setup(request, source_id):
                 template = SourceTemplate.objects.create(source=source, name='Мастер настройки', version=version,
                     file_type=file_type, sheet=sheet, first_row=first_row, header_row=header_row, columns=columns, price_variants=variants,
                     expected_headers=expected, encoding=cfg.encoding, delimiter=cfg.delimiter,
-                    currency=currency,
+                    currency=currency, stock_values=stock_values,
                     vat_included=request.POST.get('vat_included') == 'on',
                     default_manufacturer=request.POST.get('default_manufacturer', '').strip()[:200])
                 run, _ = stage_configured(source, template, content)

@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from email.message import EmailMessage
 from pathlib import Path
+from unittest import skipUnless
 from unittest.mock import patch
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -310,3 +311,56 @@ class LocalMailProtocolTests(TransactionTestCase):
         self.assertEqual(len(rows), 2)
         self.assertEqual(rows[1][0], '00123')
         self.assertEqual(Decimal(str(rows[1][3])), publication.lines.get().price)
+
+    @skipUnless(os.environ.get('B2B_ACCEPTANCE_XLS'), 'Передайте путь к частному XLS-образцу')
+    def test_own_xls_received_by_imap_and_sent_as_published_xlsx(self):
+        from email import message_from_bytes, policy
+        from io import BytesIO
+        from openpyxl import load_workbook
+        source = Source.objects.create(name='Собственный прайс', supplier='Тест', trusted_auto_create=True,
+                                       auto_create_without_manufacturer=True)
+        template = SourceTemplate.objects.create(source=source, name='XLS', version=1, file_type='xls',
+            sheet=0, first_row=6, header_row=3, category_header_rows=True,
+            columns={'sku': 0, 'name': 5, 'price': 14, 'stock': 15, 'rrp': 13},
+            expected_headers={'3:0': 'артикул', '3:5': 'номенклатура',
+                              '3:14': 'цены поставщика (без ндс)', '5:15': 'остаток'},
+            manufacturer_keywords=['ATLANT', 'BOSCH', 'BEKO', 'HANSA', 'GEFEST', 'АТЛАНТ', 'ГЕФЕСТ'])
+        message = EmailMessage(); message['From'] = 'supplier@example.test'; message['Subject'] = 'Price'
+        message.add_attachment(Path(os.environ['B2B_ACCEPTANCE_XLS']).read_bytes(),
+                               maintype='application', subtype='vnd.ms-excel', filename='price.xls')
+        imap = self.server(ImapHandler); imap.message = message.as_bytes()
+        mailbox = Mailbox.objects.create(name='Входящая', host='localhost', port=imap.server_address[1],
+                    username='update@example.test', password_env='B2B_IMAP_TEST_PASSWORD')
+        MailFilter.objects.create(mailbox=mailbox, source=source, template=template, sender='supplier@example.test')
+        with patch.dict(os.environ, {'SSL_CERT_FILE': str(self.certfile), 'B2B_IMAP_TEST_PASSWORD': 'incoming-secret'}):
+            poll_mailbox(mailbox)
+        received = MailMessage.objects.get(mailbox=mailbox)
+        self.assertEqual(received.status, 'review')
+        self.assertEqual(received.import_run.errors, [])
+        apply_snapshot(received.import_run_id)
+        self.assertEqual(SourceMatch.objects.filter(source=source).count(), len(received.import_run.rows))
+        profile = PriceProfile.objects.create(name='Сводный', markup=Decimal('.15'))
+        publication = publish_profile(profile.pk)
+        self.assertGreater(publication.lines.count(), 0)
+        organisation = Organisation.objects.create(name='Покупатель', profile=profile)
+        recipient = MailRecipient.objects.create(organisation=organisation, email='buyer@example.test', mode='attachment')
+        delivery, _ = queue_delivery(recipient, publication, django_timezone.now())
+        smtp = self.server(AuthenticatedTlsSmtpHandler); smtp.authenticated = False
+        with patch.dict(os.environ, {'SSL_CERT_FILE': str(self.certfile), 'B2B_SMTP_HOST': 'localhost',
+                'B2B_SMTP_PORT': str(smtp.server_address[1]), 'B2B_SMTP_FROM': 'sales@example.test',
+                'B2B_SMTP_USER': 'sales@example.test', 'B2B_SMTP_PASSWORD': 'synthetic-password',
+                'B2B_SMTP_SECURITY': 'ssl'}, clear=False):
+            deliver(delivery.pk)
+        delivery.refresh_from_db()
+        self.assertEqual(delivery.status, 'sent')
+        self.assertEqual(len(smtp.received), 1)
+        sent = message_from_bytes(smtp.received[0], policy=policy.default)
+        attachment = next(sent.iter_attachments()).get_payload(decode=True)
+        workbook = load_workbook(BytesIO(attachment), read_only=True, data_only=True)
+        try:
+            rows = list(workbook.active.values)
+        finally:
+            workbook.close()
+        self.assertEqual(len(rows) - 1, publication.lines.count())
+        self.assertTrue(any('BODY.PEEK' in command for command in imap.commands))
+        self.assertFalse(any('STORE' in command or 'EXPUNGE' in command for command in imap.commands))

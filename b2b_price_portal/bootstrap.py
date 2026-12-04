@@ -163,7 +163,7 @@ def main():
     processes = []
     try:
         for site, app, port in [('staff', 'portal.ingress_wsgi:application', '8000'),
-                                ('public', 'portal.wsgi:application', '8001')]:
+                                ('public', 'portal.ingress_wsgi:application', '8001')]:
             child_env = dict(env, B2B_SITE=site)
             processes.append(subprocess.Popen(['gunicorn', '--bind', '127.0.0.1:' + port, '--workers', '1',
                                                '--threads', '4', '--timeout', '120', app], cwd=ROOT, env=child_env))

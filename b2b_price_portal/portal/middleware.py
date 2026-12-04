@@ -3,10 +3,11 @@ from django.middleware.csrf import CsrfViewMiddleware
 
 class IngressCsrfViewMiddleware(CsrfViewMiddleware):
     def _check_referer(self, request):
-        # HA Supervisor ingress can strip both browser provenance headers. The
-        # session-bound CSRF token is still required; an Origin, if present,
-        # is checked by Django before this method is reached.
-        if request.META.get('b2b.trusted_ingress') is True and not request.META.get('HTTP_REFERER'):
+        # Trusted HA/HTTPS proxy chains may remove both provenance headers.
+        # A session-bound CSRF token is still mandatory; Django checks any
+        # supplied Origin before reaching this method and validates a Referer
+        # whenever one is supplied. The flag is set only by the loopback WSGI.
+        if request.META.get('b2b.trusted_proxy') is True and not request.META.get('HTTP_REFERER'):
             return
         return super()._check_referer(request)
 

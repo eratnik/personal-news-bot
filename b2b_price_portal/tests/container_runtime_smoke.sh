@@ -89,6 +89,7 @@ c=http.client.HTTPConnection(target,8098,timeout=2); c.request("GET","/static/ad
 c=http.client.HTTPConnection(target,8098,timeout=2); c.request("GET","/buyer/login/",headers={"Host":"portal.example.test"}); r=c.getresponse(); assert r.status == 200; r.read(); c.close()
 c=http.client.HTTPConnection(target,8098,timeout=2); c.request("GET","/buyer/login/",headers={"Host":"192.168.1.90:8098"}); r=c.getresponse(); assert r.status == 200; r.read(); c.close()
 c=http.client.HTTPConnection(target,8098,timeout=2); c.request("GET","/buyer/login/",headers={"Host":"portal.example.test","X-Forwarded-Proto":"http"}); assert c.getresponse().status == 403'
+docker run --rm --network "$network" --ip 172.30.32.2 --entrypoint python "$image" /app/tests/proxy_csrf_probe.py
 docker run --rm --network "$network" --ip 172.30.32.3 --entrypoint python "$image" -c \
   'import http.client; c=http.client.HTTPConnection("172.30.32.10",8098,timeout=5); c.request("GET","/",headers={"Host":"portal.example.test"}); assert c.getresponse().status == 403'
 printf '%s\n' 'Container startup, ingress, queue recovery, offline backup restore and published data passed.'

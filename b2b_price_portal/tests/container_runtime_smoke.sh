@@ -84,9 +84,9 @@ for i in range(60):
  except OSError: pass
  time.sleep(2)
 assert ok, "trusted proxy without protocol header was not accepted"
-c=http.client.HTTPConnection(target,8098,timeout=2); c.request("GET","/",headers={"Host":"portal.example.test"}); r=c.getresponse(); assert r.status == 302 and "/login/" in r.getheader("Location"); r.read(); c.close()
+c=http.client.HTTPConnection(target,8098,timeout=2); c.request("GET","/",headers={"Host":"portal.example.test"}); r=c.getresponse(); assert r.status == 200 and "Вход" in r.read().decode(); c.close()
 c=http.client.HTTPConnection(target,8098,timeout=2); c.request("GET","/static/admin/css/base.css",headers={"Host":"portal.example.test"}); r=c.getresponse(); assert r.status == 200; r.read(); c.close()
-c=http.client.HTTPConnection(target,8098,timeout=2); c.request("GET","/buyer/login/",headers={"Host":"portal.example.test"}); r=c.getresponse(); assert r.status == 404; r.read(); c.close()
+c=http.client.HTTPConnection(target,8098,timeout=2); c.request("GET","/buyer/login/",headers={"Host":"portal.example.test"}); r=c.getresponse(); assert r.status == 200; r.read(); c.close()
 c=http.client.HTTPConnection(target,8098,timeout=2); c.request("GET","/buyer/login/",headers={"Host":"portal.example.test","X-Forwarded-Proto":"http"}); assert c.getresponse().status == 403'
 docker run --rm --network "$network" --ip 172.30.32.3 --entrypoint python "$image" -c \
   'import http.client; c=http.client.HTTPConnection("172.30.32.10",8098,timeout=5); c.request("GET","/",headers={"Host":"portal.example.test"}); assert c.getresponse().status == 403'

@@ -29,6 +29,9 @@ class BootstrapTests(unittest.TestCase):
         self.assertIn('https yes; "" no;', config)
         self.assertIn('https yes; "" yes;', bootstrap.nginx_config('192.168.1.1/32', True))
         self.assertIn('proxy_pass http://127.0.0.1:8000;', bootstrap.nginx_config('192.168.1.1/32', True, True))
+        shared = bootstrap.nginx_config('192.168.1.1/32', True, True)
+        self.assertIn('proxy_pass http://127.0.0.1:8001;', shared)
+        self.assertNotIn('location ^~ /buyer/ { return 404; }', shared)
         with self.assertRaises(ValueError):
             bootstrap.nginx_config('192.168.1.1/32', 'true')
 

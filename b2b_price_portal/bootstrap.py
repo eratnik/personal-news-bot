@@ -21,6 +21,7 @@ def environment(options):
     env = os.environ.copy()
     env['B2B_PRODUCTION'] = '1'
     env['B2B_DB_PATH'] = str(DATA / 'portal.sqlite3')
+    env['B2B_PRIMARY_ADMIN_USERNAME'] = options.get('admin_username', '')
     for key in ('public_url', 'ha_url'):
         value = options.get(key, '')
         parsed = urlsplit(value)
@@ -62,9 +63,6 @@ def nginx_config(proxy_network, trusted_proxy_https_only=False, staff_web_enable
   location / { return 404; }
 '''
     buyer_locations = '''
-  location ^~ /buyer/ { return 404; }
-  location ^~ /price/ { return 404; }
-''' if staff_web_enabled else '''
   location = /buyer/login/ { limit_req zone=logins burst=5 nodelay; proxy_set_header Host $http_host;
     proxy_set_header X-Forwarded-Proto https; proxy_set_header X-Ingress-Path ""; proxy_pass http://127.0.0.1:8001; }
   location = /buyer/register/ { limit_req zone=logins burst=5 nodelay; proxy_set_header Host $http_host;

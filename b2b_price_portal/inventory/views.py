@@ -18,6 +18,17 @@ from .sales import place_order
 
 @never_cache
 @xframe_options_sameorigin
+def staff_entry(request):
+    from django.contrib import admin
+    if request.META.get('b2b.trusted_ingress') is True or (request.user.is_authenticated and request.user.is_staff):
+        return admin.site.admin_view(staff_workspace)(request)
+    if request.user.is_authenticated:
+        return redirect('buyer_index')
+    return render(request, 'inventory/entry.html')
+
+
+@never_cache
+@xframe_options_sameorigin
 def staff_workspace(request, section='sources'):
     """Staff landing pages; underlying administration keeps its own permission checks."""
     from django.db.models import Count, Max, Q, Subquery, OuterRef

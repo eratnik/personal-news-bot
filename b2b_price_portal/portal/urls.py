@@ -4,7 +4,7 @@ from django.contrib.auth import views as auth_views
 from inventory import views
 
 urlpatterns = [
-    path('', admin.site.admin_view(views.staff_workspace), name='staff_workspace'),
+    path('', views.staff_entry, name='staff_workspace'),
     path('workspace/<str:section>/', admin.site.admin_view(views.staff_workspace), name='staff_workspace_section'),
     path('workspace/source/<int:source_id>/fetch/', admin.site.admin_view(views.workspace_fetch_source), name='workspace_fetch_source'),
     path('technical/', admin.site.admin_view(admin.site.index), name='staff_technical'),

@@ -1,5 +1,10 @@
 from django import forms
 from django.contrib import admin, messages
+from django.contrib.auth import get_user_model
+from django.contrib.auth.admin import UserAdmin, GroupAdmin
+from django.contrib.auth.models import Group
+from django.conf import settings
+import os
 from django.contrib.admin.helpers import ACTION_CHECKBOX_NAME
 from django.core.exceptions import PermissionDenied
 from django.http import HttpResponse
@@ -11,6 +16,36 @@ from .import_service import MAX_BYTES, apply_snapshot, check_url, reviewed_rows,
 from .models import AuditEvent, Category, CompatibleModel, CustomerOrder, CustomerOrderLine, Delivery, DownloadToken, ExchangeRate, ImportRowExclusion, ImportRun, Mailbox, MailFilter, MailJob, MailMessage, MailRecipient, MaintenanceJob, OEMCode, Offer, Organisation, PriceOverride, PriceProfile, ProfileSourcePriority, PriceRule, Product, ProductAnalog, Publication, PublicationDiagnostic, PublicationJob, PublicationLine, RegistrationRequest, Source, SourceCategoryMap, SourceJob, SourceMatch, SourceTemplate
 from .delivery import issue_token, publication_xlsx, queue_delivery
 from .sales import prepare_profile, publish_draft
+
+
+def is_primary_admin(request):
+    primary = os.environ.get('B2B_PRIMARY_ADMIN_USERNAME', '')
+    return bool(request.user.is_active and request.user.is_superuser and
+                (request.user.get_username() == primary if settings.PRODUCTION else (not primary or request.user.get_username() == primary)))
+
+
+class PrimaryAdminOnly:
+    def has_module_permission(self, request): return is_primary_admin(request)
+    def has_view_permission(self, request, obj=None): return is_primary_admin(request)
+    def has_add_permission(self, request): return is_primary_admin(request)
+    def has_change_permission(self, request, obj=None): return is_primary_admin(request)
+    def has_delete_permission(self, request, obj=None): return is_primary_admin(request)
+
+
+class PortalUserAdmin(PrimaryAdminOnly, UserAdmin):
+    def get_readonly_fields(self, request, obj=None):
+        fields = super().get_readonly_fields(request, obj)
+        return (*fields, 'is_superuser') if obj and obj.pk != request.user.pk else fields
+
+
+class PortalGroupAdmin(PrimaryAdminOnly, GroupAdmin):
+    pass
+
+
+admin.site.unregister(get_user_model())
+admin.site.unregister(Group)
+admin.site.register(get_user_model(), PortalUserAdmin)
+admin.site.register(Group, PortalGroupAdmin)
 
 
 def import_change_summary(run, limit=50):
@@ -803,7 +838,7 @@ class RegistrationAdmin(admin.ModelAdmin):
 
     @admin.action(description='Одобрить пользователей, привязанных к организации')
     def approve(self, request, queryset):
-        if not request.user.has_perm('auth.change_user'):
+        if not is_primary_admin(request):
             raise PermissionDenied
         from django.db import transaction
         from django.utils import timezone

@@ -199,7 +199,7 @@ def cart_view(request, org_id):
                      (replacements[line.product_id].quantity is None and not replacements[line.product_id].allow_unquantified_order) or
                      replacements[line.product_id].pack_size <= 0 or
                      Decimal(quantity) % replacements[line.product_id].pack_size) for line, quantity in items):
-                error = 'Некоторые товары недоступны или их количество уменьшилось; удалите их из корзины'
+                error = 'Некоторые товары недоступны, их количество уменьшилось или изменилась кратность; измените количество либо удалите недоступные товары'
             else:
                 cart = {'publication': latest.pk, 'key': uuid.uuid4().hex,
                         'items': {str(replacements[line.product_id].pk): quantity for line, quantity in items}}

@@ -502,6 +502,28 @@ class PublicationOrderTests(TestCase):
         self.assertEqual(Decimal(displayed), Decimal('.5'))
         self.assertEqual(self.client.post(cart_url, {'update_quantity': line.pk, 'quantity': displayed}).status_code, 302)
 
+    def test_cart_shows_new_pack_size_and_allows_quantity_correction(self):
+        old = publish_profile(self.profile.pk)
+        old_line = old.lines.get()
+        user = get_user_model().objects.create_user('pack-buyer', password='test-password')
+        self.org.users.add(user)
+        self.client.force_login(user)
+        self.client.post(reverse('buyer_add', args=[self.org.pk, old_line.pk]), {'quantity': '2'})
+        self.offer.pack_size = Decimal('3')
+        self.offer.quantity = Decimal('6')
+        self.offer.save()
+        latest = publish_profile(self.profile.pk)
+        url = reverse('buyer_cart', args=[self.org.pk])
+        page = self.client.post(url, {'accept_changes': '1'})
+        self.assertContains(page, 'новая кратность 3')
+        self.assertContains(page, 'измените количество')
+        self.assertEqual(self.client.post(url, {'update_quantity': old_line.pk, 'quantity': '3'}).status_code, 302)
+        self.assertEqual(self.client.post(url, {'accept_changes': '1'}).status_code, 302)
+        self.assertEqual(self.client.post(url, {'address': 'Адрес', 'contact': 'Контакт'}).status_code, 302)
+        order = CustomerOrder.objects.get(organisation=self.org)
+        self.assertEqual(order.publication, latest)
+        self.assertEqual(order.lines.get().quantity, Decimal('3'))
+
     def test_publication_order_and_idempotency(self):
         publication = publish_profile(self.profile.pk)
         line = publication.lines.get()

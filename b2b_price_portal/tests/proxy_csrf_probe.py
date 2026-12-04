@@ -1,10 +1,14 @@
 """Exercise session-bound CSRF through the disposable trusted proxy."""
 import http.client
 import re
+import time
 from urllib.parse import urlencode
 
 
 def request(method, path, body=None, headers=None):
+    # nginx deliberately throttles login endpoints to ten requests/minute.
+    # This probe makes multiple consecutive checks from one synthetic IP.
+    time.sleep(6.1)
     connection = http.client.HTTPConnection('172.30.32.10', 8098, timeout=10)
     values = {'Host': '192.168.1.90:8098'}
     values.update(headers or {})
@@ -25,8 +29,11 @@ for path in ('/login/', '/buyer/login/'):
     def post(csrf, headers=None):
         return request('POST', path, urlencode({'csrfmiddlewaretoken': csrf, 'username': '', 'password': ''}),
                        {**common, **(headers or {})})[0]
-    assert post('a' * 32) == 403, 'Invalid CSRF token accepted'
-    assert post(token, {'Origin': 'https://attacker.example'}) == 403, 'Untrusted origin accepted'
-    assert post(token, {'Referer': 'https://attacker.example/'}) == 403, 'Untrusted referer accepted'
-    assert post(token) == 200, 'Valid session token rejected without provenance headers'
+    for label, csrf, extra, expected in (
+            ('invalid token', 'a' * 32, {}, 403),
+            ('untrusted origin', token, {'Origin': 'https://attacker.example'}, 403),
+            ('untrusted referer', token, {'Referer': 'https://attacker.example/'}, 403),
+            ('valid session token', token, {}, 200)):
+        result = post(csrf, extra)
+        assert result == expected, (path, label, result, expected)
 print('Staff and buyer proxy CSRF protections passed.')

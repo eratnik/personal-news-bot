@@ -11,7 +11,7 @@ from django.http import HttpResponse
 from django.shortcuts import get_object_or_404, redirect
 from django.template.response import TemplateResponse
 from django.urls import path, reverse
-from django.utils.html import format_html
+from django.utils.html import format_html, format_html_join
 from .import_service import MAX_BYTES, apply_snapshot, check_url, reviewed_rows, stage_configured, stage_xls, template_configuration
 from .models import AuditEvent, Category, CompatibleModel, CustomerOrder, CustomerOrderLine, Delivery, DownloadToken, ExchangeRate, ImportRowExclusion, ImportRun, Mailbox, MailFilter, MailJob, MailMessage, MailRecipient, MaintenanceJob, OEMCode, Offer, Organisation, PriceOverride, PriceProfile, ProfileSourcePriority, PriceRule, Product, ProductAnalog, Publication, PublicationDiagnostic, PublicationJob, PublicationLine, RegistrationRequest, Source, SourceCategoryMap, SourceJob, SourceMatch, SourceTemplate
 from .delivery import issue_token, publication_xlsx, queue_delivery
@@ -327,8 +327,8 @@ class SourceAdmin(admin.ModelAdmin):
 class ImportRunAdmin(admin.ModelAdmin):
     list_display = ('id', 'source', 'created_at', 'status', 'applied_at')
     readonly_fields = ('source', 'created_at', 'content_hash', 'template_version', 'template',
-                       'template_fingerprint', 'template_config', 'auto_safe_structure', 'preview_rows', 'errors', 'excluded_rows', 'status', 'applied_at')
-    exclude = ('original', 'rows')
+                       'template_fingerprint', 'template_config', 'auto_safe_structure', 'preview_rows', 'error_summary', 'excluded_rows', 'status', 'applied_at')
+    exclude = ('original', 'rows', 'errors')
     actions = ['activate_template', 'exclude_error_row', 'review_unmatched', 'confirm_suggested', 'apply_selected', 'apply_after_threshold_review']
 
     def has_add_permission(self, request): return False
@@ -339,7 +339,21 @@ class ImportRunAdmin(admin.ModelAdmin):
 
     @admin.display(description='Первые 50 строк')
     def preview_rows(self, obj):
-        return str(obj.rows[:50])
+        rows = format_html_join('', '<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>',
+            ((row.get('source_row', '—'), row.get('sku', '—'), row.get('name', '—'),
+              row.get('manufacturer', '') or '—', row.get('article', '') or '—',
+              row.get('purchase_price', '—'), row.get('stock') if row.get('stock') is not None else '—',
+              row.get('source_category', '') or '—') for row in obj.rows[:50]))
+        return format_html('<div style="overflow-x:auto"><table><thead><tr><th>Строка</th><th>Код</th><th>Наименование</th><th>Производитель</th><th>Артикул</th><th>Цена</th><th>Остаток</th><th>Категория в прайсе</th></tr></thead><tbody>{}</tbody></table></div><p>Показано до 50 строк. <a href="{}">Проверить и применить загрузку</a> · <a href="{}">Все загрузки</a></p>',
+            rows, reverse('workspace_import_apply', args=[obj.pk]), reverse('admin:inventory_importrun_changelist'))
+
+    @admin.display(description='Ошибки проверки')
+    def error_summary(self, obj):
+        if not obj.errors:
+            return 'Ошибок нет'
+        items = format_html_join('', '<li>Строка {}: {}</li>',
+                                 ((error.get('row') or '—', error.get('error', 'Ошибка')) for error in obj.errors[:50]))
+        return format_html('<p>Всего ошибок: {}. Показано до 50.</p><ul>{}</ul>', len(obj.errors), items)
 
     @admin.display(description='Исключённые строки')
     def excluded_rows(self, obj):

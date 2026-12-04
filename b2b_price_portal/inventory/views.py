@@ -283,6 +283,29 @@ def workspace_source_setup(request, source_id):
                   'known_manufacturers': '\n'.join(known_manufacturers)})
 
 
+@never_cache
+@xframe_options_sameorigin
+def workspace_import_apply(request, run_id):
+    from django.contrib import messages
+    from .import_service import apply_snapshot, reviewed_rows
+    from .models import ImportRun
+    if not (request.user.has_perm('inventory.view_importrun') and request.user.has_perm('inventory.change_offer')):
+        raise PermissionDenied
+    run = get_object_or_404(ImportRun.objects.select_related('source'), pk=run_id)
+    rows, unresolved, excluded = reviewed_rows(run)
+    error = ''
+    if request.method == 'POST':
+        try:
+            apply_snapshot(run.pk, actor=request.user, allow_excluded=True)
+        except ValueError as exc:
+            error = str(exc)
+        else:
+            messages.success(request, f'Прайс «{run.source.name}» применён.')
+            return redirect('staff_workspace')
+    return render(request, 'inventory/import_apply.html', {'run': run, 'row_count': len(rows),
+                  'error_count': len(unresolved), 'excluded_count': len(excluded), 'error': error})
+
+
 class RegistrationForm(UserCreationForm):
     organisation_name = forms.CharField(label='Организация', max_length=200)
     email = forms.EmailField(label='Электронная почта')

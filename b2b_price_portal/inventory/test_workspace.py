@@ -6,7 +6,7 @@ from unittest.mock import patch
 from io import BytesIO
 from openpyxl import Workbook
 from django.core.files.uploadedfile import SimpleUploadedFile
-from .models import Source, SourceTemplate, ImportRun, AuditEvent
+from .models import Source, SourceTemplate, ImportRun, AuditEvent, Offer, Product
 
 
 class WorkspaceTests(TestCase):
@@ -213,3 +213,39 @@ class WorkspaceTests(TestCase):
         user = get_user_model().objects.create_user('restricted', password='synthetic-password', is_staff=True)
         self.client.force_login(user)
         self.assertEqual(self.client.post(url, data).status_code, 403)
+
+    def test_import_preview_is_readable_and_escapes_supplier_text(self):
+        source = Source.objects.create(name='Прайс', supplier='Пример')
+        run = ImportRun.objects.create(source=source, content_hash='x' * 64, original=b'example',
+            rows=[{'source_row': 2, 'sku': '001', 'name': '<script>supplier</script>',
+                   'purchase_price': '12', 'stock': '3'}],
+            errors=[{'row': 2, 'error': '<img src=x>'}], status='error')
+        response = self.client.get(reverse('admin:inventory_importrun_change', args=[run.pk]))
+        self.assertContains(response, 'Наименование')
+        self.assertContains(response, '&lt;script&gt;supplier&lt;/script&gt;')
+        self.assertContains(response, '&lt;img src=x&gt;')
+        self.assertNotContains(response, '<script>supplier</script>')
+
+    def test_apply_page_requires_confirmation_and_preserves_import_checks(self):
+        from .import_service import stage_configured
+        source = Source.objects.create(name='Прайс', supplier='Пример', trusted_auto_create=True,
+                                       auto_create_without_manufacturer=True)
+        template = SourceTemplate.objects.create(source=source, name='CSV', version=1, file_type='csv',
+            columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3})
+        run, _ = stage_configured(source, template, b'code;name;price;stock\n001;Item;100;2\n')
+        url = reverse('workspace_import_apply', args=[run.pk])
+        self.assertContains(self.client.get(url), 'Применить проверенный прайс')
+        self.assertFalse(Offer.objects.exists())
+        self.assertEqual(self.client.post(url).status_code, 302)
+        self.assertEqual(Offer.objects.count(), 1)
+        self.assertEqual(Product.objects.count(), 1)
+        self.assertContains(self.client.get(url), 'уже применена')
+
+        bad, _ = stage_configured(source, template, b'code;name;price;stock\n002;Item;invalid;2\n')
+        bad_url = reverse('workspace_import_apply', args=[bad.pk])
+        self.assertContains(self.client.get(bad_url), 'Сначала разберите ошибки')
+        self.assertEqual(self.client.post(bad_url).status_code, 200)
+        self.assertEqual(Offer.objects.count(), 1)
+        user = get_user_model().objects.create_user('restricted', password='synthetic-password', is_staff=True)
+        self.client.force_login(user)
+        self.assertEqual(self.client.post(url).status_code, 403)

@@ -10,6 +10,7 @@ urlpatterns = [
     path('workspace/source/trust/', admin.site.admin_view(views.workspace_source_trust), name='workspace_source_trust'),
     path('workspace/source/<int:source_id>/fetch/', admin.site.admin_view(views.workspace_fetch_source), name='workspace_fetch_source'),
     path('workspace/source/<int:source_id>/setup/', admin.site.admin_view(views.workspace_source_setup), name='workspace_source_setup'),
+    path('workspace/import/<int:run_id>/apply/', admin.site.admin_view(views.workspace_import_apply), name='workspace_import_apply'),
     path('technical/', admin.site.admin_view(admin.site.index), name='staff_technical'),
     path('price/<str:token>/', views.token_download, name='token_download'),
     path('buyer/', views.buyer_index, name='buyer_index'),

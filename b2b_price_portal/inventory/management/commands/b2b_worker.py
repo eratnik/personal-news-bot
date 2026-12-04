@@ -6,7 +6,7 @@ from django.core.management.base import BaseCommand
 from django.db import close_old_connections, transaction
 from django.utils import timezone
 from inventory.delivery import deliver, queue_delivery
-from inventory.import_service import apply_snapshot, can_auto_apply, check_url
+from inventory.import_service import StaleSnapshotError, apply_snapshot, can_auto_apply, check_url
 from inventory.incoming_mail import poll_mailbox
 from inventory.models import Delivery, Mailbox, MailJob, MailRecipient, MaintenanceJob, PriceProfile, PublicationJob, Source, SourceJob
 from inventory.sales import publish_profile
@@ -58,6 +58,8 @@ def tick(now=None):
                 apply_snapshot(run.pk)
             if run.status == 'error':
                 raise ValueError('Импорт требует проверки')
+        except StaleSnapshotError:
+            SourceJob.objects.filter(pk=job.pk).update(status='failed', error='Источник вернул старую версию прайса; нужна проверка')
         except Exception:
             SourceJob.objects.filter(pk=job.pk).update(status='pending' if job.attempts < 3 else 'failed',
                                                        error='Загрузка требует проверки')

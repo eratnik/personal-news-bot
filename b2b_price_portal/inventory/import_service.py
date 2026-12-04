@@ -14,6 +14,10 @@ from .normalize import parse_configured, validate_headers
 from .fetch import download_https
 
 MAX_BYTES = 10 * 1024 * 1024
+
+
+class StaleSnapshotError(ValueError):
+    """The URL points to a previously superseded full snapshot."""
 TEMPLATE_VERSION = 1
 
 
@@ -113,9 +117,10 @@ def check_url(source):
     content = download_https(source.url, source.allowed_hosts)
     run, created = stage_configured(source, source.url_template, content)
     if not created and run.status == 'applied' and not run.is_delta:
-        # A previous applied version only remains current if no newer version was applied.
-        if not ImportRun.objects.filter(source=source, status='applied', applied_at__gt=run.applied_at).exists():
-            Source.objects.filter(pk=source.pk).update(last_successful_url_check=timezone.now())
+        # A returned older snapshot cannot confirm the current catalog's freshness.
+        if ImportRun.objects.filter(source=source, status='applied', applied_at__gt=run.applied_at).exists():
+            raise StaleSnapshotError('Источник вернул ранее применённый прайс вместо более нового; требуется проверка')
+        Source.objects.filter(pk=source.pk).update(last_successful_url_check=timezone.now())
     return run, created
 
 

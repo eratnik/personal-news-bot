@@ -348,6 +348,18 @@ class ImportSnapshotTests(TestCase):
         check_url(self.source)
         self.source.refresh_from_db()
         self.assertIsNotNone(self.source.last_successful_url_check)
+        old_content = download.return_value
+        download.return_value = old_content.replace(b'100;2', b'110;2')
+        newer, _ = check_url(self.source)
+        apply_snapshot(newer.pk, override_thresholds=True)
+        self.source.refresh_from_db()
+        self.assertIsNone(self.source.last_successful_url_check)
+        download.return_value = old_content
+        with self.assertRaisesRegex(ValueError, 'ранее применённый прайс'):
+            check_url(self.source)
+        self.source.refresh_from_db()
+        self.assertIsNone(self.source.last_successful_url_check)
+        self.assertEqual(Offer.objects.get(source=self.source, source_code='001').price, Decimal('110'))
 
     @patch('inventory.import_service.download_https')
     def test_repeated_delta_url_does_not_refresh_other_stale_offers(self, download):
@@ -670,6 +682,19 @@ class RegistrationTests(TestCase):
 
 
 class WorkerRecoveryTests(TestCase):
+    def test_worker_records_old_snapshot_for_review_without_retries(self):
+        from django.utils import timezone
+        from inventory.import_service import StaleSnapshotError
+        from inventory.management.commands.b2b_worker import tick
+        now = timezone.now()
+        source = Source.objects.create(name='Поставщик', supplier='S')
+        job = SourceJob.objects.create(source=source, scheduled_for=now)
+        with patch('inventory.management.commands.b2b_worker.check_url', side_effect=StaleSnapshotError('old')):
+            tick(now)
+        job.refresh_from_db()
+        self.assertEqual((job.status, job.attempts), ('failed', 1))
+        self.assertIn('старую версию', job.error)
+
     def test_worker_skips_disabled_settings_and_does_not_run_future_jobs(self):
         from datetime import timedelta
         from django.utils import timezone

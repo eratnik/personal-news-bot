@@ -81,6 +81,11 @@ class CategoryForm(forms.Form):
     category = forms.ModelChoiceField(label='Категория', queryset=Category.objects.all())
 
 
+class ManufacturerForm(forms.Form):
+    manufacturer = forms.CharField(label='Производитель', max_length=200, strip=True)
+    only_missing = forms.BooleanField(label='Заполнять только пустого производителя', required=False, initial=True)
+
+
 class ExcludeImportRowForm(forms.Form):
     row_number = forms.IntegerField(label='Номер строки исходного файла', min_value=1)
     reason = forms.CharField(label='Причина исключения', max_length=500, strip=True)
@@ -118,7 +123,7 @@ class ProductAdmin(admin.ModelAdmin):
     list_display = ('code', 'name', 'manufacturer', 'article', 'category')
     search_fields = ('code', 'name', 'article', 'manufacturer')
     list_filter = ('category', 'manufacturer')
-    actions = ['assign_category']
+    actions = ['assign_category', 'assign_manufacturer']
     inlines = [OEMInline, CompatibilityInline, AnalogInline, OfferInline]
 
     @admin.action(permissions=['change'], description='Назначить выбранным товарам категорию')
@@ -132,6 +137,45 @@ class ProductAdmin(admin.ModelAdmin):
             return None
         return TemplateResponse(request, 'admin/inventory/assign_category.html', {
             **self.admin_site.each_context(request), 'title': 'Назначить категорию',
+            'form': form, 'products': queryset, 'action_checkbox_name': ACTION_CHECKBOX_NAME,
+            'opts': self.model._meta,
+        })
+
+    @admin.action(permissions=['change'], description='Назначить выбранным товарам производителя')
+    def assign_manufacturer(self, request, queryset):
+        from django.db import transaction
+        form = ManufacturerForm(request.POST if 'apply' in request.POST else None)
+        if 'apply' in request.POST and form.is_valid():
+            manufacturer = form.cleaned_data['manufacturer']
+            normalized = manufacturer.casefold()
+            try:
+                with transaction.atomic():
+                    targets = list(queryset.select_for_update())
+                    if form.cleaned_data['only_missing']:
+                        targets = [product for product in targets if not product.manufacturer.strip()]
+                    target_ids = {product.pk for product in targets}
+                    seen = set()
+                    for product in targets:
+                        article = product.article_norm
+                        if article and article in seen:
+                            raise ValueError('У выбранных товаров есть одинаковый артикул. Разберите совпадение перед назначением.')
+                        if article:
+                            seen.add(article)
+                    for product_id, article in Product.objects.filter(manufacturer_norm=normalized).exclude(article_norm='').values_list('pk', 'article_norm').iterator():
+                        if product_id not in target_ids and article in seen:
+                            raise ValueError('У этого производителя уже есть товар с таким артикулом. Разберите совпадение перед назначением.')
+                    for product in targets:
+                        product.manufacturer = manufacturer
+                        product.manufacturer_norm = normalized
+                    Product.objects.bulk_update(targets, ['manufacturer', 'manufacturer_norm'], batch_size=500)
+                    AuditEvent.objects.create(actor=request.user, event='catalog.manufacturer_assigned',
+                        details={'manufacturer': manufacturer, 'count': len(targets), 'only_missing': form.cleaned_data['only_missing']})
+                self.message_user(request, f'Производитель назначен: {len(targets)}', messages.SUCCESS)
+                return None
+            except ValueError as exc:
+                form.add_error(None, str(exc))
+        return TemplateResponse(request, 'admin/inventory/assign_manufacturer.html', {
+            **self.admin_site.each_context(request), 'title': 'Назначить производителя',
             'form': form, 'products': queryset, 'action_checkbox_name': ACTION_CHECKBOX_NAME,
             'opts': self.model._meta,
         })

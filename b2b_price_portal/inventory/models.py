@@ -29,8 +29,8 @@ class Category(models.Model):
 
 class Product(models.Model):
     code = models.CharField('Внутренний код', max_length=100, unique=True)
-    manufacturer = models.CharField('Производитель', max_length=200)
-    article = models.CharField('Артикул производителя', max_length=200)
+    manufacturer = models.CharField('Производитель', max_length=200, blank=True)
+    article = models.CharField('Артикул производителя', max_length=200, blank=True)
     name = models.CharField('Наименование', max_length=500)
     category = models.ForeignKey(Category, verbose_name='Категория', null=True, blank=True,
                                  on_delete=models.PROTECT)
@@ -44,7 +44,8 @@ class Product(models.Model):
     class Meta:
         verbose_name = 'Товар'
         verbose_name_plural = 'Товары'
-        constraints = [models.UniqueConstraint(fields=['manufacturer', 'article'], name='product_brand_article_unique')]
+        constraints = [models.UniqueConstraint(fields=['manufacturer', 'article'], name='product_brand_article_unique',
+                       condition=~models.Q(manufacturer='') & ~models.Q(article=''))]
 
     def __str__(self): return f'{self.code} — {self.name}'
 
@@ -106,6 +107,8 @@ class Source(models.Model):
     price_purpose = models.CharField('Назначение цены', max_length=12, default='cost',
                                      choices=[('cost', 'Себестоимость'), ('sale', 'Готовая отпускная цена')])
     trusted_auto_create = models.BooleanField('Создавать новые карточки из доверенного источника', default=False)
+    auto_create_without_manufacturer = models.BooleanField('Создавать карточки без производителя', default=False,
+        help_text='Только для доверенного источника. Без производителя автоматическое сопоставление с другими прайсами невозможно; возможны дубликаты.')
     retention_days = models.PositiveIntegerField('Хранить старые загрузки, дней', null=True, blank=True)
     own_xls_auto_enabled = models.BooleanField('Автоприменение проверенного собственного XLS', default=False)
 
@@ -202,6 +205,7 @@ class SourceTemplate(models.Model):
     vat_rate = models.DecimalField('Ставка НДС, доля', max_digits=6, decimal_places=4, null=True, blank=True)
     units_per_price = models.DecimalField('Единиц в цене', max_digits=12, decimal_places=3, default=1)
     default_manufacturer = models.CharField('Производитель по умолчанию', max_length=200, blank=True)
+    manufacturer_keywords = models.JSONField('Производители для поиска в названии', default=list, blank=True)
     mode = models.CharField('Режим', max_length=8, choices=[('full', 'Полный снимок'), ('delta', 'Дельта')], default='full')
     delete_values = models.JSONField('Значения операции удаления', default=list, blank=True)
     price_variants = models.JSONField('Варианты цен', default=list, blank=True,

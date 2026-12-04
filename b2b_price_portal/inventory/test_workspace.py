@@ -178,6 +178,27 @@ class WorkspaceTests(TestCase):
         self.assertTrue(run.auto_safe_structure)
         self.assertEqual(run.template.expected_headers['2:3'], 'Остаток')
 
+    def test_setup_supports_composite_key_and_separate_price_headers(self):
+        source = Source.objects.create(name='Прайс', supplier='Пример')
+        workbook = Workbook()
+        workbook.active.append(['Код', 'Название', '', '', 'Артикул'])
+        workbook.active.append(['', '', 'Цена', 'Остаток', ''])
+        workbook.active.append(['A', 'Товар 1', 100, 4, 'A-1'])
+        workbook.active.append(['A', 'Товар 2', 120, 3, 'A-2'])
+        buffer = BytesIO()
+        workbook.save(buffer)
+        response = self.client.post(reverse('workspace_source_setup', args=[source.pk]),
+            {'file': SimpleUploadedFile('price.xlsx', buffer.getvalue()), 'col_sku': 1, 'col_name': 2,
+             'col_price': 3, 'col_stock': 4, 'col_article': 5, 'source_key_use_article': 'on',
+             'header_row': 1, 'price_header_row': 2, 'stock_header_row': 2, 'first_row': 3})
+        self.assertEqual(response.status_code, 302)
+        run = ImportRun.objects.get()
+        self.assertTrue(run.auto_safe_structure)
+        self.assertEqual(run.errors, [])
+        self.assertEqual(run.template.source_key_columns, [0, 4])
+        self.assertEqual(len(run.rows), 2)
+        self.assertNotEqual(run.rows[0]['sku'], run.rows[1]['sku'])
+
     def test_bulk_trust_requires_confirmation_and_records_action(self):
         a = Source.objects.create(name='Первый', supplier='Фирма')
         b = Source.objects.create(name='Второй', supplier='Фирма')

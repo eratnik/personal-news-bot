@@ -81,7 +81,15 @@ class WorkspaceSourceForm(forms.Form):
     url = forms.URLField(label='Ссылка на файл', required=False, max_length=2048,
         help_text='Необязательно: для файла по ссылке укажите HTTPS-адрес. Почту можно настроить отдельно.')
     trusted = forms.BooleanField(label='Доверенный источник для создания товаров', required=False,
-        help_text='После проверки и применения загрузки отсутствующие товары могут создаваться в вашей базе.')
+        help_text='После проверки и применения загрузки отсутствующие товары с производителем и артикулом могут создаваться в базе.')
+    allow_unknown = forms.BooleanField(label='Разрешить создавать карточки без производителя', required=False,
+        help_text='Для доверенного источника: такие карточки не сопоставляются автоматически с другими прайсами, возможны дубликаты.')
+
+    def clean(self):
+        data = super().clean()
+        if data.get('allow_unknown') and not data.get('trusted'):
+            self.add_error('allow_unknown', 'Сначала отметьте источник как доверенный.')
+        return data
 
     def clean_url(self):
         from urllib.parse import urlsplit
@@ -102,7 +110,8 @@ def workspace_source_create(request):
         data = form.cleaned_data
         host = urlsplit(data['url']).hostname if data['url'] else None
         source = Source.objects.create(name=data['name'], supplier=data['supplier'], url=data['url'],
-                      allowed_hosts=[host] if host else [], trusted_auto_create=data['trusted'])
+                      allowed_hosts=[host] if host else [], trusted_auto_create=data['trusted'],
+                      auto_create_without_manufacturer=data['allow_unknown'])
         if request.user.has_perm('inventory.change_source') and request.user.has_perm('inventory.add_sourcetemplate') and request.user.has_perm('inventory.add_importrun'):
             return redirect('workspace_source_setup', source_id=source.pk)
         return redirect('staff_workspace')
@@ -171,7 +180,8 @@ def workspace_source_setup(request, source_id):
             first_row = int(request.POST.get('first_row', '2'))
             header_row = int(request.POST.get('header_row', '1'))
             stock_header_row = int(request.POST.get('stock_header_row') or header_row)
-            if not 0 <= sheet < 20 or not all(1 <= row <= 50000 for row in (first_row, header_row, stock_header_row)):
+            price_header_row = int(request.POST.get('price_header_row') or header_row)
+            if not 0 <= sheet < 20 or not all(1 <= row <= 50000 for row in (first_row, header_row, stock_header_row, price_header_row)):
                 raise ValueError('Проверьте номера листа и строк')
             content = file.read()
             cfg = TableConfig(sheet=sheet, first_row=1, encoding=request.POST.get('encoding', 'utf-8-sig'),
@@ -196,6 +206,11 @@ def workspace_source_setup(request, source_id):
                 raise ValueError('Для обязательных полей выберите разные колонки')
             if ('price2' in columns) != ('stock2' in columns):
                 raise ValueError('Для второй цены выберите и цену, и соответствующее наличие')
+            source_key_columns = []
+            if request.POST.get('source_key_use_article') == 'on':
+                if 'article' not in columns or columns['article'] == columns['sku']:
+                    raise ValueError('Для составного кода выберите отдельную колонку артикула производителя')
+                source_key_columns = [columns['sku'], columns['article']]
             variants = []
             if 'price2' in columns:
                 if len({columns['price'], columns['stock'], columns['price2'], columns['stock2']}) != 4:
@@ -216,13 +231,25 @@ def workspace_source_setup(request, source_id):
                     stock_values[key] = value
             if len(stock_values) > 100:
                 raise ValueError('Слишком много значений наличия')
-            headers = {number: row for number, row in islice(reader(content, cfg), max(header_row, stock_header_row))
-                       if number in {header_row, stock_header_row}}
+            keywords = {}
+            for value in request.POST.get('manufacturer_keywords', '').splitlines():
+                value = value.strip()
+                if not value:
+                    continue
+                if len(value) > 200:
+                    raise ValueError('Название производителя не должно превышать 200 символов')
+                keywords.setdefault(value.casefold(), value)
+            if len(keywords) > 100:
+                raise ValueError('Можно указать не более 100 производителей')
+            header_numbers = {header_row, stock_header_row, price_header_row}
+            headers = {number: row for number, row in islice(reader(content, cfg), max(header_numbers))
+                       if number in header_numbers}
             indexes = set(columns.values()) | {variant[key] for variant in variants for key in ('price', 'stock')}
             stock_indexes = {columns['stock']} | {variant['stock'] for variant in variants}
+            price_indexes = {columns['price']} | {variant['price'] for variant in variants}
             expected = {}
             for index in indexes:
-                row_number = stock_header_row if index in stock_indexes else header_row
+                row_number = stock_header_row if index in stock_indexes else price_header_row if index in price_indexes else header_row
                 row = headers.get(row_number, [])
                 if index < len(row) and isinstance(row[index], str) and row[index].strip():
                     expected[f'{row_number}:{index}'] = row[index].strip()
@@ -231,10 +258,12 @@ def workspace_source_setup(request, source_id):
                            .order_by('-version').values_list('version', flat=True).first() or 0) + 1
                 template = SourceTemplate.objects.create(source=source, name='Мастер настройки', version=version,
                     file_type=file_type, sheet=sheet, first_row=first_row, header_row=header_row, columns=columns, price_variants=variants,
+                    source_key_columns=source_key_columns,
                     expected_headers=expected, encoding=cfg.encoding, delimiter=cfg.delimiter,
                     currency=currency, stock_values=stock_values,
                     vat_included=request.POST.get('vat_included') == 'on',
                     category_header_rows=request.POST.get('category_header_rows') == 'on',
+                    manufacturer_keywords=list(keywords.values()),
                     default_manufacturer=request.POST.get('default_manufacturer', '').strip()[:200])
                 run, _ = stage_configured(source, template, content)
                 if source.url and not source.url_template_id and run.status == 'review':
@@ -245,7 +274,13 @@ def workspace_source_setup(request, source_id):
             error = str(exc) or 'Не удалось прочитать файл'
             if is_preview:
                 return JsonResponse({'error': error}, status=400)
-    return render(request, 'inventory/source_setup.html', {'source': source, 'labels': labels, 'error': error})
+    known_manufacturers = []
+    if request.user.has_perm('inventory.view_product'):
+        from .models import Product
+        known_manufacturers = list(Product.objects.exclude(manufacturer='').order_by('manufacturer')
+                                   .values_list('manufacturer', flat=True).distinct()[:100])
+    return render(request, 'inventory/source_setup.html', {'source': source, 'labels': labels, 'error': error,
+                  'known_manufacturers': '\n'.join(known_manufacturers)})
 
 
 class RegistrationForm(UserCreationForm):

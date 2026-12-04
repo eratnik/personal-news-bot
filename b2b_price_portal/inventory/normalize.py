@@ -138,6 +138,12 @@ def parse_configured(data, template, *, allow_empty_variant=False):
             all_errors.append({'row': None, 'error': 'Нет товарных строк'})
         return all_rows, all_errors
     columns = template.columns
+    keywords = template.manufacturer_keywords
+    if (not isinstance(keywords, list) or len(keywords) > 100 or
+            any(not isinstance(value, str) or not value.strip() or len(value) > 200 for value in keywords)):
+        raise ValueError('Некорректный список производителей для поиска в названии')
+    keyword_patterns = [(value.strip(), re.compile(r'(?<!\w)' + re.escape(value.strip()) + r'(?!\w)', re.IGNORECASE))
+                        for value in keywords]
     required = ('sku', 'name', 'price', 'stock')
     if any(not isinstance(columns.get(key), int) or columns[key] < 0 for key in required):
         raise ValueError('Настройте обязательные колонки')
@@ -236,6 +242,10 @@ def parse_configured(data, template, *, allow_empty_variant=False):
                     raise ValueError(f'{name}: ожидается текст, числовой идентификатор не принимается')
                 return value.strip()
             manufacturer = text_column('manufacturer', template.default_manufacturer)
+            if not manufacturer and keyword_patterns:
+                hits = {brand.casefold(): brand for brand, pattern in keyword_patterns if pattern.search(name)}
+                if len(hits) == 1:
+                    manufacturer = next(iter(hits.values()))
             article = text_column('article', original_sku)
             gtin = text_column('gtin')
             category = text_column('category', current_category)

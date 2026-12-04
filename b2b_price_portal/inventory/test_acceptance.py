@@ -15,6 +15,23 @@ from .models import Mailbox, MailFilter, MailMessage, Offer, Product, Source, So
 
 @skipUnless(os.environ.get('B2B_ACCEPTANCE_XLS'), 'Передайте путь к частному XLS-образцу в B2B_ACCEPTANCE_XLS')
 class ThreeSourceAcceptance(TestCase):
+    def test_trusted_own_workbook_creates_cards_without_manufacturer(self):
+        content = Path(os.environ['B2B_ACCEPTANCE_XLS']).read_bytes()
+        source = Source.objects.create(name='Собственный прайс', supplier='Тест', trusted_auto_create=True,
+                                       auto_create_without_manufacturer=True)
+        template = SourceTemplate.objects.create(source=source, name='XLS', version=1, file_type='xls',
+            sheet=0, first_row=6, header_row=3, category_header_rows=True,
+            columns={'sku': 0, 'name': 5, 'price': 14, 'stock': 15, 'rrp': 13},
+            expected_headers={'3:0': 'артикул', '3:5': 'номенклатура',
+                              '3:14': 'цены поставщика (без ндс)', '5:15': 'остаток'})
+        run, _ = stage_configured(source, template, content)
+        self.assertTrue(run.auto_safe_structure)
+        self.assertFalse(run.errors)
+        self.assertGreater(len(run.rows), 0)
+        apply_snapshot(run.pk)
+        self.assertEqual(SourceMatch.objects.filter(source=source).count(), len(run.rows))
+        self.assertEqual(Product.objects.filter(manufacturer='').count(), len(run.rows))
+
     def test_xlsx_https_csv_and_mail_xls_join_and_gtin_conflicts(self):
         path = Path(os.environ['B2B_ACCEPTANCE_XLS'])
         parsed, errors, _ = parse_xls(path)
@@ -69,6 +86,26 @@ class ThreeSourceAcceptance(TestCase):
 
 @skipUnless(os.environ.get('B2B_SUPPLIER_SAMPLE_XLSX'), 'Передайте путь к частному примеру XLSX')
 class SupplierWorkbookAcceptance(TestCase):
+    def test_setup_wizard_accepts_supplier_composite_key(self):
+        from django.contrib.auth import get_user_model
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from django.urls import reverse
+        from .models import ImportRun
+        source = Source.objects.create(name='Образец', supplier='Тест')
+        user = get_user_model().objects.create_superuser('wizard', 'test@example.test', 'synthetic-password')
+        self.client.force_login(user)
+        content = Path(os.environ['B2B_SUPPLIER_SAMPLE_XLSX']).read_bytes()
+        response = self.client.post(reverse('workspace_source_setup', args=[source.pk]), {
+            'file': SimpleUploadedFile('sample.xlsx', content), 'sheet': 1, 'first_row': 4,
+            'header_row': 1, 'price_header_row': 3, 'stock_header_row': 3,
+            'col_sku': 1, 'col_name': 2, 'col_price': 3, 'col_stock': 5,
+            'col_article': 8, 'source_key_use_article': 'on', 'category_header_rows': 'on'})
+        self.assertEqual(response.status_code, 302)
+        run = ImportRun.objects.get(source=source)
+        self.assertTrue(run.auto_safe_structure)
+        self.assertGreater(len(run.rows), 9000)
+        self.assertEqual(len(run.errors), 1)
+
     def test_isolated_review_import_publication_and_customer_export(self):
         from django.contrib.auth import get_user_model
         from django.urls import reverse

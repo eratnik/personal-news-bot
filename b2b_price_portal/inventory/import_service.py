@@ -70,6 +70,8 @@ def template_configuration(template):
         config['category_header_rows'] = True
     if template.source_key_columns:
         config['source_key_columns'] = template.source_key_columns
+    if template.manufacturer_keywords:
+        config['manufacturer_keywords'] = template.manufacturer_keywords
     if config['vat_rate'] is not None:
         config['vat_rate'] = format(Decimal(str(config['vat_rate'])).normalize(), 'f')
     config['units_per_price'] = format(Decimal(str(config['units_per_price'])).normalize(), 'f')
@@ -174,14 +176,18 @@ def apply_snapshot(run_id, actor=None, *, override_thresholds=False, allow_exclu
             product = possible[0] if len(possible) == 1 else None
             if len(possible) > 1:
                 raise ValueError(f"Неоднозначные производитель и артикул, строка {row['source_row']}")
-        if product is None and run.source.trusted_auto_create and row.get('manufacturer') and row.get('article'):
+        if (product is None and run.source.trusted_auto_create and
+                (row.get('manufacturer') and row.get('article') or run.source.auto_create_without_manufacturer)):
             if row.get('gtin') and products_by_gtin.get(row['gtin']):
                 raise ValueError(f"Конфликт GTIN, строка {row['source_row']}")
-            product = Product.objects.create(code='AUTO-' + uuid.uuid4().hex, manufacturer=row['manufacturer'],
-                       article=row['article'], name=row['name'], gtin=row.get('gtin', ''))
+            manufacturer = row.get('manufacturer', '')
+            article = row.get('article', '') if manufacturer or row.get('article_explicit') else ''
+            product = Product.objects.create(code='AUTO-' + uuid.uuid4().hex, manufacturer=manufacturer,
+                       article=article, name=row['name'], gtin=row.get('gtin', ''))
             SourceMatch.objects.create(source=run.source, source_code=row['sku'], product=product)
             matches[row['sku']] = product
-            products_by_pair.setdefault((product.manufacturer_norm, product.article_norm), []).append(product)
+            if product.manufacturer_norm and product.article_norm:
+                products_by_pair.setdefault((product.manufacturer_norm, product.article_norm), []).append(product)
             if product.gtin:
                 products_by_gtin.setdefault(product.gtin, set()).add(product.pk)
         if product is not None and row.get('gtin') and product.gtin and row['gtin'] != product.gtin:

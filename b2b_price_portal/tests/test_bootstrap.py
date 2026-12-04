@@ -31,6 +31,9 @@ class BootstrapTests(unittest.TestCase):
         self.assertIn('proxy_pass http://127.0.0.1:8000;', bootstrap.nginx_config('192.168.1.1/32', True, True))
         shared = bootstrap.nginx_config('192.168.1.1/32', True, True)
         self.assertIn('proxy_pass http://127.0.0.1:8001;', shared)
+        shared = bootstrap.nginx_config('192.168.1.1/32', True, True, 'https://portal.example.test')
+        self.assertIn('proxy_set_header Host portal.example.test;', shared)
+        self.assertNotIn('proxy_set_header Host $http_host;', shared)
         self.assertNotIn('location ^~ /buyer/ { return 404; }', shared)
         with self.assertRaises(ValueError):
             bootstrap.nginx_config('192.168.1.1/32', 'true')

@@ -47,8 +47,14 @@ def environment(options):
     return env
 
 
-def nginx_config(proxy_network, trusted_proxy_https_only=False, staff_web_enabled=False):
+def nginx_config(proxy_network, trusted_proxy_https_only=False, staff_web_enabled=False, public_url='https://localhost'):
     network = str(ipaddress.ip_network(proxy_network, strict=False))
+    public = urlsplit(public_url)
+    if public.scheme != 'https' or not public.hostname or public.username or public.password or public.path not in ('', '/') or public.query or public.fragment:
+        raise ValueError('Некорректный публичный адрес')
+    public_host = public.netloc
+    if not re.fullmatch(r'[A-Za-z0-9.\-]+(?::[0-9]{1,5})?', public_host):
+        raise ValueError('Некорректное имя публичного хоста')
     if not isinstance(trusted_proxy_https_only, bool) or not isinstance(staff_web_enabled, bool):
         raise ValueError('Некорректный режим доверенного прокси')
     missing_protocol = 'yes' if trusted_proxy_https_only else 'no'
@@ -104,7 +110,7 @@ http {
   BUYER_LOCATIONS
  }
 }
-'''.replace('NETWORK', network).replace('MISSING_PROTOCOL', missing_protocol).replace('STAFF_LOCATIONS', staff_locations).replace('BUYER_LOCATIONS', buyer_locations)
+'''.replace('NETWORK', network).replace('MISSING_PROTOCOL', missing_protocol).replace('STAFF_LOCATIONS', staff_locations.replace('$http_host', public_host)).replace('BUYER_LOCATIONS', buyer_locations.replace('$http_host', public_host))
 
 
 def migrate(env):
@@ -145,7 +151,7 @@ def main():
         env = environment(options)
     config = nginx_config(options.get('trusted_proxy_cidr', '127.0.0.1/32'),
                           options.get('trusted_proxy_https_only', False),
-                          options.get('staff_web_enabled', False))
+                          options.get('staff_web_enabled', False), options.get('public_url', ''))
     Path('/tmp/b2b-nginx.conf').write_text(config)
     migrate(env)
     username, password = options.get('admin_username', ''), options.get('admin_password', '')

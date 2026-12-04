@@ -7,6 +7,7 @@ urlpatterns = [
     path('', views.staff_entry, name='staff_workspace'),
     path('workspace/<str:section>/', admin.site.admin_view(views.staff_workspace), name='staff_workspace_section'),
     path('workspace/source/new/', admin.site.admin_view(views.workspace_source_create), name='workspace_source_create'),
+    path('workspace/source/trust/', admin.site.admin_view(views.workspace_source_trust), name='workspace_source_trust'),
     path('workspace/source/<int:source_id>/fetch/', admin.site.admin_view(views.workspace_fetch_source), name='workspace_fetch_source'),
     path('workspace/source/<int:source_id>/setup/', admin.site.admin_view(views.workspace_source_setup), name='workspace_source_setup'),
     path('technical/', admin.site.admin_view(admin.site.index), name='staff_technical'),

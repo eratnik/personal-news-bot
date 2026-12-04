@@ -109,6 +109,39 @@ def workspace_source_create(request):
     return render(request, 'inventory/source_create.html', {'form': form})
 
 
+def workspace_source_trust(request):
+    from django.contrib import messages
+    from django.db import transaction
+    from .models import Source
+    if not request.user.has_perm('inventory.change_source'):
+        raise PermissionDenied
+    sources = Source.objects.order_by('name', 'pk')
+    error, selected, mode = '', [], ''
+    if request.method == 'POST':
+        mode = request.POST.get('mode', '')
+        raw_ids = request.POST.getlist('source')
+        try:
+            if mode not in ('enable', 'disable') or not raw_ids or len(raw_ids) > 500:
+                raise ValueError('Выберите действие и от 1 до 500 источников.')
+            ids = {int(value) for value in raw_ids}
+            if any(value < 1 or value > 9223372036854775807 for value in ids):
+                raise ValueError('Некорректный источник.')
+            selected = list(sources.filter(pk__in=ids))
+            if len(selected) != len(ids):
+                raise ValueError('Один из источников больше не существует.')
+            if request.POST.get('confirmed') == 'yes':
+                with transaction.atomic():
+                    changed = Source.objects.filter(pk__in=ids).update(trusted_auto_create=(mode == 'enable'))
+                    AuditEvent.objects.create(actor=request.user, event='source.trust_changed',
+                        details={'source_ids': sorted(ids), 'trusted': mode == 'enable'})
+                messages.success(request, f'Настройка доверия изменена для источников: {changed}.')
+                return redirect('staff_workspace')
+            return render(request, 'inventory/source_trust.html', {'selected': selected, 'mode': mode, 'confirm': True})
+        except (ValueError, TypeError) as exc:
+            error = str(exc)
+    return render(request, 'inventory/source_trust.html', {'sources': sources, 'error': error})
+
+
 def workspace_source_setup(request, source_id):
     from itertools import islice
     from django.db import transaction

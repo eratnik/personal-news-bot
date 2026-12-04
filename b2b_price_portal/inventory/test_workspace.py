@@ -6,7 +6,7 @@ from unittest.mock import patch
 from io import BytesIO
 from openpyxl import Workbook
 from django.core.files.uploadedfile import SimpleUploadedFile
-from .models import Source, SourceTemplate, ImportRun
+from .models import Source, SourceTemplate, ImportRun, AuditEvent
 
 
 class WorkspaceTests(TestCase):
@@ -177,3 +177,18 @@ class WorkspaceTests(TestCase):
         self.assertEqual(run.errors, [])
         self.assertTrue(run.auto_safe_structure)
         self.assertEqual(run.template.expected_headers['2:3'], 'Остаток')
+
+    def test_bulk_trust_requires_confirmation_and_records_action(self):
+        a = Source.objects.create(name='Первый', supplier='Фирма')
+        b = Source.objects.create(name='Второй', supplier='Фирма')
+        url = reverse('workspace_source_trust')
+        data = {'source': [a.pk, b.pk], 'mode': 'enable'}
+        self.assertContains(self.client.post(url, data), 'Подтвердить изменение')
+        self.assertEqual(Source.objects.filter(trusted_auto_create=True).count(), 0)
+        data['confirmed'] = 'yes'
+        self.assertEqual(self.client.post(url, data).status_code, 302)
+        self.assertEqual(Source.objects.filter(trusted_auto_create=True).count(), 2)
+        self.assertEqual(AuditEvent.objects.get(event='source.trust_changed').details['source_ids'], [a.pk, b.pk])
+        user = get_user_model().objects.create_user('restricted', password='synthetic-password', is_staff=True)
+        self.client.force_login(user)
+        self.assertEqual(self.client.post(url, data).status_code, 403)

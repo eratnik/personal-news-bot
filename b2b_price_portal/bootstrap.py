@@ -30,6 +30,7 @@ def environment(options):
     for key in ('smtp_host', 'smtp_port', 'smtp_password', 'smtp_from'):
         env['B2B_' + key.upper()] = str(options.get(key, ''))
     env['B2B_SMTP_USER'] = options.get('smtp_username', '')
+    env['B2B_SMTP_SECURITY'] = options.get('smtp_security', 'starttls')
     env['B2B_IMAP_PASSWORD'] = options.get('imap_password', '')
     for entry in options.get('imap_secrets', []):
         name = entry.get('name', '')

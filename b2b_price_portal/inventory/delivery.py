@@ -113,11 +113,18 @@ def deliver(delivery_id):
             link_body()
         else:
             raise ValueError('Неизвестный режим доставки')
-        smtp = smtplib.SMTP(host, port, timeout=20)
+        security = os.environ.get('B2B_SMTP_SECURITY', 'starttls')
+        if security == 'ssl':
+            smtp = smtplib.SMTP_SSL(host, port, timeout=20, context=ssl.create_default_context())
+        elif security == 'starttls':
+            smtp = smtplib.SMTP(host, port, timeout=20)
+        else:
+            raise ValueError('Неизвестный тип защиты SMTP')
         try:
             smtp.ehlo()
-            smtp.starttls(context=ssl.create_default_context())
-            smtp.ehlo()
+            if security == 'starttls':
+                smtp.starttls(context=ssl.create_default_context())
+                smtp.ehlo()
             if os.environ.get('B2B_SMTP_USER'):
                 smtp.login(os.environ['B2B_SMTP_USER'], os.environ['B2B_SMTP_PASSWORD'])
         except Exception:

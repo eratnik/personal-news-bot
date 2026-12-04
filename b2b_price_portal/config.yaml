@@ -1,6 +1,6 @@
 name: "B2B Price Portal"
 description: "Каталог, прайсы и заказы B2B — экспериментальная сборка"
-version: "0.1.0-alpha.2"
+version: "0.1.0-alpha.3"
 slug: b2b_price_portal
 arch:
   - amd64
@@ -27,6 +27,7 @@ options:
   imap_secrets: []
   smtp_host: ""
   smtp_port: 587
+  smtp_security: starttls
   smtp_username: ""
   smtp_password: ""
   smtp_from: ""
@@ -43,6 +44,7 @@ schema:
       password: password
   smtp_host: str
   smtp_port: port
+  smtp_security: list(starttls|ssl)
   smtp_username: str
   smtp_password: password
   smtp_from: str

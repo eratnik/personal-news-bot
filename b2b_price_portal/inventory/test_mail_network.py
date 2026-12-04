@@ -92,6 +92,12 @@ class SmtpHandler(socketserver.StreamRequestHandler):
             self.wfile.flush()
 
 
+class ImplicitTlsSmtpHandler(SmtpHandler):
+    def setup(self):
+        self.request = self.server.context.wrap_socket(self.request, server_side=True)
+        super().setup()
+
+
 class LocalMailProtocolTests(TransactionTestCase):
     @classmethod
     def setUpClass(cls):
@@ -182,3 +188,21 @@ class LocalMailProtocolTests(TransactionTestCase):
         delivery.refresh_from_db()
         self.assertEqual(delivery.status, 'review')
         self.assertEqual(len(smtp.received), 1)
+
+    def test_smtp_implicit_tls_delivers_attachment(self):
+        source = Source.objects.create(name='S', supplier='S')
+        product = Product.objects.create(code='001', manufacturer='A', article='001', name='Товар')
+        Offer.objects.create(source=source, product=product, source_code='001', price=100, quantity=2)
+        profile = PriceProfile.objects.create(name='P')
+        org = Organisation.objects.create(name='O', profile=profile)
+        recipient = MailRecipient.objects.create(organisation=org, email='buyer@example.test', mode='attachment')
+        delivery, _ = queue_delivery(recipient, publish_profile(profile.pk), django_timezone.now())
+        smtp = self.server(ImplicitTlsSmtpHandler)
+        with patch.dict(os.environ, {'SSL_CERT_FILE': str(self.certfile), 'B2B_SMTP_HOST': 'localhost',
+                                    'B2B_SMTP_PORT': str(smtp.server_address[1]), 'B2B_SMTP_FROM': 'from@example.test',
+                                    'B2B_SMTP_SECURITY': 'ssl'}, clear=False):
+            deliver(delivery.pk)
+        delivery.refresh_from_db()
+        self.assertEqual(delivery.status, 'sent')
+        self.assertEqual(len(smtp.received), 1)
+        self.assertIn(b'filename="price.xlsx"', smtp.received[0])

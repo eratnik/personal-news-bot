@@ -106,7 +106,7 @@ def token_download(request, token):
 
 def checked_cart_quantity(raw, line):
     try:
-        amount = Decimal(raw)
+        amount = Decimal(raw.strip().replace(',', '.') if isinstance(raw, str) else raw)
         if (not amount.is_finite() or amount <= 0 or amount > Decimal('999999999999999.999') or
                 (line.quantity is not None and amount > line.quantity) or
                 (line.quantity is None and not line.allow_unquantified_order) or

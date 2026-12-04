@@ -502,6 +502,22 @@ class PublicationOrderTests(TestCase):
         self.assertEqual(Decimal(displayed), Decimal('.5'))
         self.assertEqual(self.client.post(cart_url, {'update_quantity': line.pk, 'quantity': displayed}).status_code, 302)
 
+    def test_fractional_quantity_with_comma_is_preserved_in_order(self):
+        self.offer.pack_size = Decimal('.5')
+        self.offer.save()
+        line = publish_profile(self.profile.pk).lines.get()
+        user = get_user_model().objects.create_user('comma-buyer', password='test-password')
+        self.org.users.add(user)
+        self.client.force_login(user)
+        self.assertEqual(self.client.post(reverse('buyer_add', args=[self.org.pk, line.pk]),
+                                         {'quantity': '0,5'}).status_code, 302)
+        cart_url = reverse('buyer_cart', args=[self.org.pk])
+        self.assertEqual(self.client.post(cart_url, {'update_quantity': line.pk, 'quantity': '1,5'}).status_code, 302)
+        self.assertEqual(self.client.post(cart_url, {'address': 'Адрес', 'contact': 'Контакт'}).status_code, 302)
+        order = CustomerOrder.objects.get(organisation=self.org)
+        self.assertEqual(order.lines.get().quantity, Decimal('1.5'))
+        self.assertEqual(order.total, Decimal('172.50'))
+
     def test_cart_shows_new_pack_size_and_allows_quantity_correction(self):
         old = publish_profile(self.profile.pk)
         old_line = old.lines.get()

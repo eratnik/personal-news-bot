@@ -1,5 +1,6 @@
 """Local protocol simulations; no external mailboxes are contacted."""
 import ipaddress
+import base64
 import os
 import socketserver
 import ssl
@@ -96,6 +97,35 @@ class ImplicitTlsSmtpHandler(SmtpHandler):
     def setup(self):
         self.request = self.server.context.wrap_socket(self.request, server_side=True)
         super().setup()
+
+
+class AuthenticatedTlsSmtpHandler(ImplicitTlsSmtpHandler):
+    def handle(self):
+        self.wfile.write(b'220 localhost ESMTP\r\n'); self.wfile.flush()
+        while True:
+            line = self.rfile.readline()
+            if not line: break
+            command = line.upper()
+            if command.startswith(b'EHLO'):
+                self.wfile.write(b'250-localhost\r\n250-AUTH PLAIN\r\n250 SIZE 20000000\r\n')
+            elif command.startswith(b'AUTH PLAIN '):
+                supplied = base64.b64decode(line.split()[2])
+                self.server.authenticated = supplied == b'\x00sales@example.test\x00synthetic-password'
+                self.wfile.write(b'235 Authentication successful\r\n' if self.server.authenticated else b'535 Authentication failed\r\n')
+            elif command.startswith((b'MAIL FROM', b'RCPT TO')) and self.server.authenticated:
+                self.wfile.write(b'250 OK\r\n')
+            elif command.startswith(b'DATA') and self.server.authenticated:
+                self.wfile.write(b'354 Send data\r\n'); self.wfile.flush()
+                body = []
+                while True:
+                    part = self.rfile.readline()
+                    if not part or part == b'.\r\n': break
+                    body.append(part)
+                self.server.received.append(b''.join(body))
+                self.wfile.write(b'250 Queued\r\n')
+            else:
+                self.wfile.write(b'530 Authentication required\r\n')
+            self.wfile.flush()
 
 
 class LocalMailProtocolTests(TransactionTestCase):
@@ -206,3 +236,35 @@ class LocalMailProtocolTests(TransactionTestCase):
         self.assertEqual(delivery.status, 'sent')
         self.assertEqual(len(smtp.received), 1)
         self.assertIn(b'filename="price.xlsx"', smtp.received[0])
+
+    def test_smtp_implicit_tls_authentication(self):
+        source = Source.objects.create(name='S', supplier='S')
+        product = Product.objects.create(code='001', manufacturer='A', article='001', name='Товар')
+        Offer.objects.create(source=source, product=product, source_code='001', price=100, quantity=2)
+        profile = PriceProfile.objects.create(name='P')
+        org = Organisation.objects.create(name='O', profile=profile)
+        recipient = MailRecipient.objects.create(organisation=org, email='buyer@example.test', mode='attachment')
+        delivery, _ = queue_delivery(recipient, publish_profile(profile.pk), django_timezone.now())
+        smtp = self.server(AuthenticatedTlsSmtpHandler)
+        smtp.authenticated = False
+        with patch.dict(os.environ, {'SSL_CERT_FILE': str(self.certfile), 'B2B_SMTP_HOST': 'localhost',
+                'B2B_SMTP_PORT': str(smtp.server_address[1]), 'B2B_SMTP_FROM': 'sales@example.test',
+                'B2B_SMTP_USER': 'sales@example.test', 'B2B_SMTP_PASSWORD': 'synthetic-password',
+                'B2B_SMTP_SECURITY': 'ssl'}, clear=False):
+            deliver(delivery.pk)
+        delivery.refresh_from_db()
+        self.assertTrue(smtp.authenticated)
+        self.assertEqual(delivery.status, 'sent')
+        self.assertEqual(len(smtp.received), 1)
+        smtp.authenticated = False
+        recipient.skip_identical = False
+        recipient.save(update_fields=['skip_identical'])
+        rejected, _ = queue_delivery(recipient, delivery.publication, django_timezone.now() + timedelta(seconds=1))
+        with patch.dict(os.environ, {'SSL_CERT_FILE': str(self.certfile), 'B2B_SMTP_HOST': 'localhost',
+                'B2B_SMTP_PORT': str(smtp.server_address[1]), 'B2B_SMTP_FROM': 'sales@example.test',
+                'B2B_SMTP_USER': 'sales@example.test', 'B2B_SMTP_PASSWORD': 'incorrect',
+                'B2B_SMTP_SECURITY': 'ssl'}, clear=False):
+            deliver(rejected.pk)
+        rejected.refresh_from_db()
+        self.assertEqual(rejected.status, 'pending')
+        self.assertEqual(len(smtp.received), 1)

@@ -7,6 +7,7 @@ import ssl
 import tempfile
 import threading
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from email.message import EmailMessage
 from pathlib import Path
 from unittest.mock import patch
@@ -268,3 +269,44 @@ class LocalMailProtocolTests(TransactionTestCase):
         rejected.refresh_from_db()
         self.assertEqual(rejected.status, 'pending')
         self.assertEqual(len(smtp.received), 1)
+
+    def test_incoming_imap_to_published_xlsx_via_authenticated_smtp(self):
+        from email import message_from_bytes, policy
+        from io import BytesIO
+        from openpyxl import load_workbook
+        source = Source.objects.create(name='Поставщик', supplier='S')
+        product = Product.objects.create(code='00123', manufacturer='A', article='00123', name='Товар')
+        SourceMatch.objects.create(source=source, source_code='00123', product=product)
+        template = SourceTemplate.objects.create(source=source, name='CSV', version=1, file_type='csv',
+                   columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3},
+                   expected_headers={'0': 'code', '1': 'name', '2': 'price', '3': 'stock'})
+        mail = EmailMessage(); mail['From'] = 'supplier@example.test'; mail['Subject'] = 'Price'
+        mail.add_attachment(b'code;name;price;stock\n00123;test;100;2\n', maintype='text', subtype='csv', filename='price.csv')
+        imap = self.server(ImapHandler); imap.message = mail.as_bytes()
+        mailbox = Mailbox.objects.create(name='Входящая', host='localhost', port=imap.server_address[1],
+                     username='update@example.test', password_env='B2B_IMAP_TEST_PASSWORD')
+        MailFilter.objects.create(mailbox=mailbox, source=source, template=template, sender='supplier@example.test')
+        with patch.dict(os.environ, {'SSL_CERT_FILE': str(self.certfile), 'B2B_IMAP_TEST_PASSWORD': 'incoming-secret'}):
+            poll_mailbox(mailbox)
+        received = MailMessage.objects.get(mailbox=mailbox)
+        self.assertEqual(received.status, 'review')
+        apply_snapshot(received.import_run_id)
+        profile = PriceProfile.objects.create(name='Сводный')
+        publication = publish_profile(profile.pk)
+        org = Organisation.objects.create(name='Покупатель', profile=profile)
+        recipient = MailRecipient.objects.create(organisation=org, email='buyer@example.test', mode='attachment')
+        delivery, _ = queue_delivery(recipient, publication, django_timezone.now())
+        smtp = self.server(AuthenticatedTlsSmtpHandler); smtp.authenticated = False
+        with patch.dict(os.environ, {'SSL_CERT_FILE': str(self.certfile), 'B2B_SMTP_HOST': 'localhost',
+                'B2B_SMTP_PORT': str(smtp.server_address[1]), 'B2B_SMTP_FROM': 'sales@example.test',
+                'B2B_SMTP_USER': 'sales@example.test', 'B2B_SMTP_PASSWORD': 'synthetic-password',
+                'B2B_SMTP_SECURITY': 'ssl'}, clear=False):
+            deliver(delivery.pk)
+        delivery.refresh_from_db()
+        self.assertEqual(delivery.status, 'sent')
+        sent = message_from_bytes(smtp.received[0], policy=policy.default)
+        attachment = next(sent.iter_attachments()).get_payload(decode=True)
+        rows = list(load_workbook(BytesIO(attachment), read_only=True).active.values)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[1][0], '00123')
+        self.assertEqual(Decimal(str(rows[1][3])), publication.lines.get().price)

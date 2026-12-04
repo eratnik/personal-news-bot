@@ -9,7 +9,8 @@ PREFIX = '/api/hassio_ingress/synthetic_token'
 
 def request(method, path, body=None, headers=None):
     connection = http.client.HTTPConnection('172.30.32.10', 8099, timeout=10)
-    default_headers = {'Host': 'ha.example.test', 'X-Ingress-Path': PREFIX}
+    # Supervisor can use its internal upstream hostname, not the public HA host.
+    default_headers = {'Host': 'supervisor', 'X-Ingress-Path': PREFIX}
     default_headers.update(headers or {})
     connection.request(method, path, body=body, headers=default_headers)
     response = connection.getresponse()

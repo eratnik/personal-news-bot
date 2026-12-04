@@ -25,6 +25,7 @@ class BootstrapTests(unittest.TestCase):
         config = bootstrap.nginx_config('172.30.0.0/16')
         self.assertIn('allow 172.30.0.0/16; deny all;', config)
         self.assertIn('location / { return 404; }', config)
+        self.assertIn('location / { proxy_set_header Host localhost;', config)
 
     def test_failed_migration_restores_database(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(bootstrap, 'DATA', Path(directory)):

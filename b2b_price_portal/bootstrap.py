@@ -62,7 +62,7 @@ http {
   listen 8099;
   allow 172.30.32.2; deny all;
   location /static/ { alias /app/staticfiles/; }
-  location / { proxy_set_header Host $http_host; proxy_set_header X-Forwarded-Proto https;
+  location / { proxy_set_header Host localhost; proxy_set_header X-Forwarded-Proto https;
     proxy_set_header X-Ingress-Path $http_x_ingress_path; proxy_pass http://127.0.0.1:8000; }
  }
  server {

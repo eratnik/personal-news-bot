@@ -3,7 +3,10 @@ from django.contrib.auth.models import Permission
 from django.test import TestCase
 from django.urls import reverse
 from unittest.mock import patch
-from .models import Source
+from io import BytesIO
+from openpyxl import Workbook
+from django.core.files.uploadedfile import SimpleUploadedFile
+from .models import Source, SourceTemplate, ImportRun
 
 
 class WorkspaceTests(TestCase):
@@ -67,3 +70,60 @@ class WorkspaceTests(TestCase):
     def test_primary_admin_can_manage_users_and_roles(self):
         for name in ('admin:auth_user_changelist', 'admin:auth_group_changelist'):
             self.assertEqual(self.client.get(reverse(name)).status_code, 200)
+
+    def test_setup_preview_and_staged_import(self):
+        source = Source.objects.create(name='Прайс', supplier='Пример')
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.append(['Код', 'Наименование', 'Цена', 'Количество'])
+        sheet.append(['A-1', 'Товар', 100, 2])
+        buffer = BytesIO()
+        workbook.save(buffer)
+        def file(): return SimpleUploadedFile('price.xlsx', buffer.getvalue())
+        url = reverse('workspace_source_setup', args=[source.pk])
+        response = self.client.post(url, {'action': 'preview', 'file': file(), 'sheet': 1, 'first_row': 2, 'header_row': 1})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['rows'][0], ['Код', 'Наименование', 'Цена', 'Количество'])
+        self.assertEqual(SourceTemplate.objects.count(), 0)
+        response = self.client.post(url, {'file': file(), 'sheet': 1, 'first_row': 2, 'header_row': 1,
+                                    'col_sku': 1, 'col_name': 2, 'col_price': 3, 'col_stock': 4, 'currency': 'BYN'})
+        self.assertEqual(response.status_code, 302)
+        template = SourceTemplate.objects.get()
+        self.assertEqual(template.columns, {'sku': 0, 'name': 1, 'price': 2, 'stock': 3})
+        run = ImportRun.objects.get()
+        self.assertEqual(run.status, 'review')
+        self.assertEqual(run.rows[0]['sku'], 'A-1')
+        self.assertEqual(run.errors, [])
+
+    def test_setup_rejects_unprivileged_user(self):
+        source = Source.objects.create(name='Прайс', supplier='Пример')
+        user = get_user_model().objects.create_user('viewer', password='synthetic-password', is_staff=True)
+        self.client.force_login(user)
+        self.assertEqual(self.client.get(reverse('workspace_source_setup', args=[source.pk])).status_code, 403)
+
+    def test_create_source_requires_https_and_records_trust(self):
+        url = reverse('workspace_source_create')
+        data = {'name': 'Поставщик', 'supplier': 'Фирма', 'url': 'http://example.test/price.xlsx', 'trusted': 'on'}
+        self.assertContains(self.client.post(url, data), 'HTTPS')
+        self.assertFalse(Source.objects.exists())
+        data['url'] = 'https://supplier.example.test/price.xlsx'
+        self.assertEqual(self.client.post(url, data).status_code, 302)
+        source = Source.objects.get()
+        self.assertEqual(source.allowed_hosts, ['supplier.example.test'])
+        self.assertTrue(source.trusted_auto_create)
+
+    def test_setup_with_two_price_and_stock_pairs(self):
+        source = Source.objects.create(name='Прайс', supplier='Пример')
+        workbook = Workbook()
+        workbook.active.append(['Код', 'Название', 'Цена 1', 'Остаток 1', 'Цена 2', 'Остаток 2'])
+        workbook.active.append(['A-1', 'Товар', 100, 0, 120, 4])
+        buffer = BytesIO()
+        workbook.save(buffer)
+        response = self.client.post(reverse('workspace_source_setup', args=[source.pk]),
+            {'file': SimpleUploadedFile('price.xlsx', buffer.getvalue()), 'col_sku': 1, 'col_name': 2,
+             'col_price': 3, 'col_stock': 4, 'col_price2': 5, 'col_stock2': 6})
+        self.assertEqual(response.status_code, 302)
+        run = ImportRun.objects.get()
+        self.assertEqual(run.errors, [])
+        self.assertEqual(len(run.rows), 2)
+        self.assertEqual({row['variant'] for row in run.rows}, {'1', '2'})

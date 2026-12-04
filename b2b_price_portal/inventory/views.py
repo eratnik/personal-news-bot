@@ -4,7 +4,7 @@ from django.contrib.auth.decorators import login_required
 from django.contrib.auth.forms import UserCreationForm
 from django import forms
 from django.contrib.auth import get_user_model
-from django.http import Http404, HttpResponse
+from django.http import Http404, HttpResponse, JsonResponse
 from django.http import FileResponse
 from django.core.exceptions import PermissionDenied
 from django.shortcuts import get_object_or_404, redirect, render
@@ -73,6 +73,127 @@ def workspace_fetch_source(request, source_id):
     except Exception:
         messages.error(request, f'{source.name}: не удалось получить или проверить файл. Проверьте адрес и настройки источника.')
     return redirect('staff_workspace')
+
+
+class WorkspaceSourceForm(forms.Form):
+    name = forms.CharField(label='Название прайса', max_length=200)
+    supplier = forms.CharField(label='Поставщик', max_length=200)
+    url = forms.URLField(label='Ссылка на файл', required=False, max_length=2048,
+        help_text='Необязательно: для файла по ссылке укажите HTTPS-адрес. Почту можно настроить отдельно.')
+    trusted = forms.BooleanField(label='Доверенный источник для создания товаров', required=False,
+        help_text='После проверки и применения загрузки отсутствующие товары могут создаваться в вашей базе.')
+
+    def clean_url(self):
+        from urllib.parse import urlsplit
+        value = self.cleaned_data['url']
+        parsed = urlsplit(value)
+        if value and (parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password):
+            raise forms.ValidationError('Укажите HTTPS-ссылку без логина и пароля.')
+        return value
+
+
+def workspace_source_create(request):
+    from urllib.parse import urlsplit
+    from .models import Source
+    if not request.user.has_perm('inventory.add_source'):
+        raise PermissionDenied
+    form = WorkspaceSourceForm(request.POST or None)
+    if request.method == 'POST' and form.is_valid():
+        data = form.cleaned_data
+        host = urlsplit(data['url']).hostname if data['url'] else None
+        source = Source.objects.create(name=data['name'], supplier=data['supplier'], url=data['url'],
+                      allowed_hosts=[host] if host else [], trusted_auto_create=data['trusted'])
+        if request.user.has_perm('inventory.change_source') and request.user.has_perm('inventory.add_sourcetemplate') and request.user.has_perm('inventory.add_importrun'):
+            return redirect('workspace_source_setup', source_id=source.pk)
+        return redirect('staff_workspace')
+    return render(request, 'inventory/source_create.html', {'form': form})
+
+
+def workspace_source_setup(request, source_id):
+    from itertools import islice
+    from django.db import transaction
+    from .import_service import MAX_BYTES, stage_configured
+    from .models import Source, SourceTemplate
+    from .tabular import TableConfig, rows_from_csv, rows_from_xls, rows_from_xlsx
+    if not all(request.user.has_perm('inventory.' + permission) for permission in
+               ('change_source', 'add_sourcetemplate', 'add_importrun')):
+        raise PermissionDenied
+    source = get_object_or_404(Source, pk=source_id)
+    labels = [('sku', 'Уникальный код в прайсе', True), ('name', 'Наименование', True),
+              ('price', 'Закупочная цена', True), ('stock', 'Количество / наличие', True),
+              ('price2', 'Вторая закупочная цена', False), ('stock2', 'Наличие для второй цены', False),
+              ('manufacturer', 'Производитель', False), ('article', 'Артикул производителя', False),
+              ('category', 'Категория', False), ('rrp', 'РРЦ', False), ('expected_date', 'Дата поступления', False)]
+    error = ''
+    if request.method == 'POST':
+        is_preview = request.POST.get('action') == 'preview'
+        try:
+            file = request.FILES.get('file')
+            if not file or file.size > MAX_BYTES or file.size == 0:
+                raise ValueError('Выберите файл размером до 10 МиБ')
+            file_type = file.name.rsplit('.', 1)[-1].lower()
+            if file_type not in ('xlsx', 'xls', 'csv'):
+                raise ValueError('Поддерживаются только файлы XLSX, XLS и CSV')
+            sheet = int(request.POST.get('sheet', '1')) - 1
+            first_row = int(request.POST.get('first_row', '2'))
+            header_row = int(request.POST.get('header_row', '1'))
+            if not 0 <= sheet < 20 or not 1 <= first_row <= 50000 or not 1 <= header_row <= 50000:
+                raise ValueError('Проверьте номера листа и строк')
+            content = file.read()
+            cfg = TableConfig(sheet=sheet, first_row=1, encoding=request.POST.get('encoding', 'utf-8-sig'),
+                              delimiter=request.POST.get('delimiter', ';'))
+            reader = {'csv': rows_from_csv, 'xls': rows_from_xls, 'xlsx': rows_from_xlsx}[file_type]
+            if is_preview:
+                rows = list(islice(reader(content, cfg), 50))
+                width = min(max((len(row) for _, row in rows), default=0), 60)
+                return JsonResponse({'rows': [[str(v)[:300] if v is not None else '' for v in row[:width]] for _, row in rows],
+                                     'width': width, 'truncated_columns': any(len(row) > 60 for _, row in rows)})
+            columns = {}
+            for key, label, required in labels:
+                raw = request.POST.get('col_' + key, '')
+                if not raw and required:
+                    raise ValueError('Выберите колонку: ' + label)
+                if raw:
+                    index = int(raw) - 1
+                    if not 0 <= index < 60:
+                        raise ValueError('Некорректный номер колонки: ' + label)
+                    columns[key] = index
+            if len(set(columns[key] for key in ('sku', 'name', 'price', 'stock'))) != 4:
+                raise ValueError('Для обязательных полей выберите разные колонки')
+            if ('price2' in columns) != ('stock2' in columns):
+                raise ValueError('Для второй цены выберите и цену, и соответствующее наличие')
+            variants = []
+            if 'price2' in columns:
+                if len({columns['price'], columns['stock'], columns['price2'], columns['stock2']}) != 4:
+                    raise ValueError('Для каждой цены и её наличия выберите отдельную колонку')
+                variants = [{'name': '1', 'price': columns['price'], 'stock': columns['stock']},
+                            {'name': '2', 'price': columns.pop('price2'), 'stock': columns.pop('stock2')}]
+            currency = request.POST.get('currency', 'BYN').upper().strip()
+            if currency not in ('BYN', 'RUB', 'USD', 'EUR'):
+                raise ValueError('Выберите валюту из списка')
+            header = next((row for number, row in reader(content, cfg) if number == header_row), [])
+            indexes = set(columns.values()) | {variant[key] for variant in variants for key in ('price', 'stock')}
+            expected = {str(index): str(header[index]).strip() for index in indexes
+                        if index < len(header) and isinstance(header[index], str) and header[index].strip()}
+            with transaction.atomic():
+                version = (SourceTemplate.objects.filter(source=source, name='Мастер настройки')
+                           .order_by('-version').values_list('version', flat=True).first() or 0) + 1
+                template = SourceTemplate.objects.create(source=source, name='Мастер настройки', version=version,
+                    file_type=file_type, sheet=sheet, first_row=first_row, header_row=header_row, columns=columns, price_variants=variants,
+                    expected_headers=expected, encoding=cfg.encoding, delimiter=cfg.delimiter,
+                    currency=currency,
+                    vat_included=request.POST.get('vat_included') == 'on',
+                    default_manufacturer=request.POST.get('default_manufacturer', '').strip()[:200])
+                run, _ = stage_configured(source, template, content)
+                if source.url and not source.url_template_id and run.status == 'review':
+                    source.url_template = template
+                    source.save(update_fields=['url_template'])
+            return redirect('admin:inventory_importrun_change', run.pk)
+        except (ValueError, TypeError, OSError) as exc:
+            error = str(exc) or 'Не удалось прочитать файл'
+            if is_preview:
+                return JsonResponse({'error': error}, status=400)
+    return render(request, 'inventory/source_setup.html', {'source': source, 'labels': labels, 'error': error})
 
 
 class RegistrationForm(UserCreationForm):

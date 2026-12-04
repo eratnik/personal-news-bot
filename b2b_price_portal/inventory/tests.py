@@ -482,6 +482,26 @@ class PublicationOrderTests(TestCase):
         self.profile = PriceProfile.objects.create(name='Опт', markup=Decimal('.15'))
         self.org = Organisation.objects.create(name='Покупатель', profile=self.profile)
 
+    def test_fractional_pack_size_can_be_added_and_edited_using_displayed_values(self):
+        import re
+        self.offer.pack_size = Decimal('0.5')
+        self.offer.save()
+        publication = publish_profile(self.profile.pk)
+        line = publication.lines.get()
+        user = get_user_model().objects.create_user('fractional-buyer', password='test-password')
+        self.org.users.add(user)
+        self.client.force_login(user)
+        catalog = self.client.get(reverse('buyer_catalog', args=[self.org.pk])).content.decode()
+        default = re.search(r'name="quantity" value="([^"]+)"', catalog).group(1)
+        self.assertEqual(Decimal(default), Decimal('.5'))
+        self.assertEqual(self.client.post(reverse('buyer_add', args=[self.org.pk, line.pk]),
+                                         {'quantity': default}).status_code, 302)
+        cart_url = reverse('buyer_cart', args=[self.org.pk])
+        cart = self.client.get(cart_url).content.decode()
+        displayed = re.search(r'name="quantity" value="([^"]+)"', cart).group(1)
+        self.assertEqual(Decimal(displayed), Decimal('.5'))
+        self.assertEqual(self.client.post(cart_url, {'update_quantity': line.pk, 'quantity': displayed}).status_code, 302)
+
     def test_publication_order_and_idempotency(self):
         publication = publish_profile(self.profile.pk)
         line = publication.lines.get()

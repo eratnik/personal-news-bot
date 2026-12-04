@@ -592,8 +592,10 @@ class JobAdmin(admin.ModelAdmin):
     def get_readonly_fields(self, request, obj=None):
         return tuple(field.name for field in self.model._meta.fields)
 
-    @admin.action(description='Повторить завершившиеся ошибкой задания')
+    @admin.action(description='Повторить завершившиеся ошибкой задания', permissions=['change'])
     def retry_failed(self, request, queryset):
+        if not self.has_change_permission(request):
+            raise PermissionDenied
         fields = {'status': 'pending', 'error': ''}
         if any(field.name == 'attempts' for field in self.model._meta.fields):
             fields['attempts'] = 0

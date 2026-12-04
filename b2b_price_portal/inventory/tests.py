@@ -779,6 +779,25 @@ class RegistrationTests(TestCase):
 
 
 class WorkerRecoveryTests(TestCase):
+    def test_only_staff_with_change_permission_can_retry_failed_jobs(self):
+        from django.contrib.auth.models import Permission
+        from django.utils import timezone
+        source = Source.objects.create(name='Поставщик', supplier='S')
+        job = SourceJob.objects.create(source=source, scheduled_for=timezone.now(), status='failed', attempts=3)
+        staff = get_user_model().objects.create_user('job-viewer', password='test-password', is_staff=True)
+        staff.user_permissions.add(Permission.objects.get(content_type__app_label='inventory', codename='view_sourcejob'))
+        self.client.force_login(staff)
+        url = reverse('admin:inventory_sourcejob_changelist')
+        action = {'action': 'retry_failed', '_selected_action': str(job.pk)}
+        self.client.post(url, action)
+        job.refresh_from_db()
+        self.assertEqual((job.status, job.attempts), ('failed', 3))
+        staff.user_permissions.add(Permission.objects.get(content_type__app_label='inventory', codename='change_sourcejob'))
+        self.client.force_login(staff)
+        self.assertEqual(self.client.post(url, action).status_code, 302)
+        job.refresh_from_db()
+        self.assertEqual((job.status, job.attempts), ('pending', 0))
+
     def test_worker_records_old_snapshot_for_review_without_retries(self):
         from django.utils import timezone
         from inventory.import_service import StaleSnapshotError

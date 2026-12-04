@@ -66,7 +66,7 @@ def main():
     assert any(value.startswith('sessionid=') for value in cookies), 'Session cookie missing'
     status, _, content = request('GET', location, headers={'Cookie': '; '.join(cookies)})
     assert status == 200 and 'B2B' in content, status
-    assert PREFIX + '/static/admin/css/base.css' in content, 'Ingress static URL missing'
+    assert PREFIX + '/workspace/catalog/' in content, 'Ingress workspace URL missing'
     status, _, _ = request('GET', '/static/admin/css/base.css')
     assert status == 200, status
     print('Trusted ingress login, prefixed URLs and static assets passed.')

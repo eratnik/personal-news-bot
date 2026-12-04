@@ -10,9 +10,58 @@ from django.core.exceptions import PermissionDenied
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_http_methods, require_POST
+from django.views.decorators.clickjacking import xframe_options_sameorigin
 from .delivery import publication_xlsx, resolve_token
 from .models import AuditEvent, CustomerOrder, Organisation, RegistrationRequest
 from .sales import place_order
+
+
+@never_cache
+@xframe_options_sameorigin
+def staff_workspace(request, section='sources'):
+    """Staff landing pages; underlying administration keeps its own permission checks."""
+    from django.db.models import Count, Max, Q, Subquery, OuterRef
+    from django.utils import timezone
+    from datetime import timedelta
+    from .models import Source, ImportRun
+
+    if section not in {'sources', 'catalog', 'pricing', 'publication', 'mail'}:
+        raise Http404
+    context = {'section': section, 'title': 'Рабочее пространство', 'query': request.GET.get('q', '').strip()[:200]}
+    if section == 'sources' and request.user.has_perm('inventory.view_source'):
+        latest = ImportRun.objects.filter(source_id=OuterRef('pk')).order_by('-created_at', '-pk')
+        sources = Source.objects.annotate(offer_count=Count('offers', filter=Q(offers__available=True), distinct=True),
+            latest_offer=Max('offers__updated_at', filter=Q(offers__available=True)),
+            latest_import_id=Subquery(latest.values('pk')[:1]),
+            latest_import_status=Subquery(latest.values('status')[:1]),
+            latest_import_at=Subquery(latest.values('created_at')[:1]))
+        if context['query']:
+            sources = sources.filter(Q(name__icontains=context['query']) | Q(supplier__icontains=context['query']))
+        sources = sources.order_by('name')
+        from django.core.paginator import Paginator
+        page = Paginator(sources, 50).get_page(request.GET.get('page'))
+        for source in page:
+            latest_data = max((value for value in (source.latest_offer, source.last_successful_url_check) if value), default=None)
+            source.workspace_state = ('Отключён' if not source.active else 'Нет данных' if not latest_data else
+                'Актуален' if latest_data >= timezone.now() - timedelta(hours=source.max_age_hours) else 'Требует обновления')
+        context['sources'] = page
+    return render(request, 'inventory/workspace.html', context)
+
+
+@require_POST
+def workspace_fetch_source(request, source_id):
+    from django.contrib import messages
+    from .import_service import check_url
+    from .models import Source
+    if not (request.user.has_perm('inventory.change_source') and request.user.has_perm('inventory.add_importrun')):
+        raise PermissionDenied
+    source = get_object_or_404(Source, pk=source_id)
+    try:
+        run, created = check_url(source)
+        messages.success(request, f'{source.name}: загрузка №{run.pk}, {run.get_status_display().lower()}.')
+    except Exception:
+        messages.error(request, f'{source.name}: не удалось получить или проверить файл. Проверьте адрес и настройки источника.')
+    return redirect('staff_workspace')
 
 
 class RegistrationForm(UserCreationForm):

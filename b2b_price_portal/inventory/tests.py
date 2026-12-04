@@ -471,6 +471,12 @@ class ImportSnapshotTests(TestCase):
         line = publish_profile(profile.pk).lines.get()
         self.assertEqual(line.offer.variant, 'B')
         self.assertEqual(line.purchase_base, Decimal('100'))
+        restocked, _ = stage_configured(self.source, template, data.replace(b';90;0;', b';90;1;'))
+        self.assertEqual(restocked.errors, [])
+        apply_snapshot(restocked.pk)
+        line = publish_profile(profile.pk).lines.get()
+        self.assertEqual(line.offer.variant, 'A')
+        self.assertEqual(line.purchase_base, Decimal('90'))
 
     def test_unavailable_variant_without_price_does_not_block_other_variant(self):
         SourceMatch.objects.create(source=self.source, source_code='001', product=self.product)

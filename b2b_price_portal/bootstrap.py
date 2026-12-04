@@ -57,6 +57,9 @@ http {
  include /etc/nginx/mime.types;
  default_type application/octet-stream;
  access_log off;
+ map $http_x_forwarded_proto $forwarded_https { default no; https yes; }
+ map $status $log_denied { default 0; 403 1; }
+ log_format proxy_denied 'b2b_proxy_denied peer=$remote_addr forwarded_https=$forwarded_https';
  limit_req_zone $binary_remote_addr zone=logins:10m rate=10r/m;
  client_max_body_size 17m;
  server {
@@ -68,6 +71,7 @@ http {
  }
  server {
   listen 8098;
+  access_log /dev/stdout proxy_denied if=$log_denied;
   allow NETWORK; deny all;
   if ($http_x_forwarded_proto != https) { return 403; }
   location = /buyer/login/ { limit_req zone=logins burst=5 nodelay; proxy_set_header Host $http_host;

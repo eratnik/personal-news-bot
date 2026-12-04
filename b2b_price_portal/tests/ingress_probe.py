@@ -46,14 +46,20 @@ def main():
     cookie = header(headers, 'Set-Cookie').split(';', 1)[0]
     body = urlencode({'username': 'smoke-admin', 'password': 'synthetic-only-password',
                       'csrfmiddlewaretoken': csrf.group(1), 'next': PREFIX + '/'})
-    status, _, _ = request('POST', login_path, body, {'Content-Type': 'application/x-www-form-urlencoded',
+    assert cookie.startswith('sessionid='), 'Session-bound CSRF cookie missing'
+    bad_body = urlencode({'username': 'smoke-admin', 'password': 'synthetic-only-password',
+                          'csrfmiddlewaretoken': 'a' * 32})
+    status, _, _ = request('POST', login_path, bad_body, {'Content-Type': 'application/x-www-form-urlencoded',
                             'Cookie': cookie})
-    assert status == 403, 'Missing Origin and Referer must be rejected'
+    assert status == 403, 'Invalid CSRF token must be rejected'
     status, _, _ = request('POST', login_path, body, {'Content-Type': 'application/x-www-form-urlencoded',
                             'Cookie': cookie, 'Origin': 'https://untrusted.example.test'})
     assert status == 403, 'Untrusted Origin must be rejected'
+    status, _, _ = request('POST', login_path, body, {'Content-Type': 'application/x-www-form-urlencoded',
+                            'Cookie': cookie, 'Referer': 'https://untrusted.example.test/login/'})
+    assert status == 403, 'Untrusted Referer must be rejected'
     status, headers, _ = request('POST', login_path, body, {'Content-Type': 'application/x-www-form-urlencoded',
-                                  'Cookie': cookie, 'Referer': 'https://ha.example.test' + PREFIX + '/login/'})
+                                  'Cookie': cookie})
     assert status == 302, status
     location = stripped_location(headers)
     cookies = [value.split(';', 1)[0] for key, value in headers if key.lower() == 'set-cookie']

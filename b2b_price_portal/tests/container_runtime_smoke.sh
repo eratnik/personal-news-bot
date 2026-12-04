@@ -73,17 +73,20 @@ docker start "$container_id" >/dev/null
 ready
 docker exec -e B2B_DB_PATH=/data/portal.sqlite3 "$container_id" python manage.py shell -c \
   'from decimal import Decimal; from inventory.models import *; assert Publication.objects.filter(status="published").count() == 1; assert CustomerOrder.objects.get().address == "Тестовый адрес"; assert SourceMatch.objects.count() == 1; assert PriceProfile.objects.get(name="DEMO — покупатель А").markup == Decimal("0.15")' >/dev/null
-docker exec "$container_id" python -c 'import json; p="/data/options.json"; d=json.load(open(p)); d.update(trusted_proxy_https_only=True, trusted_proxy_cidr="172.30.32.2/32"); json.dump(d,open(p,"w"))'
+docker exec "$container_id" python -c 'import json; p="/data/options.json"; d=json.load(open(p)); d.update(trusted_proxy_https_only=True, trusted_proxy_cidr="172.30.32.2/32", staff_web_enabled=True); json.dump(d,open(p,"w"))'
 docker restart "$container_id" >/dev/null
 docker run --rm --network "$network" --ip 172.30.32.2 --entrypoint python "$image" -c \
   'import http.client,time; target="172.30.32.10"; ok=False
 for i in range(60):
  try:
-  c=http.client.HTTPConnection(target,8098,timeout=2); c.request("GET","/buyer/login/",headers={"Host":"portal.example.test"}); r=c.getresponse(); r.read(); c.close()
+  c=http.client.HTTPConnection(target,8098,timeout=2); c.request("GET","/login/",headers={"Host":"portal.example.test"}); r=c.getresponse(); r.read(); c.close()
   if r.status == 200: ok=True; break
  except OSError: pass
  time.sleep(2)
 assert ok, "trusted proxy without protocol header was not accepted"
+c=http.client.HTTPConnection(target,8098,timeout=2); c.request("GET","/",headers={"Host":"portal.example.test"}); r=c.getresponse(); assert r.status == 302 and "/login/" in r.getheader("Location"); r.read(); c.close()
+c=http.client.HTTPConnection(target,8098,timeout=2); c.request("GET","/static/admin/css/base.css",headers={"Host":"portal.example.test"}); r=c.getresponse(); assert r.status == 200; r.read(); c.close()
+c=http.client.HTTPConnection(target,8098,timeout=2); c.request("GET","/buyer/login/",headers={"Host":"portal.example.test"}); r=c.getresponse(); assert r.status == 404; r.read(); c.close()
 c=http.client.HTTPConnection(target,8098,timeout=2); c.request("GET","/buyer/login/",headers={"Host":"portal.example.test","X-Forwarded-Proto":"http"}); assert c.getresponse().status == 403'
 docker run --rm --network "$network" --ip 172.30.32.3 --entrypoint python "$image" -c \
   'import http.client; c=http.client.HTTPConnection("172.30.32.10",8098,timeout=5); c.request("GET","/buyer/login/",headers={"Host":"portal.example.test"}); assert c.getresponse().status == 403'

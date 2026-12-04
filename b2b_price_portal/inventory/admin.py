@@ -2,13 +2,14 @@ from django import forms
 from django.contrib import admin, messages
 from django.contrib.admin.helpers import ACTION_CHECKBOX_NAME
 from django.core.exceptions import PermissionDenied
+from django.http import HttpResponse
 from django.shortcuts import get_object_or_404, redirect
 from django.template.response import TemplateResponse
 from django.urls import path, reverse
 from django.utils.html import format_html
 from .import_service import MAX_BYTES, apply_snapshot, check_url, reviewed_rows, stage_configured, stage_xls, template_configuration
 from .models import AuditEvent, Category, CompatibleModel, CustomerOrder, CustomerOrderLine, Delivery, DownloadToken, ExchangeRate, ImportRowExclusion, ImportRun, Mailbox, MailFilter, MailJob, MailMessage, MailRecipient, MaintenanceJob, OEMCode, Offer, Organisation, PriceOverride, PriceProfile, ProfileSourcePriority, PriceRule, Product, ProductAnalog, Publication, PublicationDiagnostic, PublicationJob, PublicationLine, RegistrationRequest, Source, SourceCategoryMap, SourceJob, SourceMatch, SourceTemplate
-from .delivery import issue_token, queue_delivery
+from .delivery import issue_token, publication_xlsx, queue_delivery
 from .sales import prepare_profile, publish_draft
 
 
@@ -521,12 +522,34 @@ class ProfileAdmin(admin.ModelAdmin):
 
 @admin.register(Publication)
 class PublicationAdmin(admin.ModelAdmin):
-    list_display = ('id', 'profile', 'created_at', 'status', 'published_at', 'preview_link', 'diagnostic_link')
+    list_display = ('id', 'profile', 'created_at', 'status', 'published_at', 'preview_link', 'diagnostic_link', 'download_link')
     readonly_fields = ('profile', 'created_at', 'status', 'published_at', 'currency', 'sale_vat',
                        'minimum_margin', 'rounding_step', 'customer_content_hash')
     actions = ['publish_selected']
     def has_add_permission(self, request): return False
     def has_delete_permission(self, request, obj=None): return False
+
+    def get_urls(self):
+        return [path('<int:publication_id>/xlsx/', self.admin_site.admin_view(self.download_xlsx),
+                     name='inventory_publication_xlsx')] + super().get_urls()
+
+    @admin.display(description='Сводный XLSX')
+    def download_link(self, obj):
+        if obj.status != 'published':
+            return '—'
+        return format_html('<a href="{}">Скачать XLSX</a>',
+                           reverse('admin:inventory_publication_xlsx', args=[obj.pk]))
+
+    def download_xlsx(self, request, publication_id):
+        if not self.has_view_permission(request):
+            raise PermissionDenied
+        publication = get_object_or_404(Publication, pk=publication_id, status='published')
+        response = HttpResponse(publication_xlsx(publication),
+                    content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+        response['Content-Disposition'] = f'attachment; filename="price-{publication.pk}.xlsx"'
+        response['Cache-Control'] = 'no-store, private'
+        response['X-Robots-Tag'] = 'noindex, nofollow'
+        return response
 
     @admin.display(description='Предпросмотр')
     def preview_link(self, obj):

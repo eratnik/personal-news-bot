@@ -60,6 +60,30 @@ class StaffCatalogueTests(TestCase):
         token.refresh_from_db()
         self.assertIsNotNone(token.revoked_at)
 
+    def test_staff_downloads_published_price_with_permission(self):
+        from django.contrib.auth.models import Permission
+        from io import BytesIO
+        from openpyxl import load_workbook
+        source = Source.objects.create(name='S', supplier='S')
+        Offer.objects.create(source=source, product=self.product, source_code='001', price=100, quantity=2)
+        profile = PriceProfile.objects.create(name='P')
+        publication = publish_profile(profile.pk)
+        url = reverse('admin:inventory_publication_xlsx', args=[publication.pk])
+        self.assertEqual(self.client.get(url).status_code, 302)
+        viewer = get_user_model().objects.create_user('publicationviewer', password='test-password', is_staff=True)
+        self.client.force_login(viewer)
+        self.assertEqual(self.client.get(url).status_code, 403)
+        viewer.user_permissions.add(Permission.objects.get(content_type__app_label='inventory', codename='view_publication'))
+        self.client.force_login(viewer)
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('no-store', response['Cache-Control'])
+        rows = list(load_workbook(BytesIO(response.content), read_only=True).active.values)
+        self.assertEqual(len(rows[0]), 6)
+        self.assertEqual(rows[1][0], '001')
+        draft = prepare_profile(profile.pk)
+        self.assertEqual(self.client.get(reverse('admin:inventory_publication_xlsx', args=[draft.pk])).status_code, 404)
+
     def test_status_shows_partial_expiry_queue_and_latest_publication_only_to_authorized_staff(self):
         from datetime import timedelta
         from django.utils import timezone

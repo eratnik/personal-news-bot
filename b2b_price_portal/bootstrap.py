@@ -46,11 +46,34 @@ def environment(options):
     return env
 
 
-def nginx_config(proxy_network, trusted_proxy_https_only=False):
+def nginx_config(proxy_network, trusted_proxy_https_only=False, staff_web_enabled=False):
     network = str(ipaddress.ip_network(proxy_network, strict=False))
-    if not isinstance(trusted_proxy_https_only, bool):
+    if not isinstance(trusted_proxy_https_only, bool) or not isinstance(staff_web_enabled, bool):
         raise ValueError('Некорректный режим доверенного прокси')
     missing_protocol = 'yes' if trusted_proxy_https_only else 'no'
+    staff_locations = '''
+  location = /login/ { limit_req zone=logins burst=5 nodelay; proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Proto https; proxy_set_header X-Ingress-Path ""; proxy_pass http://127.0.0.1:8000; }
+  location /static/ { alias /app/staticfiles/; }
+  location / { proxy_set_header Host $http_host; proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Ingress-Path ""; proxy_pass http://127.0.0.1:8000; }
+''' if staff_web_enabled else '''
+  location = / { return 302 /buyer/; }
+  location / { return 404; }
+'''
+    buyer_locations = '''
+  location ^~ /buyer/ { return 404; }
+  location ^~ /price/ { return 404; }
+''' if staff_web_enabled else '''
+  location = /buyer/login/ { limit_req zone=logins burst=5 nodelay; proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Proto https; proxy_set_header X-Ingress-Path ""; proxy_pass http://127.0.0.1:8001; }
+  location = /buyer/register/ { limit_req zone=logins burst=5 nodelay; proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Proto https; proxy_set_header X-Ingress-Path ""; proxy_pass http://127.0.0.1:8001; }
+  location /buyer/ { proxy_set_header Host $http_host; proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Ingress-Path ""; proxy_pass http://127.0.0.1:8001; }
+  location /price/ { proxy_set_header Host $http_host; proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Ingress-Path ""; proxy_pass http://127.0.0.1:8001; }
+'''
     return '''
 worker_processes 1;
 error_log /dev/null crit;
@@ -79,19 +102,11 @@ http {
   access_log /dev/stdout proxy_denied if=$log_denied;
   allow NETWORK; deny all;
   if ($trusted_protocol != yes) { return 403; }
-  location = / { return 302 /buyer/; }
-  location = /buyer/login/ { limit_req zone=logins burst=5 nodelay; proxy_set_header Host $http_host;
-    proxy_set_header X-Forwarded-Proto https; proxy_set_header X-Ingress-Path ""; proxy_pass http://127.0.0.1:8001; }
-  location = /buyer/register/ { limit_req zone=logins burst=5 nodelay; proxy_set_header Host $http_host;
-    proxy_set_header X-Forwarded-Proto https; proxy_set_header X-Ingress-Path ""; proxy_pass http://127.0.0.1:8001; }
-  location /buyer/ { proxy_set_header Host $http_host; proxy_set_header X-Forwarded-Proto https;
-    proxy_set_header X-Ingress-Path ""; proxy_pass http://127.0.0.1:8001; }
-  location /price/ { proxy_set_header Host $http_host; proxy_set_header X-Forwarded-Proto https;
-    proxy_set_header X-Ingress-Path ""; proxy_pass http://127.0.0.1:8001; }
-  location / { return 404; }
+  STAFF_LOCATIONS
+  BUYER_LOCATIONS
  }
 }
-'''.replace('NETWORK', network).replace('MISSING_PROTOCOL', missing_protocol)
+'''.replace('NETWORK', network).replace('MISSING_PROTOCOL', missing_protocol).replace('STAFF_LOCATIONS', staff_locations).replace('BUYER_LOCATIONS', buyer_locations)
 
 
 def migrate(env):
@@ -131,7 +146,8 @@ def main():
         os.chmod(marker, 0o600)
         env = environment(options)
     config = nginx_config(options.get('trusted_proxy_cidr', '127.0.0.1/32'),
-                          options.get('trusted_proxy_https_only', False))
+                          options.get('trusted_proxy_https_only', False),
+                          options.get('staff_web_enabled', False))
     Path('/tmp/b2b-nginx.conf').write_text(config)
     migrate(env)
     username, password = options.get('admin_username', ''), options.get('admin_password', '')

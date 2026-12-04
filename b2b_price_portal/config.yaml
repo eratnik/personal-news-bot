@@ -1,6 +1,6 @@
 name: "B2B Price Portal"
 description: "Каталог, прайсы и заказы B2B — экспериментальная сборка"
-version: "0.1.0-alpha.5"
+version: "0.1.0-alpha.6"
 slug: b2b_price_portal
 arch:
   - amd64

@@ -71,9 +71,11 @@ http {
  }
  server {
   listen 8098;
+  absolute_redirect off;
   access_log /dev/stdout proxy_denied if=$log_denied;
   allow NETWORK; deny all;
   if ($http_x_forwarded_proto != https) { return 403; }
+  location = / { return 302 /buyer/; }
   location = /buyer/login/ { limit_req zone=logins burst=5 nodelay; proxy_set_header Host $http_host;
     proxy_set_header X-Forwarded-Proto https; proxy_set_header X-Ingress-Path ""; proxy_pass http://127.0.0.1:8001; }
   location = /buyer/register/ { limit_req zone=logins burst=5 nodelay; proxy_set_header Host $http_host;

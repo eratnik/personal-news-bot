@@ -31,6 +31,10 @@ ready() {
   return 1
 }
 ready
+root_headers="$(curl --noproxy '*' -s -D - -o /dev/null -H 'Host: portal.example.test' \
+  -H 'X-Forwarded-Proto: https' http://127.0.0.1:18098/)"
+printf '%s\n' "$root_headers" | grep -q '^HTTP/1.1 302 '
+printf '%s\n' "$root_headers" | tr -d '\r' | grep -qi '^Location: /buyer/$'
 docker run --rm --network "$network" --ip 172.30.32.2 --entrypoint python "$image" /app/tests/ingress_probe.py trusted
 docker run --rm --network "$network" --ip 172.30.32.3 --entrypoint python "$image" /app/tests/ingress_probe.py untrusted
 admin_code="$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' \

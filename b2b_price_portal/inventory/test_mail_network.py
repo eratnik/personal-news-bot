@@ -1,6 +1,7 @@
 """Local protocol simulations; no external mailboxes are contacted."""
 import ipaddress
 import base64
+import imaplib
 import os
 import socketserver
 import ssl
@@ -20,7 +21,7 @@ from django.test import TransactionTestCase
 from django.utils import timezone as django_timezone
 from .delivery import deliver, queue_delivery
 from .incoming_mail import poll_mailbox
-from .import_service import apply_snapshot
+from .import_service import apply_snapshot, stage_configured
 from .models import Mailbox, MailFilter, MailMessage, MailRecipient, Offer, Organisation, PriceProfile, Product, Source, SourceMatch, SourceTemplate
 from .sales import publish_profile
 
@@ -52,7 +53,9 @@ class ImapHandler(socketserver.StreamRequestHandler):
             elif upper.startswith(b'UID SEARCH'):
                 reply = b'* SEARCH 1\r\n' + tag + b' OK search\r\n'
             elif upper.startswith(b'UID FETCH') and b'RFC822.SIZE' in upper:
-                reply = b'* 1 FETCH (UID 1 RFC822.SIZE ' + str(len(self.server.message)).encode() + b')\r\n' + tag + b' OK size\r\n'
+                received_at = getattr(self.server, 'received_at', datetime.now(timezone.utc))
+                internaldate = imaplib.Time2Internaldate(received_at).encode('ascii')
+                reply = b'* 1 FETCH (UID 1 RFC822.SIZE ' + str(len(self.server.message)).encode() + b' INTERNALDATE ' + internaldate + b')\r\n' + tag + b' OK size\r\n'
             elif upper.startswith(b'UID FETCH') and b'BODY.PEEK' in upper:
                 raw = self.server.message
                 reply = b'* 1 FETCH (UID 1 BODY[] {' + str(len(raw)).encode() + b'}\r\n' + raw + b')\r\n' + tag + b' OK body\r\n'
@@ -336,12 +339,120 @@ class LocalMailProtocolTests(TransactionTestCase):
             apply_snapshot(first.pk)
             template.activated_fingerprint = first.template_fingerprint
             template.save(update_fields=['activated_fingerprint'])
+            first.__class__.objects.filter(pk=first.pk).update(applied_at=django_timezone.now() - timedelta(minutes=1))
             imap.uidvalidity = 78
             imap.message = message(105)
             poll_mailbox(mailbox)
         updated = MailMessage.objects.get(mailbox=mailbox, uidvalidity='78')
         self.assertEqual(updated.status, 'applied')
         self.assertEqual(Offer.objects.get(source=source, source_code='001').price, Decimal('105'))
+
+    def test_old_or_undated_new_mail_does_not_replace_current_snapshot(self):
+        from .incoming_mail import process_message
+        source = Source.objects.create(name='Поставщик', supplier='Тест')
+        product = Product.objects.create(code='001', manufacturer='A', article='001', name='Товар')
+        SourceMatch.objects.create(source=source, source_code='001', product=product)
+        template = SourceTemplate.objects.create(source=source, name='CSV', version=1, file_type='csv',
+            columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3},
+            expected_headers={'0': 'code', '1': 'name', '2': 'price', '3': 'stock'})
+        initial, _ = stage_configured(source, template, b'code;name;price;stock\n001;test;100;2\n')
+        apply_snapshot(initial.pk)
+        template.activated_fingerprint = initial.template_fingerprint
+        template.save(update_fields=['activated_fingerprint'])
+        mailbox = Mailbox.objects.create(name='Входящая', host='localhost', username='user',
+                                         password_env='B2B_IMAP_TEST_PASSWORD')
+        MailFilter.objects.create(mailbox=mailbox, source=source, template=template, sender='supplier@example.test')
+        def message(price):
+            mail = EmailMessage(); mail['From'] = 'supplier@example.test'; mail['Subject'] = 'Price'
+            mail.add_attachment(f'code;name;price;stock\n001;test;{price};2\n'.encode(),
+                                maintype='text', subtype='csv', filename='price.csv')
+            return mail.as_bytes()
+        process_message(mailbox, '1', '1', message(105), received_at=django_timezone.now() - timedelta(days=1))
+        process_message(mailbox, '1', '2', message(110))
+        self.assertEqual(list(MailMessage.objects.order_by('uid').values_list('status', flat=True)), ['review', 'review'])
+        self.assertTrue(all(item.detail for item in MailMessage.objects.all()))
+        self.assertEqual(Offer.objects.get(source=source, source_code='001').price, Decimal('100'))
+
+    def test_auto_apply_rechecks_source_and_template(self):
+        from .incoming_mail import auto_apply_recent_mail
+        source = Source.objects.create(name='Поставщик', supplier='Тест')
+        product = Product.objects.create(code='001', manufacturer='A', article='001', name='Товар')
+        SourceMatch.objects.create(source=source, source_code='001', product=product)
+        template = SourceTemplate.objects.create(source=source, name='CSV', version=1, file_type='csv',
+            columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3},
+            expected_headers={'0': 'code', '1': 'name', '2': 'price', '3': 'stock'})
+        initial, _ = stage_configured(source, template, b'code;name;price;stock\n001;test;100;2\n')
+        apply_snapshot(initial.pk)
+        template.activated_fingerprint = initial.template_fingerprint
+        template.save(update_fields=['activated_fingerprint'])
+        newer, _ = stage_configured(source, template, b'code;name;price;stock\n001;test;105;2\n')
+        source.active = False; source.save(update_fields=['active'])
+        self.assertIn('отключён', auto_apply_recent_mail(newer, django_timezone.now()))
+        source.active = True; source.save(update_fields=['active'])
+        template.columns = {'sku': 0, 'name': 1, 'price': 3, 'stock': 2}
+        template.save(update_fields=['columns'])
+        self.assertIn('Шаблон изменён', auto_apply_recent_mail(newer, django_timezone.now()))
+        self.assertEqual(Offer.objects.get(source=source).price, Decimal('100'))
+
+    def test_identical_mail_refreshes_only_the_latest_full_snapshot(self):
+        from .sales import offer_is_fresh
+        source = Source.objects.create(name='Поставщик', supplier='Тест', max_age_hours=24)
+        product = Product.objects.create(code='001', manufacturer='A', article='001', name='Товар')
+        SourceMatch.objects.create(source=source, source_code='001', product=product)
+        template = SourceTemplate.objects.create(source=source, name='CSV', version=1, file_type='csv',
+            columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3})
+        content = b'code;name;price;stock\n001;test;100;2\n'
+        original, _ = stage_configured(source, template, content)
+        apply_snapshot(original.pk)
+        old = django_timezone.now() - timedelta(hours=25)
+        original.__class__.objects.filter(pk=original.pk).update(applied_at=old)
+        Offer.objects.filter(source=source).update(updated_at=old)
+        offer = Offer.objects.select_related('source').get(source=source)
+        self.assertFalse(offer_is_fresh(offer, django_timezone.now()))
+        mail = EmailMessage(); mail['From'] = 'supplier@example.test'; mail['Subject'] = 'Price'
+        mail.add_attachment(content, maintype='text', subtype='csv', filename='price.csv')
+        imap = self.server(ImapHandler); imap.message = mail.as_bytes()
+        imap.received_at = datetime.now(timezone.utc) - timedelta(seconds=2)
+        mailbox = Mailbox.objects.create(name='Входящая', host='localhost', port=imap.server_address[1],
+                    username='update@example.test', password_env='B2B_IMAP_TEST_PASSWORD')
+        MailFilter.objects.create(mailbox=mailbox, source=source, template=template, sender='supplier@example.test')
+        with patch.dict(os.environ, {'SSL_CERT_FILE': str(self.certfile), 'B2B_IMAP_TEST_PASSWORD': 'incoming-secret'}):
+            poll_mailbox(mailbox)
+        self.assertTrue(offer_is_fresh(Offer.objects.select_related('source').get(source=source), django_timezone.now()))
+        newer, _ = stage_configured(source, template, content.replace(b';100;', b';105;'))
+        apply_snapshot(newer.pk)
+        source.refresh_from_db()
+        self.assertIsNone(source.last_successful_url_check)
+        imap.uidvalidity = 78
+        with patch.dict(os.environ, {'SSL_CERT_FILE': str(self.certfile), 'B2B_IMAP_TEST_PASSWORD': 'incoming-secret'}):
+            poll_mailbox(mailbox)
+        stale = MailMessage.objects.get(mailbox=mailbox, uidvalidity='78')
+        self.assertEqual(stale.status, 'review')
+        self.assertEqual(stale.detail, 'Получен ранее заменённый прайс')
+        source.refresh_from_db()
+        self.assertIsNone(source.last_successful_url_check)
+        self.assertEqual(Offer.objects.get(source=source).price, Decimal('105'))
+
+    def test_old_future_or_partial_mail_cannot_extend_freshness(self):
+        from .incoming_mail import confirm_repeated_mail_snapshot
+        source = Source.objects.create(name='Поставщик', supplier='Тест')
+        product = Product.objects.create(code='001', manufacturer='A', article='001', name='Товар')
+        SourceMatch.objects.create(source=source, source_code='001', product=product)
+        template = SourceTemplate.objects.create(source=source, name='CSV', version=1, file_type='csv',
+            columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3})
+        run, _ = stage_configured(source, template, b'code;name;price;stock\n001;test;100;2\n')
+        apply_snapshot(run.pk)
+        run.refresh_from_db()
+        run.applied_at = django_timezone.now() - timedelta(days=2)
+        run.save(update_fields=['applied_at'])
+        for value in (None, django_timezone.now() - timedelta(days=3), django_timezone.now() + timedelta(days=1)):
+            self.assertFalse(confirm_repeated_mail_snapshot(run, value))
+            source.refresh_from_db()
+            self.assertIsNone(source.last_successful_url_check)
+        run.is_delta = True
+        self.assertFalse(confirm_repeated_mail_snapshot(run, django_timezone.now()))
+        source.refresh_from_db()
+        self.assertIsNone(source.last_successful_url_check)
 
     @skipUnless(os.environ.get('B2B_ACCEPTANCE_XLS'), 'Передайте путь к частному XLS-образцу')
     def test_own_xls_received_by_imap_and_sent_as_published_xlsx(self):

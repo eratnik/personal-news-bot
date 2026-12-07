@@ -209,8 +209,13 @@ class MappingUploadForm(forms.Form):
 
 @admin.register(Source)
 class SourceAdmin(admin.ModelAdmin):
-    list_display = ('name', 'supplier', 'active', 'freshness', 'last_successful_url_check', 'upload_link', 'mapping_link')
+    list_display = ('name', 'supplier', 'active', 'freshness', 'last_confirmation', 'upload_link', 'mapping_link')
+    readonly_fields = ('last_successful_url_check',)
     actions = ['fetch_url']
+
+    @admin.display(description='Последнее подтверждение источника')
+    def last_confirmation(self, obj):
+        return obj.last_successful_url_check
 
     @admin.display(description='Состояние данных')
     def freshness(self, obj):

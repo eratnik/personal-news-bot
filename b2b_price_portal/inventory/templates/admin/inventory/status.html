@@ -1,6 +1,6 @@
 {% extends "admin/base_site.html" %}{% block content %}
 <h2>Источники</h2>
-<table><thead><tr><th>Источник</th><th>Состояние</th><th>Последняя проверка URL</th></tr></thead><tbody>
+<table><thead><tr><th>Источник</th><th>Состояние</th><th>Последнее подтверждение источника</th></tr></thead><tbody>
 {% for source, state in sources %}<tr><td>{{ source.name }}</td><td>{{ state }}</td><td>{{ source.last_successful_url_check|default_if_none:'—' }}</td></tr>{% empty %}<tr><td colspan="3">Нет доступных источников</td></tr>{% endfor %}
 </tbody></table>
 <h2>Очередь и ошибки</h2>

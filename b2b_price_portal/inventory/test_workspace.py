@@ -249,3 +249,30 @@ class WorkspaceTests(TestCase):
         user = get_user_model().objects.create_user('restricted', password='synthetic-password', is_staff=True)
         self.client.force_login(user)
         self.assertEqual(self.client.post(url).status_code, 403)
+
+    def test_apply_can_activate_only_unchanged_verified_template(self):
+        from .import_service import stage_configured
+        source = Source.objects.create(name='Прайс', supplier='Пример', trusted_auto_create=True,
+                                       auto_create_without_manufacturer=True)
+        template = SourceTemplate.objects.create(source=source, name='CSV', version=1, file_type='csv',
+            columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3},
+            expected_headers={'0': 'code', '1': 'name', '2': 'price', '3': 'stock'})
+        run, _ = stage_configured(source, template, b'code;name;price;stock\n001;Item;100;2\n')
+        url = reverse('workspace_import_apply', args=[run.pk])
+        self.assertContains(self.client.get(url), 'Активировать проверенный шаблон')
+        limited = get_user_model().objects.create_user('limited-apply', password='synthetic-password', is_staff=True)
+        limited.user_permissions.add(*Permission.objects.filter(content_type__app_label='inventory',
+                                     codename__in=['view_importrun', 'change_offer']))
+        self.client.force_login(limited)
+        self.assertNotContains(self.client.get(url), 'Активировать проверенный шаблон')
+        self.assertEqual(self.client.post(url, {'activate_template': 'on'}).status_code, 403)
+        self.assertFalse(Offer.objects.exists())
+        self.client.force_login(self.user)
+        template.currency = 'USD'; template.save(update_fields=['currency'])
+        self.assertContains(self.client.post(url, {'activate_template': 'on'}), 'Шаблон изменился')
+        self.assertFalse(Offer.objects.exists())
+        template.currency = 'BYN'; template.save(update_fields=['currency'])
+        self.assertEqual(self.client.post(url, {'activate_template': 'on'}).status_code, 302)
+        template.refresh_from_db()
+        self.assertEqual(template.activated_fingerprint, run.template_fingerprint)
+        self.assertEqual(Offer.objects.count(), 1)

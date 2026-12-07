@@ -287,8 +287,9 @@ def workspace_source_setup(request, source_id):
 @xframe_options_sameorigin
 def workspace_import_apply(request, run_id):
     from django.contrib import messages
-    from .import_service import apply_snapshot, reviewed_rows
-    from .models import ImportRun
+    from django.db import transaction
+    from .import_service import apply_snapshot, reviewed_rows, template_configuration
+    from .models import ImportRun, Source, SourceTemplate
     if not (request.user.has_perm('inventory.view_importrun') and request.user.has_perm('inventory.change_offer')):
         raise PermissionDenied
     run = get_object_or_404(ImportRun.objects.select_related('source'), pk=run_id)
@@ -296,14 +297,33 @@ def workspace_import_apply(request, run_id):
     error = ''
     if request.method == 'POST':
         try:
-            apply_snapshot(run.pk, actor=request.user, allow_excluded=True)
+            activate = request.POST.get('activate_template') == 'on'
+            if activate and not request.user.has_perm('inventory.change_sourcetemplate'):
+                raise PermissionDenied
+            with transaction.atomic():
+                Source.objects.select_for_update().get(pk=run.source_id)
+                locked = ImportRun.objects.select_for_update().get(pk=run.pk)
+                template = None
+                if activate:
+                    if not locked.template_id or locked.errors or not locked.auto_safe_structure:
+                        raise ValueError('Для автоматической обработки нужен шаблон без ошибок с проверенными заголовками.')
+                    template = SourceTemplate.objects.select_for_update().get(pk=locked.template_id)
+                    _, fingerprint = template_configuration(template)
+                    if fingerprint != locked.template_fingerprint:
+                        raise ValueError('Шаблон изменился: повторите проверку файла.')
+                apply_snapshot(locked.pk, actor=request.user, allow_excluded=True)
+                if template:
+                    template.activated_fingerprint = fingerprint
+                    template.save(update_fields=['activated_fingerprint'])
         except ValueError as exc:
             error = str(exc)
         else:
             messages.success(request, f'Прайс «{run.source.name}» применён.')
             return redirect('staff_workspace')
     return render(request, 'inventory/import_apply.html', {'run': run, 'row_count': len(rows),
-                  'error_count': len(unresolved), 'excluded_count': len(excluded), 'error': error})
+                  'error_count': len(unresolved), 'excluded_count': len(excluded), 'error': error,
+                  'can_activate': bool(run.template_id and not run.errors and run.auto_safe_structure and
+                                       request.user.has_perm('inventory.change_sourcetemplate'))})
 
 
 class RegistrationForm(UserCreationForm):

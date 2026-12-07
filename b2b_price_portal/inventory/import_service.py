@@ -9,11 +9,61 @@ import uuid
 from django.db import transaction
 from django.utils import timezone
 from price_import import parse_xls, validate_own_headers
-from .models import AuditEvent, ImportRun, Offer, Product, Source, SourceCategoryMap, SourceMatch
+from .models import AuditEvent, Category, ImportRun, Offer, Product, Source, SourceCategoryMap, SourceMatch
 from .normalize import parse_configured, validate_headers
 from .fetch import download_https
 
 MAX_BYTES = 10 * 1024 * 1024
+
+
+@transaction.atomic
+def assign_categories_from_applied(run_id, actor=None):
+    run = ImportRun.objects.select_related('source').get(pk=run_id)
+    Source.objects.select_for_update().get(pk=run.source_id)
+    latest = ImportRun.objects.filter(source_id=run.source_id, status='applied').order_by('-applied_at', '-pk').first()
+    if not run.source.trusted_auto_create or not latest or latest.pk != run.pk or run.is_delta:
+        raise ValueError('Нужна последняя применённая полная загрузка доверенного источника')
+    rows, errors, _ = reviewed_rows(run)
+    if errors:
+        raise ValueError('В загрузке есть неразобранные ошибки')
+    mappings = dict(SourceMatch.objects.filter(source_id=run.source_id).values_list('source_code', 'product_id'))
+    existing_maps = dict(SourceCategoryMap.objects.filter(source_id=run.source_id).values_list('normalized', 'category_id'))
+    by_name = {}
+    for category in Category.objects.all():
+        by_name.setdefault(category.name.strip().casefold(), []).append(category)
+    assignments = {}
+    for row in rows:
+        name = row.get('source_category', '').strip()
+        if not name or row.get('operation') == 'delete':
+            continue
+        if len(name) > 200 or row['sku'] not in mappings:
+            raise ValueError('Не удалось однозначно определить категорию или товар')
+        key, product_id = name.casefold(), mappings[row['sku']]
+        if product_id in assignments and assignments[product_id][0] != key:
+            raise ValueError('У товара противоречивые категории в прайсе')
+        assignments[product_id] = (key, name)
+    products = Product.objects.in_bulk(assignments)
+    changed = []
+    for product_id, (key, name) in assignments.items():
+        product = products[product_id]
+        if product.category_id:
+            continue
+        category_id = existing_maps.get(key)
+        if category_id is None:
+            candidates = by_name.get(key, [])
+            if len(candidates) > 1:
+                raise ValueError('В базе несколько категорий с одинаковым названием')
+            category = candidates[0] if candidates else Category.objects.create(name=name)
+            by_name[key] = [category]
+            SourceCategoryMap.objects.create(source=run.source, source_category=name, category=category)
+            category_id = existing_maps[key] = category.pk
+        product.category_id = category_id
+        changed.append(product)
+    if changed:
+        Product.objects.bulk_update(changed, ['category'], batch_size=500)
+    AuditEvent.objects.create(actor=actor, event='source.categories_assigned',
+                              details={'source_id': run.source_id, 'run_id': run.pk, 'count': len(changed)})
+    return len(changed)
 
 
 class StaleSnapshotError(ValueError):

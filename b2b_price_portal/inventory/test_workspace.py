@@ -136,6 +136,27 @@ class WorkspaceTests(TestCase):
         self.client.force_login(user)
         self.assertEqual(self.client.get(reverse('workspace_mail_log', args=['unrecognized'])).status_code, 403)
 
+    def test_assign_categories_from_latest_applied_trusted_source(self):
+        from .import_service import apply_snapshot, assign_categories_from_applied, stage_configured
+        from .models import Category, SourceCategoryMap
+        source = Source.objects.create(name='Свой', supplier='Пример', trusted_auto_create=True,
+                                       auto_create_without_manufacturer=True)
+        template = SourceTemplate.objects.create(source=source, name='CSV', version=1, file_type='csv',
+                    columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3, 'category': 4})
+        data = 'код;имя;цена;остаток;категория\nA;Товар A;100;2;Плиты\nB;Товар B;200;1;Плиты\n'.encode()
+        run, _ = stage_configured(source, template, data)
+        apply_snapshot(run.pk)
+        existing = Category.objects.create(name='Сохранить')
+        product = Product.objects.get(name='Товар A'); product.category = existing; product.save()
+        self.assertEqual(assign_categories_from_applied(run.pk, actor=self.user), 1)
+        product.refresh_from_db(); self.assertEqual(product.category, existing)
+        self.assertEqual(Product.objects.get(name='Товар B').category.name, 'Плиты')
+        self.assertEqual(SourceCategoryMap.objects.get(source=source).source_category, 'Плиты')
+        self.assertEqual(assign_categories_from_applied(run.pk, actor=self.user), 0)
+        source.trusted_auto_create = False; source.save()
+        with self.assertRaises(ValueError):
+            assign_categories_from_applied(run.pk)
+
     def test_setup_rejects_unprivileged_user(self):
         source = Source.objects.create(name='Прайс', supplier='Пример')
         user = get_user_model().objects.create_user('viewer', password='synthetic-password', is_staff=True)

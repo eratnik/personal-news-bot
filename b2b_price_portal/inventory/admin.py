@@ -334,13 +334,29 @@ class ImportRunAdmin(admin.ModelAdmin):
     readonly_fields = ('source', 'created_at', 'content_hash', 'template_version', 'template',
                        'template_fingerprint', 'template_config', 'auto_safe_structure', 'preview_rows', 'error_summary', 'excluded_rows', 'status', 'applied_at')
     exclude = ('original', 'rows', 'errors')
-    actions = ['activate_template', 'exclude_error_row', 'review_unmatched', 'confirm_suggested', 'apply_selected', 'apply_after_threshold_review']
+    actions = ['activate_template', 'assign_source_categories', 'exclude_error_row', 'review_unmatched', 'confirm_suggested', 'apply_selected', 'apply_after_threshold_review']
 
     def has_add_permission(self, request): return False
     def has_delete_permission(self, request, obj=None): return False
 
     def get_queryset(self, request):
         return super().get_queryset(request).defer('original', 'rows')
+
+    @admin.action(description='Назначить пустые категории из применённого прайса')
+    def assign_source_categories(self, request, queryset):
+        from .import_service import assign_categories_from_applied
+        if not all(request.user.has_perm('inventory.' + permission) for permission in
+                   ('change_product', 'add_category', 'add_sourcecategorymap')):
+            raise PermissionDenied
+        if queryset.count() != 1:
+            self.message_user(request, 'Выберите одну загрузку.', messages.ERROR)
+            return
+        try:
+            count = assign_categories_from_applied(queryset.first().pk, actor=request.user)
+        except ValueError as exc:
+            self.message_user(request, str(exc), messages.ERROR)
+        else:
+            self.message_user(request, f'Назначено категорий товарам: {count}.')
 
     @admin.display(description='Первые 50 строк')
     def preview_rows(self, obj):

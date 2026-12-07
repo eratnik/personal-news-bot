@@ -12,7 +12,7 @@ from decimal import Decimal
 from email.message import EmailMessage
 from pathlib import Path
 from unittest import skipUnless
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -169,6 +169,28 @@ class LocalMailProtocolTests(TransactionTestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         return server
+
+    def test_poll_prioritizes_newest_unprocessed_uids(self):
+        source = Source.objects.create(name='S', supplier='S')
+        mailbox = Mailbox.objects.create(name='M', host='imap.example.test', username='user', password_env='B2B_IMAP_TEST')
+        MailFilter.objects.create(mailbox=mailbox, source=source, sender='supplier@example.test')
+        MailMessage.objects.create(mailbox=mailbox, uidvalidity='77', uid='4', status='ignored')
+        client = MagicMock()
+        client.select.return_value = ('OK', [])
+        client.response.return_value = ('UIDVALIDITY', [b'77'])
+        def uid(command, *args):
+            if command == 'search':
+                return 'OK', [b'1 2 3 4 5']
+            if args[1] == '(RFC822.SIZE INTERNALDATE)':
+                return 'OK', [b'RFC822.SIZE 4']
+            return 'OK', [(b'body', b'test')]
+        client.uid.side_effect = uid
+        with patch.dict(os.environ, {'B2B_IMAP_TEST': 'secret'}), \
+             patch('inventory.incoming_mail.imaplib.IMAP4_SSL', return_value=client), \
+             patch('inventory.incoming_mail.MAX_PER_POLL', 2), \
+             patch('inventory.incoming_mail.process_message') as process:
+            self.assertEqual(poll_mailbox(mailbox), 2)
+        self.assertEqual([call.args[2] for call in process.call_args_list], ['5', '3'])
 
     def test_imap_tls_peek_and_smtp_starttls(self):
         source = Source.objects.create(name='S', supplier='S')

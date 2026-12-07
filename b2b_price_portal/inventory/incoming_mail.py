@@ -140,7 +140,11 @@ def poll_mailbox(mailbox):
         if status != 'OK':
             raise ValueError('Не удалось получить список писем')
         processed = set(MailMessage.objects.filter(mailbox=mailbox, uidvalidity=validity).values_list('uid', flat=True))
-        pending = [value for value in values[0].split() if value.decode('ascii') not in processed][:MAX_PER_POLL]
+        # Newest UIDs first: an established mailbox may contain years of old
+        # mail, but today's price should not wait behind the entire history.
+        pending = sorted((value for value in values[0].split()
+                          if value.decode('ascii') not in processed),
+                         key=int, reverse=True)[:MAX_PER_POLL]
         for uid_bytes in pending:
             uid = uid_bytes.decode('ascii')
             status, details = client.uid('fetch', uid, '(RFC822.SIZE INTERNALDATE)')

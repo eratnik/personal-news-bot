@@ -8,5 +8,37 @@ body{font-family:system-ui,sans-serif;background:#f3f6f7;color:#283d46;margin:0}
 <section class="card"><h2>Предварительный просмотр</h2><div class="tablewrap"><table><thead id="head"></thead><tbody id="rows"></tbody></table></div></section><button type="submit">Сохранить настройки и проверить файл</button></form></main>
 <script>
 const form=document.querySelector('#setup'), status=document.querySelector('#status');
-document.querySelector('#preview').addEventListener('click',async()=>{const file=form.elements.file.files[0];if(!file){status.textContent='Сначала выберите файл.';return}const data=new FormData(form);data.set('action','preview');status.textContent='Читаем файл…';try{const response=await fetch(location.href,{method:'POST',body:data,credentials:'same-origin',headers:{'X-CSRFToken':form.querySelector('[name=csrfmiddlewaretoken]').value}});const result=await response.json();if(!response.ok)throw Error(result.error||'Ошибка чтения файла');const head=document.querySelector('#head'),body=document.querySelector('#rows');head.replaceChildren();body.replaceChildren();const hr=document.createElement('tr');for(let i=1;i<=result.width;i++){const th=document.createElement('th');th.textContent='Колонка '+i;hr.append(th)}head.append(hr);for(const row of result.rows){const tr=document.createElement('tr');for(let i=0;i<result.width;i++){const td=document.createElement('td');td.textContent=row[i]||'';tr.append(td)}body.append(tr)}for(const select of form.querySelectorAll('select[name^=col_]')){const old=select.value;select.replaceChildren(new Option('Выберите колонку',''));for(let i=1;i<=result.width;i++)select.add(new Option('Колонка '+i,i));if(Number(old)<=result.width)select.value=old}status.textContent='Показано строк: '+result.rows.length+(result.truncated_columns?'. Показаны первые 60 колонок.':'');}catch(e){status.textContent=e.message||'Не удалось показать файл.'}});
+const head=document.querySelector('#head'), body=document.querySelector('#rows');
+let previewGeneration=0;
+function clearPreview(message){
+  previewGeneration++;
+  head.replaceChildren(); body.replaceChildren();
+  for(const select of form.querySelectorAll('select[name^=col_]'))
+    select.replaceChildren(new Option('Выберите колонку',''));
+  status.textContent=message;
+}
+for(const name of ['file','sheet','encoding','delimiter'])
+  form.elements[name].addEventListener('change',()=>clearPreview('Параметры изменились. Покажите файл и выберите колонки заново.'));
+document.querySelector('#preview').addEventListener('click',async()=>{
+  const file=form.elements.file.files[0];
+  clearPreview(file?'Читаем файл…':'Сначала выберите файл.');
+  if(!file)return;
+  const generation=previewGeneration, data=new FormData(form);
+  data.set('action','preview');
+  try{
+    const response=await fetch(location.href,{method:'POST',body:data,credentials:'same-origin',headers:{'X-CSRFToken':form.querySelector('[name=csrfmiddlewaretoken]').value}});
+    const result=await response.json();
+    if(generation!==previewGeneration)return;
+    if(!response.ok)throw Error(result.error||'Ошибка чтения файла');
+    const hr=document.createElement('tr');
+    for(let i=1;i<=result.width;i++){const th=document.createElement('th');th.textContent='Колонка '+i;hr.append(th)}
+    head.append(hr);
+    for(const row of result.rows){const tr=document.createElement('tr');for(let i=0;i<result.width;i++){const td=document.createElement('td');td.textContent=row[i]??'';tr.append(td)}body.append(tr)}
+    for(const select of form.querySelectorAll('select[name^=col_]'))
+      for(let i=1;i<=result.width;i++)select.add(new Option('Колонка '+i,i));
+    status.textContent='Показано строк: '+result.rows.length+(result.truncated_columns?'. Показаны первые 60 колонок.':'');
+  }catch(e){
+    if(generation===previewGeneration)status.textContent=e.message==='Failed to fetch'?'Не удалось связаться с порталом. Повторите показ файла.':(e.message||'Не удалось показать файл.');
+  }
+});
 </script></body></html>

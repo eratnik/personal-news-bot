@@ -17,6 +17,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - name: Check preview invalidation and request races
+        run: node b2b_price_portal/tests/test_preview.cjs b2b_price_portal/inventory/templates/inventory/source_setup.html
       - name: Build Home Assistant app image
         run: docker build --tag b2b-portal-check ./b2b_price_portal
       - name: Check nginx configuration

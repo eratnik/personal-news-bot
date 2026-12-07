@@ -5,7 +5,7 @@ import os
 import re
 import ssl
 import time
-from datetime import datetime, timezone as datetime_timezone
+from datetime import datetime, timedelta, timezone as datetime_timezone
 from email import policy
 from email.utils import parseaddr
 from django.db import transaction
@@ -84,13 +84,17 @@ def process_message(mailbox, uidvalidity, uid, raw, *, received_at=None):
     if MailMessage.objects.filter(mailbox=mailbox, uidvalidity=uidvalidity, uid=uid).exists():
         return
     message = email.message_from_bytes(raw, policy=policy.default)
+    info = {'received_at': received_at,
+            'sender': str(message.get('From', ''))[:320],
+            'subject': str(message.get('Subject', ''))[:500],
+            'attachment_names': ', '.join(str(part.get_filename()) for part in message.walk() if part.get_filename())[:4000]}
     matches = matching_attachments(message, mailbox.filters.filter(active=True, source__active=True).select_related('source', 'template'))
     if not matches:
-        MailMessage.objects.create(mailbox=mailbox, uidvalidity=uidvalidity, uid=uid, status='ignored')
+        MailMessage.objects.create(mailbox=mailbox, uidvalidity=uidvalidity, uid=uid, status='ignored', **info)
         return
     if len(matches) != 1:
         MailMessage.objects.create(mailbox=mailbox, uidvalidity=uidvalidity, uid=uid,
-                                   status='review', detail='Неоднозначный источник или вложение')
+                                   status='review', detail='Неоднозначный источник или вложение', **info)
         return
     rule, part = matches[0]
     try:
@@ -103,17 +107,17 @@ def process_message(mailbox, uidvalidity, uid, raw, *, received_at=None):
             run, _ = stage_xls(rule.source, content)
         if confirm_repeated_mail_snapshot(run, received_at):
             MailMessage.objects.create(mailbox=mailbox, uidvalidity=uidvalidity, uid=uid,
-                                       status='review', detail='Получен ранее заменённый прайс', import_run=run)
+                                       status='review', detail='Получен ранее заменённый прайс', import_run=run, **info)
             return
         detail = ''
         if run.status == 'review' and can_auto_apply(run):
             detail = auto_apply_recent_mail(run, received_at)
             run.refresh_from_db()
         MailMessage.objects.create(mailbox=mailbox, uidvalidity=uidvalidity, uid=uid,
-                                   status='review' if detail else run.status, import_run=run, detail=detail)
+                                   status='review' if detail else run.status, import_run=run, detail=detail, **info)
     except Exception:
         MailMessage.objects.create(mailbox=mailbox, uidvalidity=uidvalidity, uid=uid,
-                                   status='review', detail='Ошибка проверки вложения')
+                                   status='review', detail='Ошибка проверки вложения', **info)
 
 
 def poll_mailbox(mailbox):
@@ -136,7 +140,11 @@ def poll_mailbox(mailbox):
         if not values or not values[0]:
             raise ValueError('Сервер не сообщил UIDVALIDITY')
         validity = values[0].decode('ascii')
-        status, values = client.uid('search', None, 'ALL')
+        # IMAP SINCE compares calendar dates in the message's zone. Include
+        # one preceding day and apply the precise server timestamp below.
+        since = mailbox.import_since.astimezone(datetime_timezone.utc) - timedelta(days=1)
+        month = ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec')[since.month - 1]
+        status, values = client.uid('search', None, 'SINCE', f'{since.day:02d}-{month}-{since.year}')
         if status != 'OK':
             raise ValueError('Не удалось получить список писем')
         processed = set(MailMessage.objects.filter(mailbox=mailbox, uidvalidity=validity).values_list('uid', flat=True))
@@ -149,6 +157,21 @@ def poll_mailbox(mailbox):
             uid = uid_bytes.decode('ascii')
             status, details = client.uid('fetch', uid, '(RFC822.SIZE INTERNALDATE)')
             metadata = b' '.join(x for x in details if isinstance(x, bytes))
+            try:
+                date_tuple = imaplib.Internaldate2tuple(metadata)
+                received_at = datetime.fromtimestamp(time.mktime(date_tuple), tz=datetime_timezone.utc) if date_tuple else None
+            except (KeyError, TypeError, ValueError, OverflowError, OSError):
+                received_at = None
+            if received_at is None:
+                MailMessage.objects.create(mailbox=mailbox, uidvalidity=validity, uid=uid,
+                                           status='review', detail='Не удалось подтвердить дату получения')
+                continue
+            if received_at < mailbox.import_since.replace(microsecond=0):
+                # Remember only the UID to avoid re-fetching old same-day mail;
+                # no headers or body are read or shown in the mail journals.
+                MailMessage.objects.create(mailbox=mailbox, uidvalidity=validity, uid=uid,
+                                           status='before_start')
+                continue
             size_match = re.search(rb'RFC822.SIZE\s+(\d+)', metadata)
             if status != 'OK' or not size_match or int(size_match.group(1)) > MAX_MESSAGE_BYTES:
                 MailMessage.objects.create(mailbox=mailbox, uidvalidity=validity, uid=uid,
@@ -158,11 +181,6 @@ def poll_mailbox(mailbox):
             payload = next((p[1] for p in parts if isinstance(p, tuple) and len(p) > 1), None)
             if status != 'OK' or payload is None or len(payload) > MAX_MESSAGE_BYTES:
                 raise ValueError('Не удалось безопасно прочитать письмо')
-            try:
-                date_tuple = imaplib.Internaldate2tuple(metadata)
-                received_at = datetime.fromtimestamp(time.mktime(date_tuple), tz=datetime_timezone.utc) if date_tuple else None
-            except (KeyError, TypeError, ValueError, OverflowError, OSError):
-                received_at = None
             process_message(mailbox, validity, uid, payload, received_at=received_at)
         return len(pending)
     finally:

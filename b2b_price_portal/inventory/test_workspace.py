@@ -117,6 +117,25 @@ class WorkspaceTests(TestCase):
         self.assertEqual(str(template.vat_rate), '0.2000')
         self.assertEqual(Decimal(ImportRun.objects.get().rows[0]['vat_rate']), Decimal('0.20'))
 
+    def test_mail_logs_separate_new_messages_and_escape_metadata(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from .models import Mailbox, MailMessage
+        mailbox = Mailbox.objects.create(name='M', host='imap.example.test', username='u', password_env='B2B_IMAP_TEST',
+                                         import_since=timezone.now() - timedelta(minutes=1))
+        MailMessage.objects.create(mailbox=mailbox, uidvalidity='1', uid='1', status='ignored',
+                                   sender='person@example.test', subject='<script>test</script>',
+                                   attachment_names='example.xls', received_at=timezone.now())
+        MailMessage.objects.create(mailbox=mailbox, uidvalidity='1', uid='2', status='before_start')
+        page = self.client.get(reverse('workspace_mail_log', args=['unrecognized']))
+        self.assertContains(page, 'person@example.test')
+        self.assertContains(page, '&lt;script&gt;test&lt;/script&gt;', html=False)
+        self.assertNotContains(page, '<script>test</script>')
+        self.assertNotContains(self.client.get(reverse('workspace_mail_log', args=['processed'])), 'person@example.test')
+        user = get_user_model().objects.create_user('restricted-mail', password='synthetic-password', is_staff=True)
+        self.client.force_login(user)
+        self.assertEqual(self.client.get(reverse('workspace_mail_log', args=['unrecognized'])).status_code, 403)
+
     def test_setup_rejects_unprivileged_user(self):
         source = Source.objects.create(name='Прайс', supplier='Пример')
         user = get_user_model().objects.create_user('viewer', password='synthetic-password', is_staff=True)

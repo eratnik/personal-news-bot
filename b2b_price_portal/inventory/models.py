@@ -1,6 +1,7 @@
 from django.db import models
 from django.conf import settings
 from django.core.validators import RegexValidator
+from django.utils import timezone
 
 
 class AuditEvent(models.Model):
@@ -436,6 +437,7 @@ class Mailbox(models.Model):
     folder = models.CharField('Папка', max_length=200, default='INBOX')
     active = models.BooleanField('Активен', default=True)
     scheduled_time = models.TimeField('Ежедневная проверка', null=True, blank=True)
+    import_since = models.DateTimeField('Получать письма начиная с', default=timezone.now, editable=False)
 
     class Meta:
         verbose_name = 'Почтовый ящик'
@@ -466,6 +468,10 @@ class MailMessage(models.Model):
     status = models.CharField(max_length=30)
     detail = models.CharField(max_length=250, blank=True)
     import_run = models.ForeignKey(ImportRun, null=True, blank=True, on_delete=models.PROTECT)
+    received_at = models.DateTimeField('Дата получения', null=True, blank=True)
+    sender = models.CharField('Отправитель', max_length=320, blank=True)
+    subject = models.CharField('Тема', max_length=500, blank=True)
+    attachment_names = models.TextField('Вложения', blank=True)
 
     class Meta:
         verbose_name = 'Журнал почты'

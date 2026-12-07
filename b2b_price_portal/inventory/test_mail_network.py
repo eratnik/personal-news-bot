@@ -182,7 +182,7 @@ class LocalMailProtocolTests(TransactionTestCase):
             if command == 'search':
                 return 'OK', [b'1 2 3 4 5']
             if args[1] == '(RFC822.SIZE INTERNALDATE)':
-                return 'OK', [b'RFC822.SIZE 4']
+                return 'OK', [b'RFC822.SIZE 4 INTERNALDATE ' + imaplib.Time2Internaldate(datetime.now(timezone.utc)).encode('ascii')]
             return 'OK', [(b'body', b'test')]
         client.uid.side_effect = uid
         with patch.dict(os.environ, {'B2B_IMAP_TEST': 'secret'}), \
@@ -191,6 +191,26 @@ class LocalMailProtocolTests(TransactionTestCase):
              patch('inventory.incoming_mail.process_message') as process:
             self.assertEqual(poll_mailbox(mailbox), 2)
         self.assertEqual([call.args[2] for call in process.call_args_list], ['5', '3'])
+
+    def test_only_new_mail_is_read_and_unmatched_metadata_is_recorded(self):
+        source = Source.objects.create(name='S', supplier='S')
+        message = EmailMessage(); message['From'] = 'other@example.test'; message['Subject'] = 'Новое письмо'
+        message.add_attachment(b'test', maintype='text', subtype='plain', filename='example.txt')
+        imap = self.server(ImapHandler); imap.message = message.as_bytes()
+        mailbox = Mailbox.objects.create(name='M', host='localhost', port=imap.server_address[1], username='user', password_env='B2B_IMAP_TEST_PASSWORD')
+        MailFilter.objects.create(mailbox=mailbox, source=source, sender='supplier@example.test')
+        imap.received_at = datetime.now(timezone.utc) - timedelta(minutes=5)
+        with patch.dict(os.environ, {'SSL_CERT_FILE': str(self.certfile), 'B2B_IMAP_TEST_PASSWORD': 'secret'}):
+            poll_mailbox(mailbox)
+            self.assertFalse(any('BODY.PEEK' in line for line in imap.commands))
+            self.assertEqual(MailMessage.objects.get().status, 'before_start')
+            imap.uidvalidity = 78
+            imap.received_at = datetime.now(timezone.utc)
+            poll_mailbox(mailbox)
+        new = MailMessage.objects.get(uidvalidity='78')
+        self.assertEqual((new.status, new.sender, new.subject, new.attachment_names),
+                         ('ignored', 'other@example.test', 'Новое письмо', 'example.txt'))
+        self.assertIsNotNone(new.received_at)
 
     def test_imap_tls_peek_and_smtp_starttls(self):
         source = Source.objects.create(name='S', supplier='S')
@@ -436,7 +456,8 @@ class LocalMailProtocolTests(TransactionTestCase):
         imap = self.server(ImapHandler); imap.message = mail.as_bytes()
         imap.received_at = datetime.now(timezone.utc) - timedelta(seconds=2)
         mailbox = Mailbox.objects.create(name='Входящая', host='localhost', port=imap.server_address[1],
-                    username='update@example.test', password_env='B2B_IMAP_TEST_PASSWORD')
+                    username='update@example.test', password_env='B2B_IMAP_TEST_PASSWORD',
+                    import_since=django_timezone.now() - timedelta(days=1))
         MailFilter.objects.create(mailbox=mailbox, source=source, template=template, sender='supplier@example.test')
         with patch.dict(os.environ, {'SSL_CERT_FILE': str(self.certfile), 'B2B_IMAP_TEST_PASSWORD': 'incoming-secret'}):
             poll_mailbox(mailbox)

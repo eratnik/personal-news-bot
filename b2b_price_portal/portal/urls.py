@@ -6,6 +6,7 @@ from inventory import views
 urlpatterns = [
     path('', views.staff_entry, name='staff_workspace'),
     path('workspace/<str:section>/', admin.site.admin_view(views.staff_workspace), name='staff_workspace_section'),
+    path('workspace/mail/log/<str:kind>/', admin.site.admin_view(views.workspace_mail_log), name='workspace_mail_log'),
     path('workspace/source/new/', admin.site.admin_view(views.workspace_source_create), name='workspace_source_create'),
     path('workspace/source/trust/', admin.site.admin_view(views.workspace_source_trust), name='workspace_source_trust'),
     path('workspace/source/<int:source_id>/fetch/', admin.site.admin_view(views.workspace_fetch_source), name='workspace_fetch_source'),

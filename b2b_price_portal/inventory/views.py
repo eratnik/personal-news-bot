@@ -59,6 +59,29 @@ def staff_workspace(request, section='sources'):
     return render(request, 'inventory/workspace.html', context)
 
 
+@never_cache
+@xframe_options_sameorigin
+def workspace_mail_log(request, kind):
+    from datetime import timedelta
+    from django.core.paginator import Paginator
+    from django.db.models import F, Q
+    from .models import MailMessage
+    if not request.user.has_perm('inventory.view_mailmessage'):
+        raise PermissionDenied
+    if kind not in ('processed', 'unrecognized'):
+        raise Http404
+    messages = (MailMessage.objects.exclude(status='before_start')
+        .filter(Q(received_at__gte=F('mailbox__import_since') - timedelta(seconds=1)) |
+                Q(received_at__isnull=True, created_at__gte=F('mailbox__import_since')))
+        .select_related('mailbox', 'import_run__source'))
+    if kind == 'processed':
+        messages = messages.filter(import_run__isnull=False)
+    else:
+        messages = messages.filter(import_run__isnull=True)
+    page = Paginator(messages.order_by('-received_at', '-id'), 50).get_page(request.GET.get('page'))
+    return render(request, 'inventory/mail_log.html', {'page': page, 'kind': kind})
+
+
 @require_POST
 def workspace_fetch_source(request, source_id):
     from django.contrib import messages

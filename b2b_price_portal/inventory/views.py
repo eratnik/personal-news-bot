@@ -220,6 +220,18 @@ def workspace_source_setup(request, source_id):
             currency = request.POST.get('currency', 'BYN').upper().strip()
             if currency not in ('BYN', 'RUB', 'USD', 'EUR'):
                 raise ValueError('Выберите валюту из списка')
+            vat_included = request.POST.get('vat_included') == 'on'
+            vat_rate = None
+            if vat_included:
+                try:
+                    vat_percent = Decimal(request.POST.get('vat_percent', '').strip().replace(',', '.'))
+                    if not vat_percent.is_finite() or not Decimal('0') <= vat_percent <= Decimal('100'):
+                        raise ValueError
+                    vat_rate = vat_percent / Decimal('100')
+                    if vat_rate.as_tuple().exponent < -4:
+                        raise ValueError
+                except (InvalidOperation, ValueError):
+                    raise ValueError('Укажите ставку НДС от 0 до 100%, не более двух знаков после запятой')
             stock_values = {}
             for name, value in (('stock_available', 'available'), ('stock_unavailable', 0)):
                 for item in request.POST.get(name, '').split(','):
@@ -261,7 +273,7 @@ def workspace_source_setup(request, source_id):
                     source_key_columns=source_key_columns,
                     expected_headers=expected, encoding=cfg.encoding, delimiter=cfg.delimiter,
                     currency=currency, stock_values=stock_values,
-                    vat_included=request.POST.get('vat_included') == 'on',
+                    vat_included=vat_included, vat_rate=vat_rate,
                     category_header_rows=request.POST.get('category_header_rows') == 'on',
                     manufacturer_keywords=list(keywords.values()),
                     default_manufacturer=request.POST.get('default_manufacturer', '').strip()[:200])

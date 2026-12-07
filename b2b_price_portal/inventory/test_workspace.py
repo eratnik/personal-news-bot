@@ -4,6 +4,7 @@ from django.test import TestCase
 from django.urls import reverse
 from unittest.mock import patch
 from io import BytesIO
+from decimal import Decimal
 from openpyxl import Workbook
 from django.core.files.uploadedfile import SimpleUploadedFile
 from .models import Source, SourceTemplate, ImportRun, AuditEvent, Offer, Product
@@ -94,6 +95,27 @@ class WorkspaceTests(TestCase):
         self.assertEqual(run.status, 'review')
         self.assertEqual(run.rows[0]['sku'], 'A-1')
         self.assertEqual(run.errors, [])
+
+    def test_setup_requires_and_records_vat_rate_for_gross_prices(self):
+        source = Source.objects.create(name='Прайс', supplier='Пример')
+        workbook = Workbook()
+        workbook.active.append(['Код', 'Наименование', 'Цена', 'Количество'])
+        workbook.active.append(['A-1', 'Товар', 120, 2])
+        buffer = BytesIO()
+        workbook.save(buffer)
+        url = reverse('workspace_source_setup', args=[source.pk])
+        def data(rate):
+            return {'file': SimpleUploadedFile('price.xlsx', buffer.getvalue()),
+                    'col_sku': 1, 'col_name': 2, 'col_price': 3, 'col_stock': 4,
+                    'vat_included': 'on', 'vat_percent': rate}
+        for invalid in ('', '-1', '100.01', 'NaN', '12.345'):
+            self.assertContains(self.client.post(url, data(invalid)), 'Укажите ставку НДС')
+            self.assertFalse(SourceTemplate.objects.exists())
+        self.assertEqual(self.client.post(url, data('20,00')).status_code, 302)
+        template = SourceTemplate.objects.get()
+        self.assertTrue(template.vat_included)
+        self.assertEqual(str(template.vat_rate), '0.2000')
+        self.assertEqual(Decimal(ImportRun.objects.get().rows[0]['vat_rate']), Decimal('0.20'))
 
     def test_setup_rejects_unprivileged_user(self):
         source = Source.objects.create(name='Прайс', supplier='Пример')

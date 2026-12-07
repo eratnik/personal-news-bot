@@ -157,6 +157,16 @@ class WorkspaceTests(TestCase):
         with self.assertRaises(ValueError):
             assign_categories_from_applied(run.pk)
 
+    def test_smtp_errors_are_useful_without_disclosing_server_text(self):
+        import smtplib
+        import socket
+        from .delivery import smtp_preparation_error
+        self.assertIn('авторизацию', smtp_preparation_error(smtplib.SMTPAuthenticationError(535, b'private server response')))
+        self.assertIn('DNS', smtp_preparation_error(socket.gaierror('private host')))
+        self.assertIn('вовремя', smtp_preparation_error(TimeoutError('private detail')))
+        for error in (smtplib.SMTPAuthenticationError(535, b'private server response'), socket.gaierror('private host'), TimeoutError('private detail')):
+            self.assertNotIn('private', smtp_preparation_error(error))
+
     def test_setup_rejects_unprivileged_user(self):
         source = Source.objects.create(name='Прайс', supplier='Пример')
         user = get_user_model().objects.create_user('viewer', password='synthetic-password', is_staff=True)

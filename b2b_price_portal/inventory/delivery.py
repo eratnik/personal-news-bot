@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import secrets
+import socket
 import smtplib
 import ssl
 from datetime import timedelta
@@ -12,6 +13,23 @@ from django.db import transaction
 from django.utils import timezone
 from export import PublishedRow, customer_xlsx
 from .models import AuditEvent, Delivery, DownloadToken
+
+
+def smtp_preparation_error(exc):
+    # Never include server responses, account names, passwords or message data.
+    if isinstance(exc, smtplib.SMTPAuthenticationError):
+        return 'SMTP отклонил авторизацию; проверьте настройки ящика'
+    if isinstance(exc, ssl.SSLError):
+        return 'Ошибка защищённого соединения SMTP; проверьте SSL/TLS и сертификат'
+    if isinstance(exc, socket.gaierror):
+        return 'Не удалось определить адрес SMTP-сервера; проверьте DNS и имя сервера'
+    if isinstance(exc, TimeoutError):
+        return 'SMTP-сервер не ответил вовремя; проверьте сеть и порт'
+    if isinstance(exc, ConnectionRefusedError):
+        return 'SMTP-сервер отклонил соединение; проверьте сервер и порт'
+    if isinstance(exc, KeyError):
+        return 'Не заполнены обязательные настройки SMTP'
+    return 'Ошибка подготовки или соединения SMTP'
 
 
 def issue_token(organisation, expires_at=None):
@@ -130,9 +148,9 @@ def deliver(delivery_id):
         except Exception:
             smtp.close()
             raise
-    except Exception:
+    except Exception as exc:
         state = 'pending' if delivery.attempts < 3 else 'failed'
-        Delivery.objects.filter(pk=delivery_id).update(status=state, error='Ошибка подготовки или соединения SMTP')
+        Delivery.objects.filter(pk=delivery_id).update(status=state, error=smtp_preparation_error(exc))
         return
     try:
         refused = smtp.send_message(message)

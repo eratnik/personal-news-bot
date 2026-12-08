@@ -2,7 +2,7 @@
 const $ = s => document.querySelector(s);
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const base = location.pathname.endsWith('/') ? location.pathname : location.pathname + '/';
-const state = {token:localStorage.getItem('packaging_token') || '',user:null,view:'dashboard',dashboard:[],orders:[],finance:null,filter:'all',search:'',sort:'name',sortDirection:1,group:'none'};
+const state = {token:localStorage.getItem('packaging_token') || '',user:null,view:'dashboard',dashboard:[],orders:[],finance:null,filters:{orders:'all',alerts:'all',category:'all'},search:'',sort:'name',sortDirection:1,group:'none'};
 const categories = {hot_reserve:'🔥 Резерв',new:'✦ Новинка',normal:'● Обычная'};
 const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; };
 const n = (v,precision=2) => v === null || v === undefined || v === '' ? '—' : Number(v).toLocaleString('ru-RU',{maximumFractionDigits:precision});
@@ -46,11 +46,16 @@ async function render(){
   if(state.view==='settings') return renderSettings();
 }
 function renderDashboard(){
-  head('Остатки упаковки','Прогноз рассчитывается на сегодня по последнему замеру и приходам',isAdmin()?'<button data-action="package-add" class="primary">＋ Упаковка</button>':'');
-  $('#workspace').innerHTML=`<div class="toolbar"><input id="search" type="search" placeholder="Поиск по упаковке и товарам" value="${esc(state.search)}"><select id="filter"><option value="all">Все позиции</option><option value="critical">Критичные &lt; 20 дней</option><option value="deviation">Отклонение ≥ 20%</option><option value="order">С активной заявкой</option><option value="hot_reserve">Ходовая с резервом</option><option value="new">Новинка</option><option value="normal">Обычная</option></select><select id="sort"><option value="name">По названию</option><option value="products">По товарам</option><option value="note">По примечанию</option><option value="current_price">По цене</option><option value="monthly_consumption">По расходу</option><option value="stock">По снятому остатку</option><option value="forecast">По прогнозу</option><option value="moq">По MOQ</option><option value="plan">По сумме планов</option><option value="order">По заявке</option></select><button id="sort-direction" type="button" title="Изменить направление сортировки">${state.sortDirection===1?'↑':'↓'}</button><select id="group"><option value="none">Без группировки</option><option value="category">По важности</option><option value="critical">По критичности</option><option value="order">По наличию заявки</option></select></div><div id="dashboard-table"></div>`;
-  $('#filter').value=state.filter; $('#sort').value=state.sort; $('#group').value=state.group;
+  const plan=state.dashboard.find(p=>p.plan)?.plan;
+  const planText=plan?`Планы обновлены: ${new Date(plan.imported_at).toLocaleString('ru-RU')}`:'Планы ещё не загружены';
+  head('Остатки упаковки',`Прогноз на сегодня · ${planText}`,isAdmin()?'<button data-action="plans-preview">Обновить планы</button><button data-action="package-add" class="primary">＋ Упаковка</button>':'');
+  $('#workspace').innerHTML=`<div class="toolbar"><input id="search" type="search" placeholder="Поиск по упаковке и товарам" value="${esc(state.search)}"><select id="filter-orders" aria-label="Фильтр по заявке"><option value="all">Все заявки</option><option value="with">С активной заявкой</option><option value="without">Без активной заявки</option></select><select id="filter-alerts" aria-label="Фильтр по сигналам"><option value="all">Все сигналы</option><option value="critical">Критичные &lt; 20 дней</option><option value="deviation">Отклонение ≥ 20%</option><option value="either">Критичность или отклонение</option><option value="both">Критичность и отклонение</option></select><select id="filter-category" aria-label="Фильтр по важности"><option value="all">Любая важность</option><option value="hot_reserve">Ходовая с резервом</option><option value="new">Новинка</option><option value="normal">Обычная</option></select><button id="reset-filters" type="button">Сбросить фильтры</button><select id="sort"><option value="name">По названию</option><option value="products">По товарам</option><option value="note">По примечанию</option><option value="current_price">По цене</option><option value="monthly_consumption">По расходу</option><option value="stock">По снятому остатку</option><option value="forecast">По прогнозу</option><option value="moq">По MOQ</option><option value="plan">По сумме планов</option><option value="order">По заявке</option></select><button id="sort-direction" type="button" title="Изменить направление сортировки">${state.sortDirection===1?'↑':'↓'}</button><select id="group"><option value="none">Без группировки</option><option value="category">По важности</option><option value="critical">По критичности</option><option value="order">По наличию заявки</option></select></div><div id="dashboard-table"></div>`;
+  $('#filter-orders').value=state.filters.orders; $('#filter-alerts').value=state.filters.alerts; $('#filter-category').value=state.filters.category; $('#sort').value=state.sort; $('#group').value=state.group;
   $('#search').oninput=e=>{state.search=e.target.value; drawDashboard();};
-  $('#filter').onchange=e=>{state.filter=e.target.value;drawDashboard();};
+  $('#filter-orders').onchange=e=>{state.filters.orders=e.target.value;drawDashboard();};
+  $('#filter-alerts').onchange=e=>{state.filters.alerts=e.target.value;drawDashboard();};
+  $('#filter-category').onchange=e=>{state.filters.category=e.target.value;drawDashboard();};
+  $('#reset-filters').onclick=()=>{state.filters={orders:'all',alerts:'all',category:'all'};state.search='';renderDashboard();};
   $('#sort').onchange=e=>{state.sort=e.target.value;drawDashboard();};
   $('#group').onchange=e=>{state.group=e.target.value;drawDashboard();};
   $('#sort-direction').onclick=e=>{state.sortDirection*=-1;e.target.textContent=state.sortDirection===1?'↑':'↓';drawDashboard();};
@@ -59,7 +64,10 @@ function renderDashboard(){
 function drawDashboard(){
   let rows=state.dashboard.filter(p=>{
     const text=[p.name,p.note,...p.products.map(x=>x.name)].join(' ').toLocaleLowerCase('ru');
-    return text.includes(state.search.toLocaleLowerCase('ru').trim()) && (state.filter==='all'||(state.filter==='critical'&&p.critical)||(state.filter==='deviation'&&p.deviation_alert)||(state.filter==='order'&&p.orders.length)||p.category===state.filter);
+    const orders=state.filters.orders, alerts=state.filters.alerts, category=state.filters.category;
+    const matchesOrder=orders==='all'||(orders==='with'&&p.orders.length>0)||(orders==='without'&&p.orders.length===0);
+    const matchesAlert=alerts==='all'||(alerts==='critical'&&p.critical)||(alerts==='deviation'&&p.deviation_alert)||(alerts==='either'&&(p.critical||p.deviation_alert))||(alerts==='both'&&p.critical&&p.deviation_alert);
+    return text.includes(state.search.toLocaleLowerCase('ru').trim())&&matchesOrder&&matchesAlert&&(category==='all'||p.category===category);
   });
   const groupName=p=>state.group==='category'?categories[p.category]:state.group==='critical'?(p.critical?'Критичные':'Остальные'):state.group==='order'?(p.orders.length?'С заявкой':'Без заявки'):'';
   const sortValue=p=>state.sort==='products'?p.products.map(x=>x.name).join(' '):state.sort==='stock'?p.stock?.quantity:state.sort==='plan'?p.plan?.total:state.sort==='order'?p.orders.reduce((sum,o)=>sum+Number(o.remaining),0):p[state.sort];

@@ -60,6 +60,17 @@ class IntegrationTests(unittest.TestCase):
         dashboard=self.client.get('/api/dashboard',headers=self.admin).json()
         self.assertEqual(next(p for p in dashboard if p['id']==pid)['monthly_consumption'],'18.75')
 
+    def test_sales_name_fallback_accepts_multiple_skus_for_same_packaging(self):
+        pid=self.package_and_product()
+        self.client.post('/api/products/assign-skus',headers=self.admin,json=[{'name':'Товар','sku':'456','packaging_id':pid}])
+        book=Workbook();sheet=book.active
+        sheet.cell(13,1,'Артикул');sheet.cell(13,3,'Номенклатура')
+        sheet.cell(14,1,'unknown');sheet.cell(14,3,'Товар');sheet.cell(14,10,10)
+        upload={'file':('sales.xlsx',workbook_bytes(book),'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')}
+        preview=self.client.post('/api/import/sales',headers=self.admin,files=upload).json()
+        self.assertEqual(preview['unmatched'],[])
+        self.assertEqual(preview['changes'][0]['new'],'10.00')
+
     def test_public_plan_uses_sku_and_ignores_total_column(self):
         self.package_and_product()
         settings={'opening_debt':'0','telegram_chat':'','telegram_time':'09:00','google_url':'https://docs.google.com/spreadsheets/d/example/edit'}
@@ -79,6 +90,82 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(response.status_code,200)
             self.assertEqual(self.client.get('/api/dashboard',headers=self.admin).json()[0]['plan']['total'],'11')
             self.assertEqual(self.client.post('/api/import/plans?apply=true&source_hash=wrong',headers=self.admin).status_code,409)
+
+    def test_explicit_sku_assignment_is_atomic_and_improves_plan_matching(self):
+        first=self.package_and_product()
+        second=self.client.post('/api/packaging',headers=self.admin,json={'name':'Другая коробка'}).json()['id']
+        self.client.post('/api/products',headers=self.admin,json={'name':'Без артикула','packaging_id':first})
+        assignment=[{'name':'Без артикула','sku':'456','packaging_id':first},{'name':'Новый товар','sku':'789','packaging_id':second}]
+        self.assertEqual(self.client.post('/api/products/assign-skus',headers=self.worker,json=assignment).status_code,403)
+        result=self.client.post('/api/products/assign-skus',headers=self.admin,json=assignment)
+        self.assertEqual(result.status_code,200)
+        dashboard=self.client.get('/api/dashboard',headers=self.admin).json()
+        first_items=next(p['products'] for p in dashboard if p['id']==first)
+        self.assertEqual(sum(p['name']=='Без артикула' for p in first_items),1)
+        self.assertEqual(next(p['sku'] for p in first_items if p['name']=='Без артикула'),'456')
+        self.assertEqual(self.client.post('/api/products/assign-skus',headers=self.admin,json=assignment).json()['created_or_updated'],[])
+        conflict=[{'name':'Промежуточный','sku':'999','packaging_id':first},{'name':'Неверная связь','sku':'789','packaging_id':first}]
+        self.assertEqual(self.client.post('/api/products/assign-skus',headers=self.admin,json=conflict).status_code,409)
+        dashboard=self.client.get('/api/dashboard',headers=self.admin).json()
+        self.assertNotIn('999',[p['sku'] for box in dashboard for p in box['products']])
+
+    def test_plans_use_only_sku_and_suggestions_require_explicit_assignment(self):
+        first=self.package_and_product()
+        second=self.client.post('/api/packaging',headers=self.admin,json={'name':'Другая коробка'}).json()['id']
+        self.client.post('/api/products',headers=self.admin,json={'name':'Другой','sku':'456','packaging_id':second})
+        settings={'opening_debt':'0','telegram_chat':'','telegram_time':'09:00','google_url':'https://docs.google.com/spreadsheets/d/example/edit'}
+        self.client.put('/api/settings',headers=self.admin,json=settings)
+        book=Workbook();sheet=book.active;sheet.title='план '
+        sheet.append(['коробка','артикул','название товара','план озон','план вб','итого план'])
+        sheet.append(['Коробка',999,'Товар',4,7,999])
+        sheet.append(['Коробка',456,'Товар',5,0,999])
+        data=workbook_bytes(book)
+        class FakeResponse:
+            def __enter__(self): return self
+            def __exit__(self,*args): return False
+            def read(self,*args): return data
+        with patch('urllib.request.urlopen',return_value=FakeResponse()):
+            preview=self.client.post('/api/import/plans',headers=self.admin).json()
+            changes={x['id']:x['total'] for x in preview['changes']}
+            self.assertEqual(changes[first],'0')
+            self.assertEqual(changes[second],'5')
+            self.assertEqual(preview['matching']['sku'],1)
+            self.assertEqual(len(preview['conflicts']),1)
+            self.assertEqual(preview['conflicts'][0]['expected_packaging_id'],second)
+            self.assertEqual(preview['conflicts'][0]['packaging_current'],'Другая коробка')
+            self.assertEqual(preview['unmatched'][0]['sku'],'999')
+            self.assertEqual(preview['unmatched'][0]['suggested_packaging_id'],first)
+            self.assertEqual(preview['unmatched'][0]['suggestion_source'],'name')
+            assignment=[{'name':'Товар','sku':'999','packaging_id':first}]
+            self.assertEqual(self.client.post('/api/products/assign-skus',headers=self.admin,json=assignment).status_code,200)
+            self.assertEqual(self.client.post('/api/import/plans?apply=true&source_hash='+preview['source_hash'],headers=self.admin).status_code,409)
+            preview=self.client.post('/api/import/plans',headers=self.admin).json()
+            self.assertEqual(preview['unmatched'],[])
+            self.assertEqual({x['id']:x['total'] for x in preview['changes']}[first],'11')
+            move={'name':'Другой','sku':'456','packaging_id':first,'expected_packaging_id':second}
+            wrong={**move,'expected_packaging_id':first}
+            self.assertEqual(self.client.post('/api/products/assign-skus',headers=self.admin,json=[wrong]).status_code,409)
+            self.assertEqual(self.client.post('/api/products/assign-skus',headers=self.admin,json=[move]).status_code,200)
+            self.assertEqual(self.client.post('/api/import/plans?apply=true&source_hash='+preview['source_hash'],headers=self.admin).status_code,409)
+            updated=self.client.post('/api/import/plans',headers=self.admin).json()
+            self.assertEqual(updated['conflicts'],[])
+            self.assertEqual({x['id']:x['total'] for x in updated['changes']}[first],'16')
+
+    def test_conflicting_product_and_packaging_do_not_get_suggested(self):
+        self.package_and_product()
+        self.client.post('/api/packaging',headers=self.admin,json={'name':'Другая коробка'})
+        self.client.put('/api/settings',headers=self.admin,json={'opening_debt':'0','telegram_chat':'','telegram_time':'09:00','google_url':'https://docs.google.com/spreadsheets/d/example/edit'})
+        book=Workbook();sheet=book.active;sheet.title='план '
+        sheet.append(['коробка','артикул','название товара','план озон','план вб','итого план'])
+        sheet.append(['Другая коробка',999,'Товар',4,7,0]);data=workbook_bytes(book)
+        class FakeResponse:
+            def __enter__(self): return self
+            def __exit__(self,*args): return False
+            def read(self,*args): return data
+        with patch('urllib.request.urlopen',return_value=FakeResponse()):
+            row=self.client.post('/api/import/plans',headers=self.admin).json()['unmatched'][0]
+        self.assertIsNone(row['suggested_packaging_id'])
+        self.assertIn('разные позиции',row['message'])
 
     def test_migration_reports_bad_cells_preserves_duplicate_sku_products_and_is_one_time(self):
         book=Workbook();book.remove(book.active)

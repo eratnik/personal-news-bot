@@ -2,3 +2,4 @@
 .periods{margin-top:16px;max-width:520px}.periods summary{cursor:pointer;color:var(--teal);font-weight:650;margin-bottom:10px}
 .group-row td{background:#edf5f3;color:#315d57;font-weight:700}.user-row{padding:5px 0;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 #stock-warning ul,#delivery-preview ul{max-height:120px;overflow:auto;margin:8px 0;padding-left:22px}
+.plan-issues{min-width:1040px;table-layout:fixed}.plan-issues th:nth-child(1){width:64px}.plan-issues th:nth-child(2){width:105px}.plan-issues th:nth-child(3){width:240px}.plan-issues th:nth-child(4){width:170px}.plan-issues th:nth-child(5){width:195px}.plan-issues th:nth-child(6){width:240px}.plan-issues td{overflow-wrap:anywhere}.plan-issues select{width:100%;max-width:220px}

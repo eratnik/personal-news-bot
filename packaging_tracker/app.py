@@ -18,7 +18,7 @@ from decimal import Decimal
 import jwt
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
-from fastapi import Depends, FastAPI, HTTPException, UploadFile, Request
+from fastapi import Body, Depends, FastAPI, HTTPException, UploadFile, Request
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.responses import FileResponse
@@ -40,7 +40,7 @@ dummy_password_hash = passwords.hash(secrets.token_urlsafe(24))
 login_lock = threading.Lock()
 login_failures = {}
 bearer = HTTPBearer()
-app = FastAPI(title="Учёт упаковки", version="0.1.1",openapi_url=None)
+app = FastAPI(title="Учёт упаковки", version="0.1.2",openapi_url=None)
 app.mount('/static',StaticFiles(directory=Path(__file__).parent / 'static'),name='static')
 app.mount('/swagger-ui',StaticFiles(directory=swagger_ui_path),name='swagger-ui')
 
@@ -499,6 +499,10 @@ class ProductInput(BaseModel):
     note: str = ''
 
 
+class ProductAssignment(ProductInput):
+    expected_packaging_id: int | None = None
+
+
 @app.post('/api/products', status_code=201)
 def create_product(data: ProductInput, user=Depends(admin)):
     with database() as db:
@@ -508,6 +512,51 @@ def create_product(data: ProductInput, user=Depends(admin)):
             raise HTTPException(409,'Артикул уже существует или упаковка не найдена')
         audit(db,user['id'],'products',cursor.lastrowid,'create',new=data.model_dump(mode='json'))
         return {'id':cursor.lastrowid}
+
+
+@app.post('/api/products/assign-skus')
+def assign_product_skus(items: list[ProductAssignment] = Body(...,min_length=1,max_length=1000), user=Depends(admin)):
+    """Explicitly link unrecognized marketplace SKUs to selected packaging."""
+    from importers import key
+    selections = {}
+    for item in items:
+        sku = (item.sku or '').strip()
+        if not sku or not item.name.strip():
+            raise HTTPException(422,'Для каждой связи нужны артикул и наименование товара')
+        normalized = key(sku)
+        if normalized in selections and selections[normalized].packaging_id != item.packaging_id:
+            raise HTTPException(422,'Один и тот же артикул нельзя привязать к разным упаковкам')
+        selections.setdefault(normalized,item)
+    with database() as db:
+        db.execute('BEGIN IMMEDIATE')
+        changes = []
+        try:
+            for sku_key,item in selections.items():
+                if not db.execute("SELECT 1 FROM packaging WHERE id=? AND status='active'",(item.packaging_id,)).fetchone():
+                    raise HTTPException(409,'Выбранная упаковка не найдена или перемещена в архив')
+                existing = next((p for p in db.execute('SELECT * FROM products WHERE sku IS NOT NULL') if key(p['sku']) == sku_key),None)
+                if existing:
+                    if existing['packaging_id'] != item.packaging_id:
+                        if item.expected_packaging_id != existing['packaging_id']:
+                            raise HTTPException(409,'Артикул уже привязан к другой упаковке; проверьте справочник')
+                        db.execute('UPDATE products SET packaging_id=? WHERE id=?',(item.packaging_id,existing['id']))
+                        audit(db,user['id'],'products',existing['id'],'move_sku',old={'sku':existing['sku'],'packaging_id':existing['packaging_id']},new={'sku':existing['sku'],'packaging_id':item.packaging_id})
+                        changes.append({'id':existing['id'],'sku':existing['sku']})
+                    continue
+                candidates = [p for p in db.execute('SELECT * FROM products WHERE packaging_id=? AND (sku IS NULL OR sku=\'\')',(item.packaging_id,)) if key(p['name']) == key(item.name)]
+                if len(candidates) == 1:
+                    old = candidates[0]
+                    db.execute('UPDATE products SET sku=? WHERE id=?',((item.sku or '').strip(),old['id']))
+                    audit(db,user['id'],'products',old['id'],'assign_sku',old={'sku':old['sku']},new={'sku':(item.sku or '').strip(),'packaging_id':item.packaging_id})
+                    changes.append({'id':old['id'],'sku':(item.sku or '').strip()})
+                else:
+                    cursor = db.execute('INSERT INTO products(name,sku,packaging_id,note) VALUES(?,?,?,?)',
+                                        (item.name.strip(),(item.sku or '').strip(),item.packaging_id,item.note))
+                    audit(db,user['id'],'products',cursor.lastrowid,'create',new=item.model_dump(mode='json'))
+                    changes.append({'id':cursor.lastrowid,'sku':(item.sku or '').strip()})
+        except sqlite3.IntegrityError:
+            raise HTTPException(409,'Один из артикулов уже существует; обновите список и повторите')
+        return {'created_or_updated':changes}
 
 
 @app.put('/api/products/{product_id}')
@@ -585,7 +634,8 @@ async def import_sales(file: UploadFile, months: int = 12, apply: bool = False, 
             product = by_sku.get(key(item.sku))
             if not product:
                 names = by_name.get(key(item.name),[])
-                product = names[0] if len(names) == 1 else None
+                packaging_ids = {candidate['packaging_id'] for candidate in names}
+                product = names[0] if names and len(packaging_ids) == 1 else None
             if not product:
                 unmatched.append({'row':item.row,'sku':item.sku,'name':item.name})
             elif item.norm is None:
@@ -721,34 +771,71 @@ def import_plans(apply: bool = False, source_hash: str | None = None, user=Depen
             raise ValueError('Таблица превышает 30 МБ')
         rows, issues = parse_plan(raw)
         canonical = json.dumps({'rows':rows,'issues':issues},ensure_ascii=False,sort_keys=True,default=str).encode('utf-8')
-        digest = hashlib.sha256(canonical).hexdigest()
-        if apply and source_hash and source_hash != digest:
-            raise HTTPException(409,'Таблица изменилась после предварительного просмотра; проверьте её заново')
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(422,'Не удалось загрузить публичную таблицу планов: '+str(exc)) from exc
     with database() as db:
-        products = db.execute('SELECT * FROM products').fetchall()
-        packages = db.execute("SELECT * FROM packaging WHERE status='active'").fetchall()
+        if apply:
+            db.execute('BEGIN IMMEDIATE')
+        products = db.execute('SELECT * FROM products ORDER BY id').fetchall()
+        packages = db.execute("SELECT * FROM packaging WHERE status='active' ORDER BY id").fetchall()
+        mapping_state = {'products':[(p['id'],p['sku'],p['name'],p['packaging_id']) for p in products],
+                         'packages':[(p['id'],p['name']) for p in packages]}
+        digest = hashlib.sha256(canonical+json.dumps(mapping_state,ensure_ascii=False,sort_keys=True).encode('utf-8')).hexdigest()
+        if apply and source_hash and source_hash != digest:
+            raise HTTPException(409,'Таблица или связи изменились после предварительного просмотра; проверьте их заново')
         by_sku = {key(p['sku']):p['packaging_id'] for p in products if p['sku']}
         by_name = {}
         for product in products:
             by_name.setdefault(key(product['name']),set()).add(product['packaging_id'])
         by_package = {key(p['name']):p['id'] for p in packages}
         totals = {p['id']:[Decimal(0),Decimal(0)] for p in packages}
+        package_names = {p['id']:p['name'] for p in packages}
         unmatched = []
+        conflicts = []
+        matching = {'sku':0,'suggested_name':0,'suggested_packaging':0}
         for row in rows:
             package_id = by_sku.get(key(row['sku'])) if row['sku'] else None
-            names = by_name.get(key(row['name']),set())
-            if package_id is None and len(names) == 1:
-                package_id = next(iter(names))
-            if package_id is None:
-                package_id = by_package.get(key(row['packaging']))
             if package_id not in totals:
                 if row['ozon'] or row['wb']:
-                    unmatched.append({'row':row['row'],'sku':row['sku'],'name':row['name'],'packaging':row['packaging']})
+                    suggestion = None
+                    suggestion_source = None
+                    if package_id is not None:
+                        reason = 'Артикул найден, но упаковка находится в архиве'
+                    elif not row['sku']:
+                        reason = 'В таблице не указан артикул'
+                    elif not row['packaging'] or row['packaging'] == '#N/A':
+                        reason = 'Артикул не найден, упаковка в таблице не указана'
+                    else:
+                        reason = 'Артикул не найден; такой упаковки нет среди активных'
+                    if package_id is None and row['sku']:
+                        names = {p for p in by_name.get(key(row['name']),set()) if p in totals}
+                        box_id = by_package.get(key(row['packaging']))
+                        if names and box_id is not None and box_id not in names:
+                            reason = 'Название товара и упаковка в таблице указывают на разные позиции'
+                        elif len(names) == 1:
+                            suggestion = next(iter(names))
+                            suggestion_source = 'name'
+                        elif box_id is not None:
+                            suggestion = box_id
+                            suggestion_source = 'packaging'
+                        if suggestion is not None:
+                            reason = 'Артикул не найден; проверьте предложенную упаковку'
+                            matching['suggested_'+suggestion_source] += 1
+                    unmatched.append({'row':row['row'],'sku':row['sku'],'name':row['name'],'packaging':row['packaging'],
+                                      'ozon':str(row['ozon']),'wb':str(row['wb']),'message':reason,
+                                      'linkable':bool(row['sku'] and row['name'] and key(row['sku']) not in by_sku),
+                                      'suggested_packaging_id':suggestion,'suggestion_source':suggestion_source})
                 continue
+            if row['ozon'] or row['wb']:
+                matching['sku'] += 1
+                source_box = key(row['packaging'])
+                if source_box and not source_box.startswith('#') and source_box not in ('-','нет данных') and source_box != key(package_names[package_id]):
+                    conflicts.append({'row':row['row'],'sku':row['sku'],'name':row['name'],'packaging':row['packaging'],
+                                      'packaging_current':package_names[package_id], 'expected_packaging_id':package_id,
+                                      'ozon':str(row['ozon']),'wb':str(row['wb']),'linkable':True,'conflict':True,
+                                      'message':'Артикул найден, но упаковка в таблице отличается; учтена упаковка из справочника'})
             totals[package_id][0] += row['ozon']
             totals[package_id][1] += row['wb']
         if apply and issues:
@@ -762,7 +849,7 @@ def import_plans(apply: bool = False, source_hash: str | None = None, user=Depen
                 db.execute('INSERT INTO mp_plans(imported_at,packaging_id,ozon,wb) VALUES(?,?,?,?)',
                            (now,record['id'],record['ozon'],record['wb']))
                 audit(db,user['id'],'mp_plans',record['id'],'import',old=dict(previous) if previous else None,new=record)
-        return {'applied':apply,'changes':changes,'unmatched':unmatched,'issues':issues,'source_hash':digest}
+        return {'applied':apply,'changes':changes,'unmatched':unmatched,'conflicts':conflicts,'issues':issues,'matching':matching,'source_hash':digest}
 
 
 @app.get('/api/export/{kind}.xlsx')

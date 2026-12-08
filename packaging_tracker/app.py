@@ -306,6 +306,7 @@ class OrderInput(BaseModel):
 class DeliveryItemInput(BaseModel):
     order_id: int | None = None
     packaging_id: int | None = None
+    expected_remaining: Decimal | None = Field(default=None,ge=0,allow_inf_nan=False)
     quantity: Decimal = Field(gt=0, allow_inf_nan=False)
     price: Decimal = Field(ge=0, allow_inf_nan=False)
     force_closed: bool = False
@@ -404,7 +405,12 @@ def create_delivery(data: DeliveryInput, user=Depends(current_user)):
         cursor = db.execute('INSERT INTO deliveries(day,author,created_at) VALUES(?,?,?)',(data.day.isoformat(),user['id'],datetime.now(timezone.utc).isoformat()))
         for item in data.items:
             order = db.execute('SELECT * FROM orders WHERE id=?',(item.order_id,)).fetchone()
-            if not order or order['cancelled'] or remaining(db,order) <= 0:
+            if not order or order['cancelled']:
+                raise HTTPException(422, 'Активная заявка не найдена')
+            current_remaining = remaining(db,order)
+            if item.expected_remaining is not None and current_remaining != item.expected_remaining:
+                raise HTTPException(409,'Заявка изменилась после предварительного просмотра; обновите данные')
+            if current_remaining <= 0:
                 raise HTTPException(422, 'Активная заявка не найдена')
             db.execute('INSERT INTO delivery_items(delivery_id,packaging_id,order_id,quantity,price,force_closed) VALUES(?,?,?,?,?,?)',
                        (cursor.lastrowid,order['packaging_id'],order['id'],str(item.quantity),str(item.price),int(item.force_closed)))

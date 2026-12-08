@@ -133,6 +133,14 @@ class IntegrationTests(unittest.TestCase):
         items=next(x for x in self.client.get('/api/stocktakes',headers=self.worker).json() if x['id']==stocktake)['items']
         self.assertEqual({x['packaging_id']:x['quantity'] for x in items},{first:'15',second:'20'})
 
+    def test_delivery_preview_rejects_stale_order_without_partial_write(self):
+        pid=self.package_and_product()
+        order=self.client.post('/api/orders',headers=self.admin,json={'packaging_id':pid,'quantity':100,'day':str(date.today())}).json()['id']
+        body={'day':str(date.today()),'items':[{'order_id':order,'quantity':30,'price':'1','expected_remaining':100}]}
+        self.assertEqual(self.client.post('/api/deliveries',headers=self.worker,json=body).status_code,201)
+        self.assertEqual(self.client.post('/api/deliveries',headers=self.worker,json=body).status_code,409)
+        self.assertEqual(len(self.client.get('/api/finance',headers=self.admin).json()['deliveries']),1)
+
     def test_excel_exports_have_month_and_year_totals(self):
         pid=self.package_and_product()
         order=self.client.post('/api/orders',headers=self.admin,json={'packaging_id':pid,'quantity':10,'day':'2026-01-05'}).json()['id']

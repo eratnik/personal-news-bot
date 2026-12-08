@@ -2,7 +2,7 @@ import unittest
 from datetime import date, datetime, timezone
 from decimal import Decimal as D
 
-from domain import Movement, consumption, debt, delivery_total, deviation, forecast, order_remaining
+from domain import Movement, allocated_delivery_totals, consumption, debt, delivery_total, deviation, forecast, order_remaining
 
 
 class DomainTests(unittest.TestCase):
@@ -32,6 +32,12 @@ class DomainTests(unittest.TestCase):
         total = delivery_total([(D(3), D('0.19'))])
         self.assertEqual(total, D('0.68'))
         self.assertEqual(debt(D('10.00'), [total], [D('2.00')]), D('8.68'))
+
+    def test_delivery_line_rounding_matches_document_total(self):
+        lines=[(D(1),D('0.005')) for _ in range(100)]
+        allocated=allocated_delivery_totals(lines)
+        self.assertEqual(sum(allocated),delivery_total(lines))
+        self.assertTrue(all(x>=0 for x in allocated))
 
     def test_consumption_linear_percentile(self):
         self.assertEqual(consumption([D(0), D(10), D(20), D(30)]), D('18.75'))

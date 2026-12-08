@@ -283,7 +283,7 @@ def update_package(package_id: int, item: Package, user=Depends(admin)):
 
 
 from datetime import date
-from domain import Movement, decimal, delivery_total, deviation, forecast, order_remaining, debt
+from domain import Movement, decimal, delivery_total, allocated_delivery_totals, deviation, forecast, order_remaining, debt
 
 
 class StockItem(BaseModel):
@@ -788,14 +788,15 @@ def export_xlsx(kind: Literal['orders','deliveries','payments'], user=Depends(cu
         elif kind == 'deliveries':
             sheet.append(['Дата','Упаковка','Количество','Цена без НДС, BYN','Сумма с НДС, BYN','Автор'])
             for row in db.execute('SELECT d.day,p.name,di.quantity,di.price,u.login,d.id AS delivery_id FROM delivery_items di JOIN deliveries d ON d.id=di.delivery_id JOIN packaging p ON p.id=di.packaging_id JOIN users u ON u.id=d.author ORDER BY d.day,d.id,di.id'):
-                amount = delivery_total([(decimal(row['quantity']),decimal(row['price']))])
-                sheet.append([row['day'],row['name'],float(decimal(row['quantity'])),float(decimal(row['price'])),float(amount),row['login']])
-                group = delivery_groups.setdefault(row['delivery_id'],{'day':row['day'],'lines':[]})
+                group = delivery_groups.setdefault(row['delivery_id'],{'day':row['day'],'lines':[],'rows':[]})
                 group['lines'].append((decimal(row['quantity']),decimal(row['price'])))
+                group['rows'].append(dict(row))
             for group in delivery_groups.values():
                 amount = delivery_total(group['lines'])
                 totals_month[group['day'][:7]] += amount
                 totals_year[group['day'][:4]] += amount
+                for row,line_total in zip(group['rows'],allocated_delivery_totals(group['lines'])):
+                    sheet.append([row['day'],row['name'],float(decimal(row['quantity'])),float(decimal(row['price'])),float(line_total),row['login']])
         else:
             sheet.append(['Дата','Оплачено с НДС, BYN','Примечание','Автор'])
             for row in db.execute('SELECT p.*,u.login FROM payments p JOIN users u ON u.id=p.author ORDER BY p.day,p.id'):

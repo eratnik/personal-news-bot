@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, ROUND_HALF_UP, ROUND_FLOOR
 from typing import Iterable, Sequence
 
 ZERO = Decimal("0")
@@ -60,6 +60,17 @@ def order_remaining(ordered: Decimal, deliveries: Iterable[tuple[Decimal, bool]]
 
 def delivery_total(lines: Iterable[tuple[Decimal, Decimal]]) -> Decimal:
     return money(sum((quantity * price for quantity, price in lines), ZERO) * Decimal("1.20"))
+
+
+def allocated_delivery_totals(lines: Sequence[tuple[Decimal, Decimal]]) -> list[Decimal]:
+    """Allocate document VAT rounding so row amounts add up to the document total."""
+    raw = [quantity * price * Decimal('1.20') for quantity,price in lines]
+    allocated = [value.quantize(MONEY,rounding=ROUND_FLOOR) for value in raw]
+    cents = int((money(sum(raw,ZERO))-sum(allocated,ZERO))/MONEY)
+    order = sorted(range(len(raw)),key=lambda i:(raw[i]-allocated[i],-i),reverse=True)
+    for index in order[:cents]:
+        allocated[index] += MONEY
+    return allocated
 
 
 def debt(opening: Decimal, deliveries: Iterable[Decimal], payments: Iterable[Decimal]) -> Decimal:

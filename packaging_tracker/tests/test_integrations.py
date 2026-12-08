@@ -169,5 +169,19 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(sheet['A4'].value,'2026')
             self.assertEqual(sheet['B4'].value,expected)
 
+    def test_delivery_export_rows_add_up_to_document_total(self):
+        day='2026-01-05'
+        items=[]
+        for index in range(3):
+            package=self.client.post('/api/packaging',headers=self.admin,json={'name':'Коробка '+str(index)}).json()['id']
+            order=self.client.post('/api/orders',headers=self.admin,json={'packaging_id':package,'quantity':1,'day':day}).json()['id']
+            items.append({'order_id':order,'quantity':1,'price':'0.01'})
+        self.client.post('/api/deliveries',headers=self.worker,json={'day':day,'items':items})
+        content=self.client.get('/api/export/deliveries.xlsx',headers=self.admin).content
+        book=load_workbook(BytesIO(content),data_only=True)
+        rows=list(book['История приходов'].iter_rows(min_row=2,values_only=True))
+        self.assertAlmostEqual(sum(row[4] for row in rows),0.04)
+        self.assertEqual(book['Итоги']['B2'].value,0.04)
+
 
 if __name__ == '__main__': unittest.main()

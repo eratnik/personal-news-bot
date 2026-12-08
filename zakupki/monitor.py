@@ -1,5 +1,6 @@
 import csv
 import hashlib
+import hmac
 import html
 import io
 import ipaddress
@@ -34,7 +35,7 @@ TOKEN = secrets.token_urlsafe(32)
 EDITOR_PORT = 8100
 EDITOR_SESSION = "__Host-purchase_session"
 EDITOR_LOGIN = "__Host-purchase_login"
-EDITOR_SESSION_SECONDS = 12 * 3600
+EDITOR_SESSION_SECONDS = 7 * 86400
 EDITOR_ACTIONS = frozenset({"add", "watch", "remove", "model_bind", "model_clear", "model_missing"})
 IMPORT_LIMIT = 5 * 1024 * 1024
 XLSX_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
@@ -86,6 +87,9 @@ def initialize():
             ) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS offers_item ON offers(item, snapshot);
             CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value INTEGER);
+            CREATE TABLE IF NOT EXISTS editor_sessions (
+                id_hash TEXT PRIMARY KEY, expires INTEGER NOT NULL, csrf TEXT NOT NULL, account_tag BLOB NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS goal_alerts (
                 chat TEXT NOT NULL, item TEXT NOT NULL, target_type TEXT NOT NULL, target INTEGER NOT NULL,
                 PRIMARY KEY(chat,item)
@@ -1271,7 +1275,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     problem_text = (error if not add_error else "") or LAST_ERROR
     problem = f'<p class="error" role="alert">{esc(problem_text)}</p>' if problem_text else ""
     form_problem = f'<p class="error" role="alert">{esc(add_error)}</p>' if add_error else ""
-    table = (f'<div class="table" role="region" aria-label="Список наблюдения" tabindex="0">'
+    table = (f'<div class="table watch-scroll" role="region" aria-label="Список наблюдения" tabindex="0">'
              f'<table class="watch-table"><thead><tr><th>Товар</th><th>Закупка</th>'
              f'<th>Мин. за 90 дней</th><th>Конкуренты</th><th>Цель</th>'
              f'<th>Сигнал</th><th>Комментарий</th><th aria-label="Действия"></th></tr></thead><tbody>{"".join(cards)}</tbody></table></div>'
@@ -1349,6 +1353,9 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     .signal{{display:inline-block;padding:4px 8px;border-radius:6px;background:#e1f2e9;color:#164e38}}
     .signal-2{{background:#fff0cf;color:#704600}} .signal-3{{background:#e8eff9;color:#234566}}
     .watch-table{{min-width:800px;table-layout:fixed;font-variant-numeric:tabular-nums}}
+    .watch-scroll{{max-height:70vh;max-height:70dvh}}
+    .watch-table thead th{{position:sticky;top:0;z-index:1;background:#f7faf9;
+      box-shadow:inset 0 -1px #dce6e3}}
     .watch-table th,.watch-table td{{padding:10px 8px;white-space:normal;overflow-wrap:anywhere;vertical-align:middle}}
     .watch-table th:nth-child(1){{width:20%}}
     .watch-table th:nth-child(2){{width:11%}}
@@ -1652,8 +1659,6 @@ class EditorHandler(Handler):
     editor = True
     proxy_ip = None
     credentials = ()
-    sessions = {}
-    session_lock = threading.Lock()
 
     def allowed_proxy(self):
         if self.client_address[0] != self.proxy_ip:
@@ -1674,12 +1679,16 @@ class EditorHandler(Handler):
     def verify_request(self):
         if not self.allowed_proxy():
             return False
-        self.session_id = self.cookie(EDITOR_SESSION)
-        with self.session_lock:
-            session = self.sessions.get(self.session_id)
-        if session and session[0] > time.monotonic():
-            self.csrf_token = session[1]
-            return True
+        session_id = self.cookie(EDITOR_SESSION)
+        if session_id:
+            self.session_hash = hashlib.sha256(session_id.encode()).hexdigest()
+            with database() as db:
+                session = db.execute("SELECT csrf, account_tag FROM editor_sessions WHERE id_hash=? AND expires>?",
+                                     (self.session_hash, int(time.time()))).fetchone()
+            if session and any(secrets.compare_digest(session["account_tag"],
+                    hmac.digest(entry, self.session_hash.encode(), "sha256")) for entry in self.credentials):
+                self.csrf_token = session["csrf"]
+                return True
         if self.command == "GET":
             self.login_page()
         else:
@@ -1738,18 +1747,20 @@ class EditorHandler(Handler):
             self.login_page("Неверный логин или пароль.", 401)
             return
         session_id = secrets.token_urlsafe(32)
-        now = time.monotonic()
+        now = int(time.time())
+        session_hash = hashlib.sha256(session_id.encode()).hexdigest()
         old_session_id = self.cookie(EDITOR_SESSION)
-        with self.session_lock:
-            for key, session in list(self.sessions.items()):
-                if session[0] <= now or key == old_session_id:
-                    self.sessions.pop(key)
-            self.sessions[session_id] = (now + EDITOR_SESSION_SECONDS, secrets.token_urlsafe(32))
+        with database() as db:
+            db.execute("DELETE FROM editor_sessions WHERE expires<=? OR id_hash=?",
+                       (now, hashlib.sha256(old_session_id.encode()).hexdigest()))
+            db.execute("INSERT INTO editor_sessions VALUES (?,?,?,?)",
+                       (session_hash, now + EDITOR_SESSION_SECONDS, secrets.token_urlsafe(32),
+                        hmac.digest(digest, session_hash.encode(), "sha256")))
         self.redirect_to_main(session_id, EDITOR_SESSION_SECONDS)
 
     def logout(self):
-        with self.session_lock:
-            self.sessions.pop(self.session_id, None)
+        with database() as db:
+            db.execute("DELETE FROM editor_sessions WHERE id_hash=?", (self.session_hash,))
         self.redirect_to_main("", 0)
 
     def redirect_to_main(self, session_id, age):

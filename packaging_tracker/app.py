@@ -455,6 +455,12 @@ def update_delivery(delivery_id: int, data: DeliveryInput, user=Depends(admin)):
                 order = db.execute('SELECT * FROM orders WHERE id=?',(item.order_id,)).fetchone()
                 if not order or (order['cancelled'] and item.order_id not in previously_linked_orders):
                     raise HTTPException(422,'Заявка не найдена или отменена')
+                if item.order_id not in previously_linked_orders:
+                    available = remaining(db,order)
+                    if item.expected_remaining is not None and available != item.expected_remaining:
+                        raise HTTPException(409,'Заявка изменилась после предварительного просмотра; обновите данные')
+                    if available <= 0:
+                        raise HTTPException(422,'Активная заявка не найдена')
                 package_id = order['packaging_id']
             else:
                 package_id = item.packaging_id
@@ -844,6 +850,8 @@ def check_notifications(daily=False):
             existing = {row['packaging_id']:dict(row) for row in db.execute('SELECT * FROM notification_state')}
         token, chat = settings.get('telegram_token',''), settings.get('telegram_chat','')
         if not token or not chat:
+            with database() as db:
+                db.execute('UPDATE notification_state SET critical=0 WHERE critical<>0')
             return
         today = local_now().date().isoformat()
         items = dashboard(user=None)

@@ -141,6 +141,20 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(self.client.post('/api/deliveries',headers=self.worker,json=body).status_code,409)
         self.assertEqual(len(self.client.get('/api/finance',headers=self.admin).json()['deliveries']),1)
 
+    def test_edit_delivery_can_add_another_active_order(self):
+        first=self.package_and_product()
+        second=self.client.post('/api/packaging',headers=self.admin,json={'name':'Вторая упаковка'}).json()['id']
+        day=str(date.today())
+        first_order=self.client.post('/api/orders',headers=self.admin,json={'packaging_id':first,'quantity':100,'day':day}).json()['id']
+        second_order=self.client.post('/api/orders',headers=self.admin,json={'packaging_id':second,'quantity':50,'day':day}).json()['id']
+        first_item={'order_id':first_order,'quantity':10,'price':'1'}
+        delivery=self.client.post('/api/deliveries',headers=self.worker,json={'day':day,'items':[first_item]}).json()['id']
+        extra={'order_id':second_order,'quantity':20,'price':'2','expected_remaining':50}
+        response=self.client.put('/api/deliveries/'+str(delivery),headers=self.admin,json={'day':day,'items':[first_item,extra]})
+        self.assertEqual(response.status_code,200)
+        remaining={o['id']:o['remaining'] for o in self.client.get('/api/orders',headers=self.admin).json()}
+        self.assertEqual(remaining,{first_order:'90',second_order:'30'})
+
     def test_excel_exports_have_month_and_year_totals(self):
         pid=self.package_and_product()
         order=self.client.post('/api/orders',headers=self.admin,json={'packaging_id':pid,'quantity':10,'day':'2026-01-05'}).json()['id']

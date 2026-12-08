@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Учёт упаковки</title>
+  <link rel="stylesheet" href="static/app.css">
+</head>
+<body>
+  <main id="login-view" class="login-wrap" hidden>
+    <form id="login-form" class="login-card">
+      <div class="brand-mark">▦</div>
+      <h1>Учёт упаковки</h1>
+      <p class="muted">Войдите под своей учётной записью</p>
+      <label>Логин<input name="login" autocomplete="username" required></label>
+      <label>Пароль или PIN<input name="password" type="password" autocomplete="current-password" required></label>
+      <button class="primary" type="submit">Войти</button>
+      <p id="login-error" class="error" role="alert"></p>
+      <p class="muted small">Первого администратора задаёт владелец в настройках приложения Home Assistant.</p>
+    </form>
+  </main>
+  <div id="app-view" hidden>
+    <header class="topbar">
+      <div class="brand"><span class="brand-mark">▦</span><span>Учёт упаковки</span></div>
+      <div class="top-actions">
+        <span id="user-name" class="user-name"></span>
+        <button id="logout" class="quiet">Выйти</button>
+      </div>
+    </header>
+    <nav class="navigation" aria-label="Разделы">
+      <button data-view="dashboard" class="nav-active">Обзор</button>
+      <button data-view="prices">История цен</button>
+      <button data-view="deliveries">Приходы</button>
+      <button data-view="archive">Архив</button>
+      <button data-view="orders">Заявки</button>
+      <button data-view="completed_orders">Выполненные заявки</button>
+      <button data-view="finance" id="debt-nav">Задолженность</button>
+      <button data-action="delivery" class="accent">＋ Приход</button>
+      <button data-action="stocktake" class="accent">＋ Остатки</button>
+      <button data-view="stocktakes">История остатков</button>
+      <button data-view="audit">Изменения</button>
+      <button data-view="settings" class="admin-only">Настройки</button>
+    </nav>
+    <main class="content">
+      <section id="section-head" class="section-head"></section>
+      <section id="workspace"></section>
+    </main>
+  </div>
+  <dialog id="modal"><div class="modal-head"><h2 id="modal-title"></h2><button id="modal-close" class="icon" aria-label="Закрыть">×</button></div><div id="modal-body"></div></dialog>
+  <div id="toast" role="status" aria-live="polite"></div>
+  <script src="static/app.js" defer></script>
+</body>
+</html>

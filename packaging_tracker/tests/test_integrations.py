@@ -1,0 +1,151 @@
+import os
+import tempfile
+import unittest
+from datetime import date
+from io import BytesIO
+from pathlib import Path
+from unittest.mock import patch
+
+from openpyxl import Workbook, load_workbook
+from fastapi.testclient import TestClient
+
+_import_tmp = tempfile.TemporaryDirectory()
+os.environ.setdefault('PACKAGING_DATA',_import_tmp.name)
+import app
+
+
+def workbook_bytes(book):
+    out=BytesIO(); book.save(out); return out.getvalue()
+
+
+class IntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.patches=[patch.object(app,'DATA',Path(self.tmp.name)),patch.object(app,'DB',Path(self.tmp.name)/'test.sqlite3')]
+        for p in self.patches: p.start()
+        app.initialize()
+        with app.database() as db:
+            db.execute('INSERT INTO users(login,password_hash,role) VALUES(?,?,?)',('boss',app.passwords.hash('securepassword'),'admin'))
+            db.execute('INSERT INTO users(login,password_hash,role) VALUES(?,?,?)',('worker',app.passwords.hash('1234'),'warehouse'))
+        self.client=TestClient(app.app)
+        self.admin=self.headers('boss','securepassword')
+        self.worker=self.headers('worker','1234')
+
+    def tearDown(self):
+        self.client.close()
+        for p in reversed(self.patches): p.stop()
+        self.tmp.cleanup()
+
+    def headers(self,login,password):
+        response=self.client.post('/api/login',json={'login':login,'password':password})
+        self.assertEqual(response.status_code,200)
+        return {'Authorization':'Bearer '+response.json()['access_token']}
+
+    def package_and_product(self):
+        pid=self.client.post('/api/packaging',headers=self.admin,json={'name':'Коробка'}).json()['id']
+        self.assertEqual(self.client.post('/api/products',headers=self.admin,json={'name':'Товар','sku':'123','packaging_id':pid}).status_code,201)
+        return pid
+
+    def test_sales_preview_and_apply_sum_by_packaging(self):
+        pid=self.package_and_product()
+        book=Workbook(); sheet=book.active
+        sheet.cell(13,1,'Артикул');sheet.cell(13,3,'Номенклатура')
+        sheet.cell(14,1,123);sheet.cell(14,3,'Товар')
+        for col,val in [(10,0),(14,10),(16,20),(18,30)]: sheet.cell(14,col,val)
+        upload={'file':('sales.xlsx',workbook_bytes(book),'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')}
+        preview=self.client.post('/api/import/sales?months=12',headers=self.admin,files=upload).json()
+        self.assertEqual(preview['changes'][0]['new'],'18.75')
+        self.assertEqual(self.client.get('/api/dashboard',headers=self.admin).json()[0]['monthly_consumption'],'0')
+        self.assertEqual(self.client.post('/api/import/sales?months=12&apply=true',headers=self.admin,files=upload).status_code,200)
+        dashboard=self.client.get('/api/dashboard',headers=self.admin).json()
+        self.assertEqual(next(p for p in dashboard if p['id']==pid)['monthly_consumption'],'18.75')
+
+    def test_public_plan_uses_sku_and_ignores_total_column(self):
+        self.package_and_product()
+        settings={'opening_debt':'0','telegram_chat':'','telegram_time':'09:00','google_url':'https://docs.google.com/spreadsheets/d/example/edit'}
+        self.assertEqual(self.client.put('/api/settings',headers=self.admin,json=settings).status_code,200)
+        book=Workbook();sheet=book.active;sheet.title='план '
+        sheet.append(['коробка','артикул','название товара','план озон','план вб','итого план'])
+        sheet.append(['',123.0,'Товар',4,7,999])
+        data=workbook_bytes(book)
+        class FakeResponse:
+            def __enter__(self): return self
+            def __exit__(self,*args): return False
+            def read(self,*args): return data
+        with patch('urllib.request.urlopen',return_value=FakeResponse()):
+            preview=self.client.post('/api/import/plans',headers=self.admin).json()
+            self.assertEqual(preview['changes'][0]['total'],'11')
+            response=self.client.post('/api/import/plans?apply=true&source_hash='+preview['source_hash'],headers=self.admin)
+            self.assertEqual(response.status_code,200)
+            self.assertEqual(self.client.get('/api/dashboard',headers=self.admin).json()[0]['plan']['total'],'11')
+            self.assertEqual(self.client.post('/api/import/plans?apply=true&source_hash=wrong',headers=self.admin).status_code,409)
+
+    def test_migration_reports_bad_cells_preserves_duplicate_sku_products_and_is_one_time(self):
+        book=Workbook();book.remove(book.active)
+        for name in ('Упаковка_Актив','Товары_и_Артикулы','История_Приходов','История_Оплат','История_Остатков'): book.create_sheet(name)
+        ws=book['Упаковка_Актив'];ws.append([]);ws.append([]);ws.append([]);ws.append([]);ws.append(['Коробка',None,None,'bad',None,30,100,10,date.today(),0,None,None])
+        ws=book['Товары_и_Артикулы'];ws.append([]);ws.append([]);ws.append([]);ws.append([]);ws.append([123,'Товар 1','Коробка',None]);ws.append([123,'Товар 2','Коробка',None])
+        upload={'file':('migration.xlsx',workbook_bytes(book),'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')}
+        preview=self.client.post('/api/import/migration',headers=self.admin,files=upload).json()
+        self.assertEqual(preview['counts']['products'],2)
+        self.assertEqual(len(preview['issues']),2)
+        self.assertEqual(self.client.post('/api/import/migration?apply=true',headers=self.admin,files=upload).status_code,422)
+        self.assertEqual(self.client.post('/api/import/migration?apply=true&allow_issues=true',headers=self.admin,files=upload).status_code,200)
+        self.assertEqual(self.client.post('/api/import/migration?apply=true&allow_issues=true',headers=self.admin,files=upload).status_code,409)
+        products=self.client.get('/api/dashboard',headers=self.admin).json()[0]['products']
+        self.assertEqual(len(products),2)
+        self.assertEqual(sum(p['sku'] is None for p in products),1)
+
+    def test_password_change_revokes_sessions_and_keeps_last_admin(self):
+        users=self.client.get('/api/users',headers=self.admin).json()
+        worker=next(x for x in users if x['login']=='worker')
+        boss=next(x for x in users if x['login']=='boss')
+        self.assertEqual(self.client.put('/api/users/'+str(boss['id']),headers=self.admin,json={'role':'warehouse'}).status_code,409)
+        self.assertEqual(self.client.put('/api/users/'+str(worker['id']),headers=self.admin,json={'role':'warehouse','password':'5678'}).status_code,200)
+        self.assertEqual(self.client.get('/api/me',headers=self.worker).status_code,401)
+        self.headers('worker','5678')
+
+    def test_logout_revokes_only_current_session(self):
+        second=self.headers('worker','1234')
+        self.assertEqual(self.client.post('/api/logout',headers=self.worker).status_code,200)
+        self.assertEqual(self.client.get('/api/me',headers=self.worker).status_code,401)
+        self.assertEqual(self.client.get('/api/me',headers=second).status_code,200)
+
+    def test_ingress_docs_follow_each_session_prefix(self):
+        for suffix in ('first','second'):
+            path='/api/hassio_ingress/'+suffix
+            headers={'X-Ingress-Path':path}
+            docs=self.client.get('/docs',headers=headers)
+            self.assertEqual(docs.status_code,200)
+            self.assertIn(path+'/swagger-ui/swagger-ui-bundle.js',docs.text)
+            self.assertEqual(self.client.get('/openapi.json',headers=headers).json()['servers'],[{'url':path}])
+            self.assertEqual(self.client.get('/static/app.js',headers=headers).status_code,200)
+            self.assertEqual(self.client.get('/swagger-ui/swagger-ui-bundle.js',headers=headers).status_code,200)
+        self.assertEqual(self.client.get('/swagger-ui/swagger-ui-bundle.js').status_code,200)
+
+    def test_partial_correction_preserves_other_stocktake_items(self):
+        first=self.package_and_product()
+        second=self.client.post('/api/packaging',headers=self.admin,json={'name':'Вторая коробка'}).json()['id']
+        body={'day':str(date.today()),'items':[{'packaging_id':first,'quantity':10},{'packaging_id':second,'quantity':20}]}
+        stocktake=self.client.post('/api/stocktakes',headers=self.worker,json=body).json()['id']
+        correction={'day':str(date.today()),'items':[{'packaging_id':first,'quantity':15}]}
+        self.assertEqual(self.client.put('/api/stocktakes/'+str(stocktake),headers=self.worker,json=correction).status_code,200)
+        items=next(x for x in self.client.get('/api/stocktakes',headers=self.worker).json() if x['id']==stocktake)['items']
+        self.assertEqual({x['packaging_id']:x['quantity'] for x in items},{first:'15',second:'20'})
+
+    def test_excel_exports_have_month_and_year_totals(self):
+        pid=self.package_and_product()
+        order=self.client.post('/api/orders',headers=self.admin,json={'packaging_id':pid,'quantity':10,'day':'2026-01-05'}).json()['id']
+        self.client.post('/api/deliveries',headers=self.worker,json={'day':'2026-01-06','items':[{'order_id':order,'quantity':3,'price':'0.19'}]})
+        self.client.post('/api/payments',headers=self.admin,json={'day':'2026-01-07','amount':'0.20'})
+        for kind,expected in [('deliveries',0.68),('payments',0.2)]:
+            response=self.client.get('/api/export/'+kind+'.xlsx',headers=self.admin)
+            self.assertEqual(response.status_code,200)
+            sheet=load_workbook(BytesIO(response.content),data_only=True)['Итоги']
+            self.assertEqual(sheet['A2'].value,'2026-01')
+            self.assertEqual(sheet['B2'].value,expected)
+            self.assertEqual(sheet['A4'].value,'2026')
+            self.assertEqual(sheet['B4'].value,expected)
+
+
+if __name__ == '__main__': unittest.main()

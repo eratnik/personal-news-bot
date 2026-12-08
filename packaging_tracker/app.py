@@ -1,0 +1,1145 @@
+"""Packaging tracker: initial API foundation. Not yet production ready."""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import secrets
+import sqlite3
+import threading
+import time
+from contextlib import contextmanager, closing
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Literal
+from decimal import Decimal
+
+import jwt
+from argon2 import PasswordHasher
+from argon2.exceptions import VerifyMismatchError
+from fastapi import Depends, FastAPI, HTTPException, UploadFile, Request
+from fastapi.openapi.docs import get_swagger_ui_html
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+from swagger_ui_bundle import swagger_ui_path
+
+DATA = Path(os.environ.get("PACKAGING_DATA", "/data"))
+DATA.mkdir(parents=True, exist_ok=True)
+DB = DATA / "packaging.sqlite3"
+KEY_PATH = DATA / "jwt.key"
+if not KEY_PATH.exists():
+    fd = os.open(KEY_PATH, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(secrets.token_urlsafe(48))
+KEY = KEY_PATH.read_text()
+passwords = PasswordHasher()
+dummy_password_hash = passwords.hash(secrets.token_urlsafe(24))
+login_lock = threading.Lock()
+login_failures = {}
+bearer = HTTPBearer()
+app = FastAPI(title="Учёт упаковки", version="0.1.0",openapi_url=None)
+app.mount('/static',StaticFiles(directory=Path(__file__).parent / 'static'),name='static')
+app.mount('/swagger-ui',StaticFiles(directory=swagger_ui_path),name='swagger-ui')
+
+
+@app.get('/',include_in_schema=False)
+def index():
+    return FileResponse(Path(__file__).parent / 'static' / 'index.html')
+
+
+@app.get('/docs',include_in_schema=False)
+def documentation(request: Request):
+    root = getattr(request.state,'ingress_path','').rstrip('/')
+    return get_swagger_ui_html(openapi_url=root+'/openapi.json',title='Учёт упаковки — API',
+        swagger_js_url=root+'/swagger-ui/swagger-ui-bundle.js',swagger_css_url=root+'/swagger-ui/swagger-ui.css',swagger_favicon_url='data:,')
+
+
+@app.get('/openapi.json',include_in_schema=False)
+def openapi_document(request: Request):
+    return {**app.openapi(),'servers':[{'url':getattr(request.state,'ingress_path','').rstrip('/') or '/'}]}
+
+
+@contextmanager
+def database():
+    db = sqlite3.connect(DB, timeout=30)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys=ON")
+    try:
+        yield db
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def initialize():
+    with database() as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.executescript("""
+        CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, login TEXT NOT NULL UNIQUE,
+          password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('admin','warehouse')));
+        CREATE TABLE IF NOT EXISTS packaging(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+          status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','archived')),
+          category TEXT NOT NULL DEFAULT 'normal' CHECK(category IN ('hot_reserve','new','normal')),
+          note TEXT NOT NULL DEFAULT '', moq TEXT NOT NULL DEFAULT '0', initial_price TEXT NOT NULL DEFAULT '0',
+          monthly_consumption TEXT NOT NULL DEFAULT '0');
+        CREATE TABLE IF NOT EXISTS audit_log(id INTEGER PRIMARY KEY, user_id INTEGER REFERENCES users(id),
+          occurred_at TEXT NOT NULL, entity TEXT NOT NULL, entity_id INTEGER, action TEXT NOT NULL,
+          old_value TEXT, new_value TEXT);
+        CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY, name TEXT NOT NULL, sku TEXT,
+          packaging_id INTEGER NOT NULL REFERENCES packaging(id));
+        CREATE UNIQUE INDEX IF NOT EXISTS products_sku ON products(sku) WHERE sku IS NOT NULL AND sku <> '';
+        CREATE UNIQUE INDEX IF NOT EXISTS products_sku_nocase ON products(sku COLLATE NOCASE) WHERE sku IS NOT NULL AND sku <> '';
+        CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY, packaging_id INTEGER NOT NULL REFERENCES packaging(id),
+          quantity TEXT NOT NULL, day TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', cancelled INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS deliveries(id INTEGER PRIMARY KEY, day TEXT NOT NULL, author INTEGER NOT NULL REFERENCES users(id));
+        CREATE TABLE IF NOT EXISTS delivery_items(id INTEGER PRIMARY KEY, delivery_id INTEGER NOT NULL REFERENCES deliveries(id) ON DELETE CASCADE,
+          packaging_id INTEGER NOT NULL REFERENCES packaging(id), order_id INTEGER REFERENCES orders(id),
+          quantity TEXT NOT NULL, price TEXT NOT NULL, force_closed INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS stocktakes(id INTEGER PRIMARY KEY, day TEXT NOT NULL, author INTEGER NOT NULL REFERENCES users(id));
+        CREATE TABLE IF NOT EXISTS stocktake_items(id INTEGER PRIMARY KEY, stocktake_id INTEGER NOT NULL REFERENCES stocktakes(id) ON DELETE CASCADE,
+          packaging_id INTEGER NOT NULL REFERENCES packaging(id), quantity TEXT NOT NULL, UNIQUE(stocktake_id,packaging_id));
+        CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY, day TEXT NOT NULL, amount TEXT NOT NULL,
+          note TEXT NOT NULL DEFAULT '', author INTEGER NOT NULL REFERENCES users(id));
+        CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT OR IGNORE INTO settings(key,value) VALUES ('opening_debt','0');
+        CREATE TABLE IF NOT EXISTS mp_plans(id INTEGER PRIMARY KEY, imported_at TEXT NOT NULL,
+          packaging_id INTEGER NOT NULL REFERENCES packaging(id), ozon TEXT NOT NULL, wb TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS notification_state(packaging_id INTEGER PRIMARY KEY REFERENCES packaging(id),
+          critical INTEGER NOT NULL DEFAULT 0, last_sent_day TEXT);
+        CREATE TABLE IF NOT EXISTS revoked_tokens(jti TEXT PRIMARY KEY, expires INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS price_history(id INTEGER PRIMARY KEY, packaging_id INTEGER NOT NULL REFERENCES packaging(id),
+          occurred_at TEXT NOT NULL, event_day TEXT, delivery_id INTEGER, action TEXT NOT NULL,
+          old_price TEXT, new_price TEXT, quantity TEXT, author INTEGER NOT NULL REFERENCES users(id));
+        """)
+        additions = {
+            'users': [('active', 'INTEGER NOT NULL DEFAULT 1'), ('token_version', 'INTEGER NOT NULL DEFAULT 0')],
+            'packaging': [('migration_price', 'TEXT')],
+            'products': [('note', "TEXT NOT NULL DEFAULT ''")],
+            'deliveries': [('note', "TEXT NOT NULL DEFAULT ''"), ('created_at', 'TEXT')],
+            'stocktakes': [('source_author', "TEXT NOT NULL DEFAULT ''"), ('note', "TEXT NOT NULL DEFAULT ''"), ('created_at', 'TEXT')],
+        }
+        for table, columns in additions.items():
+            existing = {row['name'] for row in db.execute(f'PRAGMA table_info({table})')}
+            for name, kind in columns:
+                if name not in existing:
+                    db.execute(f'ALTER TABLE {table} ADD COLUMN {name} {kind}')
+
+
+initialize()
+
+
+def bootstrap_admin():
+    options_path = Path(os.environ.get('HA_OPTIONS_PATH', '/data/options.json'))
+    if not options_path.exists():
+        return
+    options = json.loads(options_path.read_text(encoding='utf-8'))
+    login = str(options.get('admin_login', '')).strip()
+    password = str(options.get('admin_password', ''))
+    if not login or len(password) < 12:
+        with database() as db:
+            if not db.execute('SELECT 1 FROM users LIMIT 1').fetchone():
+                logging.getLogger('packaging_tracker').warning('Задайте логин и пароль администратора не короче 12 символов в настройках Home Assistant')
+        return
+    with database() as db:
+        if db.execute('SELECT 1 FROM users LIMIT 1').fetchone():
+            return
+        cursor = db.execute('INSERT INTO users(login,password_hash,role) VALUES(?,?,?)',(login,passwords.hash(password),'admin'))
+        db.execute('INSERT INTO audit_log(user_id,occurred_at,entity,entity_id,action,new_value) VALUES(?,?,?,?,?,?)',
+                   (cursor.lastrowid,datetime.now(timezone.utc).isoformat(),'users',cursor.lastrowid,'create',json.dumps({'login':login,'role':'admin'})))
+
+
+bootstrap_admin()
+
+
+class Credentials(BaseModel):
+    login: str = Field(min_length=1, max_length=100)
+    password: str = Field(min_length=4, max_length=200)
+
+
+class Package(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    status: Literal['active', 'archived'] = 'active'
+    category: Literal['hot_reserve', 'new', 'normal'] = 'normal'
+    note: str = ''
+    moq: Decimal = Field(default=Decimal(0), ge=0, allow_inf_nan=False)
+    initial_price: Decimal = Field(default=Decimal(0), ge=0, allow_inf_nan=False)
+    monthly_consumption: Decimal = Field(default=Decimal(0), ge=0, allow_inf_nan=False)
+
+
+def audit(db, user_id, entity, entity_id, action, old=None, new=None):
+    db.execute('INSERT INTO audit_log(user_id,occurred_at,entity,entity_id,action,old_value,new_value) VALUES(?,?,?,?,?,?,?)',
+        (user_id, datetime.now(timezone.utc).isoformat(), entity, entity_id, action,
+         json.dumps(old, ensure_ascii=False) if old is not None else None,
+         json.dumps(new, ensure_ascii=False) if new is not None else None))
+
+
+def price_event(db, user_id, package_id, action, *, day=None, delivery_id=None, old=None, new=None, quantity=None):
+    db.execute('INSERT INTO price_history(packaging_id,occurred_at,event_day,delivery_id,action,old_price,new_price,quantity,author) VALUES(?,?,?,?,?,?,?,?,?)',
+               (package_id,datetime.now(timezone.utc).isoformat(),day,delivery_id,action,
+                str(old) if old is not None else None,str(new) if new is not None else None,
+                str(quantity) if quantity is not None else None,user_id))
+
+
+def current_user(credentials: HTTPAuthorizationCredentials = Depends(bearer)):
+    try:
+        payload = jwt.decode(credentials.credentials, KEY, algorithms=['HS256'], options={'require': ['sub', 'exp', 'jti']})
+        with database() as db:
+            user = db.execute('SELECT id,login,role,token_version FROM users WHERE id=? AND active=1', (int(payload['sub']),)).fetchone()
+            revoked = db.execute('SELECT 1 FROM revoked_tokens WHERE jti=?',(payload['jti'],)).fetchone()
+        if user is None or revoked or payload.get('ver',0) != user['token_version']:
+            raise ValueError()
+        return dict(user)
+    except (jwt.PyJWTError, ValueError, KeyError):
+        raise HTTPException(401, 'Недействительный или просроченный токен')
+
+
+def admin(user=Depends(current_user)):
+    if user['role'] != 'admin':
+        raise HTTPException(403, 'Требуются права администратора')
+    return user
+
+
+@app.get('/api/me')
+def me(user=Depends(current_user)):
+    return user
+
+
+@app.post('/api/login')
+def login(data: Credentials, request: Request):
+    now = time.monotonic()
+    key = ((request.client.host if request.client else ''),data.login.casefold())
+    with login_lock:
+        attempts = [stamp for stamp in login_failures.get(key,[]) if now-stamp < 300]
+        if len(attempts)>=10:
+            raise HTTPException(429,'Слишком много попыток входа. Повторите через несколько минут')
+        if len(login_failures)>10000:
+            login_failures.clear()
+        login_failures[key] = attempts
+    with database() as db:
+        user = db.execute('SELECT * FROM users WHERE login=? AND active=1', (data.login,)).fetchone()
+    try:
+        if not passwords.verify(user['password_hash'] if user else dummy_password_hash, data.password) or not user:
+            raise ValueError()
+    except (VerifyMismatchError, ValueError):
+        with login_lock:
+            login_failures.setdefault(key,[]).append(time.monotonic())
+        raise HTTPException(401, 'Неверный логин или пароль')
+    with login_lock:
+        login_failures.pop(key,None)
+    token = jwt.encode({'sub': str(user['id']), 'ver':user['token_version'], 'jti':secrets.token_urlsafe(24), 'exp': datetime.now(timezone.utc) + timedelta(days=30)}, KEY, algorithm='HS256')
+    return {'access_token': token, 'token_type': 'bearer', 'role': user['role']}
+
+
+@app.post('/api/logout')
+def logout(credentials: HTTPAuthorizationCredentials = Depends(bearer), user=Depends(current_user)):
+    payload = jwt.decode(credentials.credentials,KEY,algorithms=['HS256'],options={'require':['sub','exp','jti']})
+    with database() as db:
+        db.execute('DELETE FROM revoked_tokens WHERE expires<?',(int(time.time()),))
+        db.execute('INSERT OR IGNORE INTO revoked_tokens(jti,expires) VALUES(?,?)',(payload['jti'],int(payload['exp'])))
+        audit(db,user['id'],'sessions',None,'logout')
+    return {'ok':True}
+
+
+@app.get('/api/packaging')
+def packages(status: Literal['active', 'archived'] = 'active', user=Depends(current_user)):
+    with database() as db:
+        return [dict(row) for row in db.execute('SELECT * FROM packaging WHERE status=? ORDER BY name', (status,))]
+
+
+@app.post('/api/packaging', status_code=201)
+def create_package(item: Package, user=Depends(admin)):
+    data = item.model_dump(mode='json')
+    with database() as db:
+        try:
+            cursor = db.execute('INSERT INTO packaging(name,status,category,note,moq,initial_price,monthly_consumption) VALUES(?,?,?,?,?,?,?)', tuple(data.values()))
+            audit(db, user['id'], 'packaging', cursor.lastrowid, 'create', new=data)
+            price_event(db,user['id'],cursor.lastrowid,'initial',new=data['initial_price'])
+            return {'id': cursor.lastrowid}
+        except sqlite3.IntegrityError:
+            raise HTTPException(409, 'Позиция с таким наименованием уже существует')
+
+
+@app.put('/api/packaging/{package_id}')
+def update_package(package_id: int, item: Package, user=Depends(admin)):
+    data = item.model_dump(mode='json')
+    with database() as db:
+        old = db.execute('SELECT * FROM packaging WHERE id=?', (package_id,)).fetchone()
+        if not old:
+            raise HTTPException(404, 'Позиция не найдена')
+        try:
+            db.execute('UPDATE packaging SET name=?,status=?,category=?,note=?,moq=?,initial_price=?,monthly_consumption=? WHERE id=?', (*data.values(), package_id))
+        except sqlite3.IntegrityError:
+            raise HTTPException(409, 'Позиция с таким наименованием уже существует')
+        audit(db, user['id'], 'packaging', package_id, 'update', old=dict(old), new=data)
+        if decimal(old['initial_price']) != decimal(data['initial_price']):
+            price_event(db,user['id'],package_id,'initial_change',old=old['initial_price'],new=data['initial_price'])
+    return {'ok': True}
+
+
+from datetime import date
+from domain import Movement, decimal, delivery_total, deviation, forecast, order_remaining, debt
+
+
+class StockItem(BaseModel):
+    packaging_id: int
+    quantity: Decimal = Field(ge=0, allow_inf_nan=False)
+
+
+class StocktakeInput(BaseModel):
+    day: date
+    items: list[StockItem] = Field(min_length=1)
+
+
+class OrderInput(BaseModel):
+    packaging_id: int
+    quantity: Decimal = Field(gt=0, allow_inf_nan=False)
+    day: date
+    note: str = ''
+
+
+class DeliveryItemInput(BaseModel):
+    order_id: int | None = None
+    packaging_id: int | None = None
+    quantity: Decimal = Field(gt=0, allow_inf_nan=False)
+    price: Decimal = Field(ge=0, allow_inf_nan=False)
+    force_closed: bool = False
+
+
+class DeliveryInput(BaseModel):
+    day: date
+    items: list[DeliveryItemInput] = Field(min_length=1)
+
+
+class PaymentInput(BaseModel):
+    day: date
+    amount: Decimal = Field(gt=0, decimal_places=2, allow_inf_nan=False)
+    note: str = ''
+
+
+def remaining(db, order):
+    rows = db.execute('SELECT di.quantity,di.force_closed FROM delivery_items di JOIN deliveries d ON d.id=di.delivery_id WHERE di.order_id=? ORDER BY d.day,d.id,di.id', (order['id'],)).fetchall()
+    return order_remaining(decimal(order['quantity']), [(decimal(row['quantity']), bool(row['force_closed'])) for row in rows])
+
+
+@app.get('/api/orders')
+def get_orders(user=Depends(current_user)):
+    with database() as db:
+        result = []
+        for row in db.execute('SELECT o.*,p.name AS packaging_name FROM orders o JOIN packaging p ON p.id=o.packaging_id ORDER BY o.day DESC,o.id DESC').fetchall():
+            item = dict(row)
+            item['remaining'] = str(remaining(db, row))
+            item['status'] = 'cancelled' if row['cancelled'] else ('active' if Decimal(item['remaining']) else 'completed')
+            result.append(item)
+        return result
+
+
+@app.post('/api/orders', status_code=201)
+def create_order(data: OrderInput, user=Depends(admin)):
+    with database() as db:
+        if not db.execute("SELECT 1 FROM packaging WHERE id=? AND status='active'", (data.packaging_id,)).fetchone():
+            raise HTTPException(404, 'Активная упаковка не найдена')
+        cursor = db.execute('INSERT INTO orders(packaging_id,quantity,day,note) VALUES(?,?,?,?)', (data.packaging_id, str(data.quantity), data.day.isoformat(), data.note))
+        audit(db,user['id'],'orders',cursor.lastrowid,'create',new=data.model_dump(mode='json'))
+        return {'id': cursor.lastrowid}
+
+
+@app.put('/api/orders/{order_id}')
+def update_order(order_id: int, data: OrderInput, user=Depends(admin)):
+    with database() as db:
+        old = db.execute('SELECT * FROM orders WHERE id=?',(order_id,)).fetchone()
+        if not old:
+            raise HTTPException(404,'Заявка не найдена')
+        if old['cancelled'] or remaining(db,old) <= 0:
+            raise HTTPException(409,'Можно редактировать только активную заявку')
+        if data.packaging_id != old['packaging_id']:
+            raise HTTPException(422,'Упаковку существующей заявки менять нельзя')
+        db.execute('UPDATE orders SET quantity=?,day=?,note=? WHERE id=?',(str(data.quantity),data.day.isoformat(),data.note,order_id))
+        audit(db,user['id'],'orders',order_id,'update',old=dict(old),new=data.model_dump(mode='json'))
+    return {'ok':True}
+
+
+@app.delete('/api/orders/{order_id}')
+def cancel_order(order_id: int, user=Depends(admin)):
+    with database() as db:
+        old = db.execute('SELECT * FROM orders WHERE id=?',(order_id,)).fetchone()
+        if not old:
+            raise HTTPException(404,'Заявка не найдена')
+        if old['cancelled'] or remaining(db,old) <= 0:
+            raise HTTPException(409,'Можно отменить только активную заявку')
+        db.execute('UPDATE orders SET cancelled=1 WHERE id=?',(order_id,))
+        audit(db,user['id'],'orders',order_id,'cancel',old=dict(old),new={'cancelled':True})
+    return {'ok':True}
+
+
+@app.post('/api/stocktakes', status_code=201)
+def create_stocktake(data: StocktakeInput, user=Depends(current_user)):
+    if data.day > local_now().date():
+        raise HTTPException(422, 'Дата замера не может быть в будущем')
+    if len({item.packaging_id for item in data.items}) != len(data.items):
+        raise HTTPException(422, 'Позиция указана несколько раз')
+    with database() as db:
+        cursor = db.execute('INSERT INTO stocktakes(day,author,created_at) VALUES(?,?,?)', (data.day.isoformat(),user['id'],datetime.now(timezone.utc).isoformat()))
+        try:
+            for item in data.items:
+                db.execute('INSERT INTO stocktake_items(stocktake_id,packaging_id,quantity) VALUES(?,?,?)',(cursor.lastrowid,item.packaging_id,str(item.quantity)))
+        except sqlite3.IntegrityError:
+            raise HTTPException(422, 'Упаковка не найдена')
+        audit(db,user['id'],'stocktakes',cursor.lastrowid,'create',new=data.model_dump(mode='json'))
+        return {'id': cursor.lastrowid}
+
+
+@app.post('/api/deliveries', status_code=201)
+def create_delivery(data: DeliveryInput, user=Depends(current_user)):
+    if data.day > local_now().date():
+        raise HTTPException(422,'Дата прихода не может быть в будущем')
+    if any(item.order_id is None for item in data.items) or len({item.order_id for item in data.items}) != len(data.items):
+        raise HTTPException(422, 'Заявка указана несколько раз')
+    with database() as db:
+        cursor = db.execute('INSERT INTO deliveries(day,author,created_at) VALUES(?,?,?)',(data.day.isoformat(),user['id'],datetime.now(timezone.utc).isoformat()))
+        for item in data.items:
+            order = db.execute('SELECT * FROM orders WHERE id=?',(item.order_id,)).fetchone()
+            if not order or order['cancelled'] or remaining(db,order) <= 0:
+                raise HTTPException(422, 'Активная заявка не найдена')
+            db.execute('INSERT INTO delivery_items(delivery_id,packaging_id,order_id,quantity,price,force_closed) VALUES(?,?,?,?,?,?)',
+                       (cursor.lastrowid,order['packaging_id'],order['id'],str(item.quantity),str(item.price),int(item.force_closed)))
+            price_event(db,user['id'],order['packaging_id'],'delivery',day=data.day.isoformat(),delivery_id=cursor.lastrowid,new=item.price,quantity=item.quantity)
+        audit(db,user['id'],'deliveries',cursor.lastrowid,'create',new=data.model_dump(mode='json'))
+        return {'id':cursor.lastrowid,'total':str(delivery_total((i.quantity,i.price) for i in data.items))}
+
+
+@app.delete('/api/deliveries/{delivery_id}')
+def delete_delivery(delivery_id: int, user=Depends(admin)):
+    with database() as db:
+        delivery = db.execute('SELECT * FROM deliveries WHERE id=?',(delivery_id,)).fetchone()
+        if not delivery:
+            raise HTTPException(404, 'Приход не найден')
+        items = [dict(row) for row in db.execute('SELECT * FROM delivery_items WHERE delivery_id=?',(delivery_id,))]
+        audit(db,user['id'],'deliveries',delivery_id,'delete',old={'delivery':dict(delivery),'items':items})
+        for item in items:
+            price_event(db,user['id'],item['packaging_id'],'delivery_delete',day=delivery['day'],delivery_id=delivery_id,old=item['price'],quantity=item['quantity'])
+        db.execute('DELETE FROM deliveries WHERE id=?',(delivery_id,))
+    return {'ok':True}
+
+
+@app.put('/api/deliveries/{delivery_id}')
+def update_delivery(delivery_id: int, data: DeliveryInput, user=Depends(admin)):
+    if data.day > local_now().date():
+        raise HTTPException(422,'Дата прихода не может быть в будущем')
+    order_ids = [item.order_id for item in data.items if item.order_id is not None]
+    if len(set(order_ids)) != len(order_ids):
+        raise HTTPException(422,'Заявка указана несколько раз')
+    with database() as db:
+        old = db.execute('SELECT * FROM deliveries WHERE id=?',(delivery_id,)).fetchone()
+        if not old:
+            raise HTTPException(404,'Приход не найден')
+        old_items = [dict(row) for row in db.execute('SELECT * FROM delivery_items WHERE delivery_id=?',(delivery_id,))]
+        previously_linked_orders = {item['order_id'] for item in old_items if item['order_id'] is not None}
+        for item in old_items:
+            price_event(db,user['id'],item['packaging_id'],'delivery_correction_old',day=old['day'],delivery_id=delivery_id,old=item['price'],quantity=item['quantity'])
+        db.execute('DELETE FROM delivery_items WHERE delivery_id=?',(delivery_id,))
+        db.execute('UPDATE deliveries SET day=? WHERE id=?',(data.day.isoformat(),delivery_id))
+        for item in data.items:
+            if item.order_id is not None:
+                order = db.execute('SELECT * FROM orders WHERE id=?',(item.order_id,)).fetchone()
+                if not order or (order['cancelled'] and item.order_id not in previously_linked_orders):
+                    raise HTTPException(422,'Заявка не найдена или отменена')
+                package_id = order['packaging_id']
+            else:
+                package_id = item.packaging_id
+                if not package_id or not db.execute('SELECT 1 FROM packaging WHERE id=?',(package_id,)).fetchone():
+                    raise HTTPException(422,'Упаковка не найдена')
+            db.execute('INSERT INTO delivery_items(delivery_id,packaging_id,order_id,quantity,price,force_closed) VALUES(?,?,?,?,?,?)',
+                       (delivery_id,package_id,item.order_id,str(item.quantity),str(item.price),int(item.force_closed)))
+            price_event(db,user['id'],package_id,'delivery_correction_new',day=data.day.isoformat(),delivery_id=delivery_id,new=item.price,quantity=item.quantity)
+        audit(db,user['id'],'deliveries',delivery_id,'update',old={'delivery':dict(old),'items':old_items},new=data.model_dump(mode='json'))
+    return {'ok':True,'total':str(delivery_total((i.quantity,i.price) for i in data.items))}
+
+
+@app.put('/api/stocktakes/{stocktake_id}')
+def update_stocktake(stocktake_id: int, data: StocktakeInput, user=Depends(current_user)):
+    if data.day > local_now().date() or len({item.packaging_id for item in data.items}) != len(data.items):
+        raise HTTPException(422,'Проверьте дату и повторяющиеся позиции')
+    with database() as db:
+        old = db.execute('SELECT * FROM stocktakes WHERE id=?',(stocktake_id,)).fetchone()
+        if not old:
+            raise HTTPException(404,'Замер не найден')
+        old_items = [dict(row) for row in db.execute('SELECT * FROM stocktake_items WHERE stocktake_id=?',(stocktake_id,))]
+        db.execute('UPDATE stocktakes SET day=? WHERE id=?',(data.day.isoformat(),stocktake_id))
+        try:
+            for item in data.items:
+                db.execute('INSERT INTO stocktake_items(stocktake_id,packaging_id,quantity) VALUES(?,?,?) ON CONFLICT(stocktake_id,packaging_id) DO UPDATE SET quantity=excluded.quantity',(stocktake_id,item.packaging_id,str(item.quantity)))
+        except sqlite3.IntegrityError:
+            raise HTTPException(422,'Упаковка не найдена')
+        audit(db,user['id'],'stocktakes',stocktake_id,'update',old={'stocktake':dict(old),'items':old_items},new=data.model_dump(mode='json'))
+    return {'ok':True}
+
+
+class ProductInput(BaseModel):
+    name: str = Field(min_length=1,max_length=255)
+    sku: str | None = None
+    packaging_id: int
+    note: str = ''
+
+
+@app.post('/api/products', status_code=201)
+def create_product(data: ProductInput, user=Depends(admin)):
+    with database() as db:
+        try:
+            cursor = db.execute('INSERT INTO products(name,sku,packaging_id,note) VALUES(?,?,?,?)',(data.name,data.sku or None,data.packaging_id,data.note))
+        except sqlite3.IntegrityError:
+            raise HTTPException(409,'Артикул уже существует или упаковка не найдена')
+        audit(db,user['id'],'products',cursor.lastrowid,'create',new=data.model_dump(mode='json'))
+        return {'id':cursor.lastrowid}
+
+
+@app.put('/api/products/{product_id}')
+def update_product(product_id: int, data: ProductInput, user=Depends(admin)):
+    with database() as db:
+        old = db.execute('SELECT * FROM products WHERE id=?',(product_id,)).fetchone()
+        if not old:
+            raise HTTPException(404,'Товар не найден')
+        try:
+            db.execute('UPDATE products SET name=?,sku=?,packaging_id=?,note=? WHERE id=?',(data.name,data.sku or None,data.packaging_id,data.note,product_id))
+        except sqlite3.IntegrityError:
+            raise HTTPException(409,'Артикул уже существует или упаковка не найдена')
+        audit(db,user['id'],'products',product_id,'update',old=dict(old),new=data.model_dump(mode='json'))
+    return {'ok':True}
+
+
+@app.delete('/api/products/{product_id}')
+def delete_product(product_id: int, user=Depends(admin)):
+    with database() as db:
+        old = db.execute('SELECT * FROM products WHERE id=?',(product_id,)).fetchone()
+        if not old:
+            raise HTTPException(404,'Товар не найден')
+        db.execute('DELETE FROM products WHERE id=?',(product_id,))
+        audit(db,user['id'],'products',product_id,'delete',old=dict(old))
+    return {'ok':True}
+
+
+@app.get('/api/audit')
+def get_audit(limit: int = 100, packaging_id: int | None = None, user=Depends(current_user)):
+    with database() as db:
+        limit = min(max(limit,1),1000)
+        if packaging_id is None:
+            return [dict(row) for row in db.execute('SELECT a.*,u.login FROM audit_log a LEFT JOIN users u ON u.id=a.user_id ORDER BY a.id DESC LIMIT ?', (limit,))]
+        package = db.execute('SELECT name FROM packaging WHERE id=?',(packaging_id,)).fetchone()
+        if not package:
+            raise HTTPException(404,'Упаковка не найдена')
+        order_ids = {row['id'] for row in db.execute('SELECT id FROM orders WHERE packaging_id=?',(packaging_id,))}
+        def relates(value):
+            if isinstance(value,dict):
+                if value.get('packaging_id') == packaging_id or value.get('order_id') in order_ids:
+                    return True
+                if value.get('name') == package['name'] or value.get('package') == package['name']:
+                    return True
+                return any(relates(child) for child in value.values())
+            return isinstance(value,list) and any(relates(child) for child in value)
+        result = []
+        for row in db.execute('SELECT a.*,u.login FROM audit_log a LEFT JOIN users u ON u.id=a.user_id ORDER BY a.id DESC'):
+            if row['entity'] in ('packaging','mp_plans') and row['entity_id'] == packaging_id:
+                result.append(dict(row))
+            elif any(relates(json.loads(row[column])) for column in ('old_value','new_value') if row[column]):
+                result.append(dict(row))
+            if len(result) >= limit:
+                break
+        return result
+
+
+@app.post('/api/import/sales')
+async def import_sales(file: UploadFile, months: int = 12, apply: bool = False, user=Depends(admin)):
+    from importers import key, parse_sales
+    raw = await file.read(20 * 1024 * 1024 + 1)
+    if len(raw) > 20 * 1024 * 1024:
+        raise HTTPException(413,'Файл превышает 20 МБ')
+    try:
+        items, issues = parse_sales(raw,months)
+    except Exception as exc:
+        raise HTTPException(422,'Не удалось прочитать отчёт 1С: ' + str(exc)) from exc
+    with database() as db:
+        products = db.execute("SELECT products.* FROM products JOIN packaging ON packaging.id=products.packaging_id WHERE packaging.status='active'").fetchall()
+        by_sku = {key(p['sku']):p for p in products if p['sku']}
+        by_name = {}
+        for product in products:
+            by_name.setdefault(key(product['name']),[]).append(product)
+        totals, unmatched, skipped = {}, [], []
+        for item in items:
+            product = by_sku.get(key(item.sku))
+            if not product:
+                names = by_name.get(key(item.name),[])
+                product = names[0] if len(names) == 1 else None
+            if not product:
+                unmatched.append({'row':item.row,'sku':item.sku,'name':item.name})
+            elif item.norm is None:
+                skipped.append({'row':item.row,'reason':'Нет заполненных месяцев'})
+            else:
+                totals[product['packaging_id']] = totals.get(product['packaging_id'],Decimal(0)) + item.norm
+        if apply and issues:
+            raise HTTPException(422, 'Исправьте ошибки в числовых полях перед импортом')
+        changes = []
+        for package_id, value in totals.items():
+            row = db.execute('SELECT * FROM packaging WHERE id=?',(package_id,)).fetchone()
+            changes.append({'id':package_id,'name':row['name'],'old':row['monthly_consumption'],'new':str(value)})
+            if apply:
+                db.execute('UPDATE packaging SET monthly_consumption=? WHERE id=?',(str(value),package_id))
+                audit(db,user['id'],'packaging',package_id,'sales_import',old={'monthly_consumption':row['monthly_consumption']},new={'monthly_consumption':str(value)})
+        return {'applied':apply,'changes':changes,'unmatched':unmatched,'skipped':skipped,'issues':issues}
+
+
+@app.post('/api/import/products')
+async def import_product_reference(file: UploadFile, apply: bool = False, user=Depends(admin)):
+    from importers import key, parse_product_reference
+    raw = await file.read(20 * 1024 * 1024 + 1)
+    if len(raw) > 20 * 1024 * 1024:
+        raise HTTPException(413,'Файл превышает 20 МБ')
+    try:
+        rows = parse_product_reference(raw)
+    except Exception as exc:
+        raise HTTPException(422,'Не удалось прочитать справочник: '+str(exc)) from exc
+    with database() as db:
+        products = db.execute('SELECT * FROM products').fetchall()
+        names, sku_owner = {}, {}
+        for product in products:
+            names.setdefault(key(product['name']),[]).append(product)
+            if product['sku']:
+                sku_owner[key(product['sku'])] = product['id']
+        changes, issues, selected = [], [], set()
+        for row in rows:
+            matches = names.get(key(row['name']),[])
+            if len(matches) != 1:
+                issues.append({**row,'message':'Товар не найден или наименование неоднозначно'})
+                continue
+            product = matches[0]
+            owner = sku_owner.get(key(row['sku']))
+            if product['id'] in selected or (owner is not None and owner != product['id']):
+                issues.append({**row,'message':'Артикул или товар повторяется'})
+                continue
+            selected.add(product['id'])
+            sku_owner[key(row['sku'])] = product['id']
+            if product['sku'] != row['sku']:
+                changes.append({'id':product['id'],'name':product['name'],'old':product['sku'],'new':row['sku']})
+        if apply:
+            for change in changes:
+                db.execute('UPDATE products SET sku=? WHERE id=?',(change['new'],change['id']))
+                audit(db,user['id'],'products',change['id'],'import_sku',old={'sku':change['old']},new={'sku':change['new']})
+        return {'applied':apply,'changes':changes,'issues':issues}
+
+
+@app.post('/api/import/migration')
+async def import_migration(file: UploadFile, apply: bool = False, allow_issues: bool = False, user=Depends(admin)):
+    from migration import prepare
+    raw = await file.read(20 * 1024 * 1024 + 1)
+    if len(raw) > 20 * 1024 * 1024:
+        raise HTTPException(413, 'Файл превышает 20 МБ')
+    try:
+        payload, issues = prepare(raw)
+    except Exception as exc:
+        raise HTTPException(422, 'Не удалось прочитать шаблон: ' + str(exc)) from exc
+    result = {'applied': False, 'counts': {name:len(rows) for name,rows in payload.items()}, 'issues':issues}
+    if not apply:
+        return result
+    if issues and not allow_issues:
+        raise HTTPException(422, detail={'message':'Исправьте ошибки или подтвердите импорт с пропуском проблемных данных', 'issues':issues})
+    with database() as db:
+        if db.execute('SELECT 1 FROM packaging LIMIT 1').fetchone() or db.execute("SELECT 1 FROM settings WHERE key='migration_done'").fetchone():
+            raise HTTPException(409, 'Первичная миграция разрешена только в пустую базу и выполняется один раз')
+        ids = {}
+        for item in payload['packaging']:
+            cursor = db.execute('INSERT INTO packaging(name,category,note,moq,initial_price,monthly_consumption,migration_price) VALUES(?,?,?,?,?,?,?)',
+                (item['name'],item['category'],item['note'],item['moq'],item['initial_price'],item['monthly_consumption'],item['current_price']))
+            ids[item['name']] = cursor.lastrowid
+            audit(db,user['id'],'packaging',cursor.lastrowid,'migration',new=item)
+            price_event(db,user['id'],cursor.lastrowid,'initial',new=item['initial_price'])
+            if item['current_price'] is not None:
+                price_event(db,user['id'],cursor.lastrowid,'migration_current',new=item['current_price'])
+        for item in payload['products']:
+            cursor = db.execute('INSERT INTO products(name,sku,packaging_id,note) VALUES(?,?,?,?)',
+                (item['name'],item['sku'],ids[item['package']],item['note']))
+            audit(db,user['id'],'products',cursor.lastrowid,'migration',new=item)
+        for item in payload['orders']:
+            cursor = db.execute('INSERT INTO orders(packaging_id,quantity,day,note) VALUES(?,?,?,?)',
+                (ids[item['name']],item['quantity'],item['day'],item['note']))
+            audit(db,user['id'],'orders',cursor.lastrowid,'migration',new=item)
+        for item in payload['stocktakes']:
+            cursor = db.execute('INSERT INTO stocktakes(day,author,source_author,note) VALUES(?,?,?,?)',
+                (item['day'],user['id'],item.get('source_author',''),item.get('note','')))
+            db.execute('INSERT INTO stocktake_items(stocktake_id,packaging_id,quantity) VALUES(?,?,?)',
+                (cursor.lastrowid,ids[item['name']],item['quantity']))
+            audit(db,user['id'],'stocktakes',cursor.lastrowid,'migration',new=item)
+        for item in payload['deliveries']:
+            cursor = db.execute('INSERT INTO deliveries(day,author,note) VALUES(?,?,?)',(item['day'],user['id'],item['note']))
+            db.execute('INSERT INTO delivery_items(delivery_id,packaging_id,quantity,price) VALUES(?,?,?,?)',
+                (cursor.lastrowid,ids[item['name']],item['quantity'],item['price']))
+            price_event(db,user['id'],ids[item['name']],'delivery',day=item['day'],delivery_id=cursor.lastrowid,new=item['price'],quantity=item['quantity'])
+            audit(db,user['id'],'deliveries',cursor.lastrowid,'migration',new=item)
+        for item in payload['payments']:
+            cursor = db.execute('INSERT INTO payments(day,amount,note,author) VALUES(?,?,?,?)',
+                (item['day'],item['amount'],item['note'],user['id']))
+            audit(db,user['id'],'payments',cursor.lastrowid,'migration',new=item)
+        db.execute("INSERT INTO settings(key,value) VALUES('migration_done',?)",(datetime.now(timezone.utc).isoformat(),))
+        audit(db,user['id'],'settings',None,'migration_completed',new=result['counts'])
+    result['applied'] = True
+    return result
+
+
+@app.post('/api/import/plans')
+def import_plans(apply: bool = False, source_hash: str | None = None, user=Depends(admin)):
+    import hashlib
+    import re
+    from urllib.request import Request, urlopen
+    from importers import key, parse_plan
+    with database() as db:
+        setting = db.execute("SELECT value FROM settings WHERE key='google_url'").fetchone()
+    url = setting['value'] if setting else ''
+    match = re.fullmatch(r'https://docs\.google\.com/spreadsheets/d/([A-Za-z0-9_-]+)(?:/[^?#]*)?(?:\?[^#]*)?(?:#.*)?',url)
+    if not match:
+        raise HTTPException(422,'Укажите в настройках ссылку на таблицу Google')
+    export_url = 'https://docs.google.com/spreadsheets/d/' + match.group(1) + '/export?format=xlsx'
+    try:
+        request = Request(export_url,headers={'User-Agent':'PackagingTracker/1.0'})
+        with urlopen(request,timeout=45) as response:
+            raw = response.read(30*1024*1024+1)
+        if len(raw) > 30*1024*1024:
+            raise ValueError('Таблица превышает 30 МБ')
+        rows, issues = parse_plan(raw)
+        canonical = json.dumps({'rows':rows,'issues':issues},ensure_ascii=False,sort_keys=True,default=str).encode('utf-8')
+        digest = hashlib.sha256(canonical).hexdigest()
+        if apply and source_hash and source_hash != digest:
+            raise HTTPException(409,'Таблица изменилась после предварительного просмотра; проверьте её заново')
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(422,'Не удалось загрузить публичную таблицу планов: '+str(exc)) from exc
+    with database() as db:
+        products = db.execute('SELECT * FROM products').fetchall()
+        packages = db.execute("SELECT * FROM packaging WHERE status='active'").fetchall()
+        by_sku = {key(p['sku']):p['packaging_id'] for p in products if p['sku']}
+        by_name = {}
+        for product in products:
+            by_name.setdefault(key(product['name']),set()).add(product['packaging_id'])
+        by_package = {key(p['name']):p['id'] for p in packages}
+        totals = {p['id']:[Decimal(0),Decimal(0)] for p in packages}
+        unmatched = []
+        for row in rows:
+            package_id = by_sku.get(key(row['sku'])) if row['sku'] else None
+            names = by_name.get(key(row['name']),set())
+            if package_id is None and len(names) == 1:
+                package_id = next(iter(names))
+            if package_id is None:
+                package_id = by_package.get(key(row['packaging']))
+            if package_id not in totals:
+                if row['ozon'] or row['wb']:
+                    unmatched.append({'row':row['row'],'sku':row['sku'],'name':row['name'],'packaging':row['packaging']})
+                continue
+            totals[package_id][0] += row['ozon']
+            totals[package_id][1] += row['wb']
+        if apply and issues:
+            raise HTTPException(422,detail={'message':'Исправьте ошибки в планах перед импортом','issues':issues})
+        now = datetime.now(timezone.utc).isoformat()
+        changes = [{'id':p['id'],'name':p['name'],'ozon':str(totals[p['id']][0]),'wb':str(totals[p['id']][1]),
+                    'total':str(sum(totals[p['id']]))} for p in packages]
+        if apply:
+            for record in changes:
+                previous = db.execute('SELECT ozon,wb FROM mp_plans WHERE packaging_id=? ORDER BY imported_at DESC,id DESC LIMIT 1',(record['id'],)).fetchone()
+                db.execute('INSERT INTO mp_plans(imported_at,packaging_id,ozon,wb) VALUES(?,?,?,?)',
+                           (now,record['id'],record['ozon'],record['wb']))
+                audit(db,user['id'],'mp_plans',record['id'],'import',old=dict(previous) if previous else None,new=record)
+        return {'applied':apply,'changes':changes,'unmatched':unmatched,'issues':issues,'source_hash':digest}
+
+
+@app.get('/api/export/{kind}.xlsx')
+def export_xlsx(kind: Literal['orders','deliveries','payments'], user=Depends(current_user)):
+    from io import BytesIO
+    from collections import defaultdict
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+    from fastapi.responses import Response
+    book = Workbook()
+    sheet = book.active
+    sheet.title = {'orders':'Текущие заявки','deliveries':'История приходов','payments':'История оплат'}[kind]
+    totals_month = defaultdict(Decimal)
+    totals_year = defaultdict(Decimal)
+    delivery_groups = {}
+    with database() as db:
+        if kind == 'orders':
+            sheet.append(['Упаковка','Осталось к поставке, шт','Дата заказа','Примечание'])
+            for row in db.execute('SELECT o.*,p.name FROM orders o JOIN packaging p ON p.id=o.packaging_id WHERE o.cancelled=0 ORDER BY o.day,o.id').fetchall():
+                quantity = remaining(db,row)
+                if quantity > 0:
+                    sheet.append([row['name'],float(quantity),row['day'],row['note']])
+        elif kind == 'deliveries':
+            sheet.append(['Дата','Упаковка','Количество','Цена без НДС, BYN','Сумма с НДС, BYN','Автор'])
+            for row in db.execute('SELECT d.day,p.name,di.quantity,di.price,u.login,d.id AS delivery_id FROM delivery_items di JOIN deliveries d ON d.id=di.delivery_id JOIN packaging p ON p.id=di.packaging_id JOIN users u ON u.id=d.author ORDER BY d.day,d.id,di.id'):
+                amount = delivery_total([(decimal(row['quantity']),decimal(row['price']))])
+                sheet.append([row['day'],row['name'],float(decimal(row['quantity'])),float(decimal(row['price'])),float(amount),row['login']])
+                group = delivery_groups.setdefault(row['delivery_id'],{'day':row['day'],'lines':[]})
+                group['lines'].append((decimal(row['quantity']),decimal(row['price'])))
+            for group in delivery_groups.values():
+                amount = delivery_total(group['lines'])
+                totals_month[group['day'][:7]] += amount
+                totals_year[group['day'][:4]] += amount
+        else:
+            sheet.append(['Дата','Оплачено с НДС, BYN','Примечание','Автор'])
+            for row in db.execute('SELECT p.*,u.login FROM payments p JOIN users u ON u.id=p.author ORDER BY p.day,p.id'):
+                amount = decimal(row['amount'])
+                sheet.append([row['day'],float(amount),row['note'],row['login']])
+                totals_month[row['day'][:7]] += amount
+                totals_year[row['day'][:4]] += amount
+    sheet.freeze_panes = 'A2'
+    sheet.auto_filter.ref = sheet.dimensions
+    for cell in sheet[1]:
+        cell.font = Font(bold=True,color='FFFFFF')
+        cell.fill = PatternFill('solid',fgColor='24576B')
+    for column in sheet.columns:
+        sheet.column_dimensions[column[0].column_letter].width = min(55,max(14,max(len(str(c.value or '')) for c in column)+2))
+    if kind != 'orders':
+        summary = book.create_sheet('Итоги')
+        summary.append(['Период','Сумма с НДС, BYN'])
+        for period,total in sorted(totals_month.items()):
+            summary.append([period,float(total)])
+        summary.append(['Итого за год',None])
+        for period,total in sorted(totals_year.items()):
+            summary.append([period,float(total)])
+        summary.column_dimensions['A'].width = 22
+        summary.column_dimensions['B'].width = 24
+        summary.freeze_panes = 'A2'
+    output = BytesIO()
+    book.save(output)
+    return Response(content=output.getvalue(),media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',headers={'Content-Disposition':f'attachment; filename="{kind}.xlsx"'})
+
+
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from starlette.background import BackgroundTasks
+
+log = logging.getLogger('packaging_tracker')
+notification_lock = threading.Lock()
+stop_scheduler = threading.Event()
+
+
+def local_now():
+    try:
+        return datetime.now(ZoneInfo(os.environ.get('TZ','Europe/Minsk')))
+    except ZoneInfoNotFoundError:
+        return datetime.now().astimezone()
+
+
+def check_notifications(daily=False):
+    import urllib.parse
+    import urllib.request
+    with notification_lock:
+        with database() as db:
+            settings = {row['key']:row['value'] for row in db.execute('SELECT key,value FROM settings')}
+            existing = {row['packaging_id']:dict(row) for row in db.execute('SELECT * FROM notification_state')}
+        token, chat = settings.get('telegram_token',''), settings.get('telegram_chat','')
+        if not token or not chat:
+            return
+        today = local_now().date().isoformat()
+        items = dashboard(user=None)
+        send, clear = [], []
+        for item in items:
+            state = existing.get(item['id'],{})
+            eligible = item['critical'] and not item['orders']
+            if not eligible:
+                clear.append(item['id'])
+            elif not state.get('critical') or (daily and state.get('last_sent_day') != today):
+                send.append(item)
+        batches, batch, size = [], [], 50
+        for item in send:
+            line = f"• {item['name']}: прогноз {item['forecast']}, расход {item['monthly_consumption']} в месяц"
+            if batch and size + len(line) > 3800:
+                batches.append(batch)
+                batch, size = [], 50
+            batch.append((item,line))
+            size += len(line) + 1
+        if batch:
+            batches.append(batch)
+        sent = []
+        for batch in batches:
+            lines = ['Критический остаток упаковки (< 20 дней):'] + [line for _,line in batch]
+            payload = urllib.parse.urlencode({'chat_id':chat,'text':'\n'.join(lines)}).encode('utf-8')
+            try:
+                request = urllib.request.Request('https://api.telegram.org/bot'+token+'/sendMessage',data=payload,method='POST')
+                with urllib.request.urlopen(request,timeout=15) as response:
+                    result = json.loads(response.read(65536))
+                    if not result.get('ok'):
+                        raise ValueError('Telegram did not accept the notification')
+                sent.extend(item for item,_ in batch)
+            except Exception:
+                log.warning('Не удалось отправить уведомление Telegram; повтор при следующей проверке')
+                break
+        with database() as db:
+            for package_id in clear:
+                db.execute('INSERT INTO notification_state(packaging_id,critical) VALUES(?,0) ON CONFLICT(packaging_id) DO UPDATE SET critical=0',(package_id,))
+            for item in sent:
+                db.execute('INSERT INTO notification_state(packaging_id,critical,last_sent_day) VALUES(?,1,?) ON CONFLICT(packaging_id) DO UPDATE SET critical=1,last_sent_day=excluded.last_sent_day',(item['id'],today))
+
+
+def backup_database():
+    target_dir = DATA / 'backups'
+    target_dir.mkdir(exist_ok=True)
+    target = target_dir / ('packaging-' + local_now().date().isoformat() + '.sqlite3')
+    if target.exists():
+        return
+    temporary = target.with_suffix('.tmp')
+    try:
+        with closing(sqlite3.connect(DB)) as source, closing(sqlite3.connect(temporary)) as destination:
+            source.backup(destination)
+        temporary.replace(target)
+        for old in sorted(target_dir.glob('packaging-*.sqlite3'),reverse=True)[7:]:
+            old.unlink()
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def scheduler_loop():
+    try:
+        backup_database()
+        check_notifications()
+    except Exception:
+        log.exception('Ошибка запуска фоновых задач')
+    while not stop_scheduler.wait(60):
+        try:
+            now = local_now()
+            if now.hour == 2:
+                backup_database()
+            with database() as db:
+                row = db.execute("SELECT value FROM settings WHERE key='telegram_time'").fetchone()
+            if now.strftime('%H:%M') >= (row['value'] if row else '09:00'):
+                check_notifications(daily=True)
+        except Exception:
+            log.exception('Ошибка фоновой проверки уведомлений или резервной копии')
+
+
+@app.on_event('startup')
+def start_scheduler():
+    stop_scheduler.clear()
+    threading.Thread(target=scheduler_loop,daemon=True,name='packaging-scheduler').start()
+
+
+@app.on_event('shutdown')
+def shutdown_scheduler():
+    stop_scheduler.set()
+
+
+@app.middleware('http')
+async def notify_after_mutation(request, call_next):
+    ingress = request.headers.get('x-ingress-path','')
+    if re.fullmatch(r'/api/hassio_ingress/[A-Za-z0-9_-]+/?',ingress):
+        request.state.ingress_path = ingress.rstrip('/')
+    response = await call_next(request)
+    prefixes = ('/api/packaging','/api/orders','/api/stocktakes','/api/deliveries','/api/import','/api/settings')
+    if request.method in ('POST','PUT','DELETE') and request.scope['path'].startswith(prefixes) and 200 <= response.status_code < 300:
+        if response.background is None:
+            response.background = BackgroundTasks()
+        response.background.add_task(check_notifications)
+    return response
+
+
+@app.post('/api/payments', status_code=201)
+def create_payment(data: PaymentInput, user=Depends(admin)):
+    if data.day > local_now().date():
+        raise HTTPException(422,'Дата оплаты не может быть в будущем')
+    with database() as db:
+        cursor = db.execute('INSERT INTO payments(day,amount,note,author) VALUES(?,?,?,?)',(data.day.isoformat(),str(data.amount),data.note,user['id']))
+        audit(db,user['id'],'payments',cursor.lastrowid,'create',new=data.model_dump(mode='json'))
+        return {'id':cursor.lastrowid}
+
+
+@app.put('/api/payments/{payment_id}')
+def update_payment(payment_id: int, data: PaymentInput, user=Depends(admin)):
+    if data.day > local_now().date():
+        raise HTTPException(422,'Дата оплаты не может быть в будущем')
+    with database() as db:
+        old=db.execute('SELECT * FROM payments WHERE id=?',(payment_id,)).fetchone()
+        if not old:
+            raise HTTPException(404,'Оплата не найдена')
+        db.execute('UPDATE payments SET day=?,amount=?,note=? WHERE id=?',(data.day.isoformat(),str(data.amount),data.note,payment_id))
+        audit(db,user['id'],'payments',payment_id,'update',old=dict(old),new=data.model_dump(mode='json'))
+    return {'ok':True}
+
+
+@app.delete('/api/payments/{payment_id}')
+def delete_payment(payment_id: int, user=Depends(admin)):
+    with database() as db:
+        old=db.execute('SELECT * FROM payments WHERE id=?',(payment_id,)).fetchone()
+        if not old:
+            raise HTTPException(404,'Оплата не найдена')
+        db.execute('DELETE FROM payments WHERE id=?',(payment_id,))
+        audit(db,user['id'],'payments',payment_id,'delete',old=dict(old))
+    return {'ok':True}
+
+
+@app.get('/api/dashboard')
+def dashboard(user=Depends(current_user)):
+    with database() as db:
+        result = []
+        for package in db.execute("SELECT * FROM packaging WHERE status='active' ORDER BY name").fetchall():
+            item = dict(package)
+            stock = db.execute('SELECT s.day,s.created_at,si.quantity FROM stocktake_items si JOIN stocktakes s ON s.id=si.stocktake_id WHERE si.packaging_id=? AND s.day<=? ORDER BY s.day DESC,s.id DESC LIMIT 1',(package['id'],local_now().date().isoformat())).fetchone()
+            item['stock'] = dict(stock) if stock else None
+            item['forecast'] = None
+            item['deviation_percent'] = None
+            item['critical'] = False
+            item['deviation_alert'] = False
+            if stock:
+                rows = db.execute('SELECT d.day,d.created_at,di.quantity FROM delivery_items di JOIN deliveries d ON d.id=di.delivery_id WHERE di.packaging_id=?',(package['id'],)).fetchall()
+                movements = [Movement(date.fromisoformat(r['day']),decimal(r['quantity']),datetime.fromisoformat(r['created_at']) if r['created_at'] else None) for r in rows]
+                monthly = decimal(package['monthly_consumption'])
+                calculated = forecast(decimal(stock['quantity']),date.fromisoformat(stock['day']),movements,monthly,local_now().date(),datetime.fromisoformat(stock['created_at']) if stock['created_at'] else None)
+                item['forecast'] = str(calculated)
+                item['critical'] = calculated < monthly * Decimal(20) / Decimal(30)
+                samples = db.execute('SELECT s.day,si.quantity FROM stocktake_items si JOIN stocktakes s ON s.id=si.stocktake_id WHERE si.packaging_id=? ORDER BY s.day,s.id',(package['id'],)).fetchall()
+                difference = deviation([Movement(date.fromisoformat(r['day']),decimal(r['quantity'])) for r in samples],movements,monthly,local_now().date())
+                if difference is not None:
+                    item['deviation_percent'] = str(difference)
+                    item['deviation_alert'] = abs(difference) >= 20
+            last_price = db.execute('SELECT di.price FROM delivery_items di JOIN deliveries d ON d.id=di.delivery_id WHERE di.packaging_id=? AND d.day<=? ORDER BY d.day DESC,d.id DESC,di.id DESC LIMIT 1',(package['id'],local_now().date().isoformat())).fetchone()
+            item['current_price'] = last_price['price'] if last_price else (package['migration_price'] or package['initial_price'])
+            plan = db.execute('SELECT ozon,wb,imported_at FROM mp_plans WHERE packaging_id=? ORDER BY imported_at DESC,id DESC LIMIT 1',(package['id'],)).fetchone()
+            item['plan'] = dict(plan) if plan else None
+            if plan:
+                item['plan']['total'] = str(decimal(plan['ozon']) + decimal(plan['wb']))
+            orders = db.execute('SELECT * FROM orders WHERE packaging_id=? AND cancelled=0 ORDER BY day,id',(package['id'],)).fetchall()
+            item['orders'] = [{**dict(order),'remaining':str(remaining(db,order))} for order in orders if remaining(db,order)>0]
+            item['products'] = [dict(p) for p in db.execute('SELECT id,name,sku,note FROM products WHERE packaging_id=? ORDER BY name',(package['id'],))]
+            result.append(item)
+        return result
+
+
+@app.get('/api/finance')
+def get_finance(user=Depends(current_user)):
+    with database() as db:
+        opening = decimal(db.execute("SELECT value FROM settings WHERE key='opening_debt'").fetchone()['value'])
+        deliveries = []
+        for row in db.execute('SELECT d.*,u.login FROM deliveries d JOIN users u ON u.id=d.author ORDER BY d.day DESC,d.id DESC').fetchall():
+            record = dict(row)
+            items = [dict(x) for x in db.execute('SELECT di.*,p.name AS packaging_name FROM delivery_items di JOIN packaging p ON p.id=di.packaging_id WHERE di.delivery_id=?',(row['id'],))]
+            record['items'] = items
+            record['total'] = str(delivery_total((decimal(x['quantity']),decimal(x['price'])) for x in items))
+            deliveries.append(record)
+        payments = [dict(row) for row in db.execute('SELECT p.*,u.login FROM payments p JOIN users u ON u.id=p.author ORDER BY p.day DESC,p.id DESC')]
+        return {'opening_debt':str(opening), 'debt':str(debt(opening,(decimal(x['total']) for x in deliveries),(decimal(x['amount']) for x in payments))), 'deliveries':deliveries, 'payments':payments}
+
+
+@app.get('/api/stocktakes')
+def get_stocktakes(user=Depends(current_user)):
+    with database() as db:
+        rows = [dict(row) for row in db.execute('SELECT s.*,u.login FROM stocktakes s JOIN users u ON u.id=s.author ORDER BY s.day DESC,s.id DESC')]
+        for row in rows:
+            row['items'] = [dict(item) for item in db.execute('SELECT si.*,p.name FROM stocktake_items si JOIN packaging p ON p.id=si.packaging_id WHERE si.stocktake_id=?',(row['id'],))]
+        return rows
+
+
+@app.get('/api/prices')
+def get_prices(user=Depends(current_user)):
+    with database() as db:
+        return [dict(row) for row in db.execute('SELECT ph.*,p.name,u.login FROM price_history ph JOIN packaging p ON p.id=ph.packaging_id JOIN users u ON u.id=ph.author ORDER BY ph.id DESC')]
+
+
+class UserInput(Credentials):
+    role: Literal['admin','warehouse']
+
+
+@app.get('/api/users')
+def list_users(user=Depends(admin)):
+    with database() as db:
+        return [dict(row) for row in db.execute('SELECT id,login,role FROM users WHERE active=1 ORDER BY login')]
+
+
+@app.post('/api/users', status_code=201)
+def create_user(data: UserInput, user=Depends(admin)):
+    if data.role == 'admin' and len(data.password) < 12:
+        raise HTTPException(422,'Пароль администратора должен содержать не менее 12 символов')
+    with database() as db:
+        try:
+            cursor = db.execute('INSERT INTO users(login,password_hash,role) VALUES(?,?,?)',(data.login,passwords.hash(data.password),data.role))
+        except sqlite3.IntegrityError:
+            raise HTTPException(409,'Логин уже занят')
+        audit(db,user['id'],'users',cursor.lastrowid,'create',new={'login':data.login,'role':data.role})
+        return {'id':cursor.lastrowid}
+
+
+class UserUpdate(BaseModel):
+    role: Literal['admin','warehouse']
+    password: str | None = Field(default=None,min_length=4,max_length=200)
+
+
+@app.put('/api/users/{user_id}')
+def update_user(user_id: int, data: UserUpdate, user=Depends(admin)):
+    if data.role == 'admin' and data.password is not None and len(data.password)<12:
+        raise HTTPException(422,'Пароль администратора должен содержать не менее 12 символов')
+    with database() as db:
+        old = db.execute('SELECT * FROM users WHERE id=? AND active=1',(user_id,)).fetchone()
+        if not old:
+            raise HTTPException(404,'Пользователь не найден')
+        if old['role'] != 'admin' and data.role == 'admin' and not data.password:
+            raise HTTPException(422,'Для назначения администратором задайте новый пароль')
+        if old['role']=='admin' and data.role!='admin' and db.execute("SELECT count(*) FROM users WHERE active=1 AND role='admin'").fetchone()[0] <= 1:
+            raise HTTPException(409,'Нельзя изменить роль последнего администратора')
+        password_hash = passwords.hash(data.password) if data.password else old['password_hash']
+        changed = bool(data.password) or old['role'] != data.role
+        db.execute('UPDATE users SET role=?,password_hash=?,token_version=token_version+? WHERE id=?',
+                   (data.role,password_hash,int(changed),user_id))
+        audit(db,user['id'],'users',user_id,'update',old={'login':old['login'],'role':old['role']},new={'role':data.role,'password_changed':bool(data.password)})
+    return {'ok':True}
+
+
+@app.delete('/api/users/{user_id}')
+def deactivate_user(user_id: int, user=Depends(admin)):
+    if user_id == user['id']:
+        raise HTTPException(409,'Нельзя отключить свою учётную запись')
+    with database() as db:
+        old = db.execute('SELECT * FROM users WHERE id=? AND active=1',(user_id,)).fetchone()
+        if not old:
+            raise HTTPException(404,'Пользователь не найден')
+        if old['role']=='admin' and db.execute("SELECT count(*) FROM users WHERE active=1 AND role='admin'").fetchone()[0] <= 1:
+            raise HTTPException(409,'Нельзя отключить последнего администратора')
+        db.execute('UPDATE users SET active=0,token_version=token_version+1 WHERE id=?',(user_id,))
+        audit(db,user['id'],'users',user_id,'deactivate',old={'login':old['login'],'role':old['role']},new={'active':False})
+    return {'ok':True}
+
+
+class SettingsInput(BaseModel):
+    opening_debt: Decimal = Field(decimal_places=2, allow_inf_nan=False)
+    telegram_token: str | None = None
+    clear_telegram_token: bool = False
+    telegram_chat: str = ''
+    telegram_time: str = '09:00'
+    google_url: str = ''
+
+
+@app.get('/api/settings')
+def read_settings(user=Depends(admin)):
+    with database() as db:
+        values = {row['key']:row['value'] for row in db.execute('SELECT key,value FROM settings')}
+    return {'opening_debt':values.get('opening_debt','0'), 'telegram_configured':bool(values.get('telegram_token')),
+            'telegram_chat':values.get('telegram_chat',''), 'telegram_time':values.get('telegram_time','09:00'),
+            'google_url':values.get('google_url','')}
+
+
+@app.put('/api/settings')
+def update_settings(data: SettingsInput, user=Depends(admin)):
+    import re
+    if not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d',data.telegram_time):
+        raise HTTPException(422,'Время указывается в формате ЧЧ:ММ')
+    entries = {'opening_debt':str(data.opening_debt),'telegram_chat':data.telegram_chat.strip(),
+               'telegram_time':data.telegram_time,'google_url':data.google_url.strip()}
+    if data.clear_telegram_token:
+        entries['telegram_token'] = ''
+    elif data.telegram_token is not None:
+        entries['telegram_token'] = data.telegram_token.strip()
+    with database() as db:
+        for key,value in entries.items():
+            existing = db.execute('SELECT value FROM settings WHERE key=?',(key,)).fetchone()
+            old = existing['value'] if existing else None
+            if old == value:
+                continue
+            db.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,value))
+            audit(db,user['id'],'settings',None,'update',old={key:'[скрыто]' if key=='telegram_token' and old else old},new={key:'[скрыто]' if key=='telegram_token' and value else value})
+    return {'ok':True}

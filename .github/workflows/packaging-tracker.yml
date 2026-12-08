@@ -1,0 +1,37 @@
+name: Packaging tracker
+
+on:
+  pull_request:
+    paths:
+      - 'packaging_tracker/**'
+      - '.github/workflows/packaging-tracker.yml'
+  push:
+    paths:
+      - 'packaging_tracker/**'
+      - '.github/workflows/packaging-tracker.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: pip install -r packaging_tracker/requirements.txt httpx
+      - run: python -m unittest discover -s tests -v
+        working-directory: packaging_tracker
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: ./packaging_tracker
+          platforms: linux/amd64,linux/arm64
+          push: false

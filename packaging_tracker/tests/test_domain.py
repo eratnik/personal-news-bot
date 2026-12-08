@@ -1,0 +1,41 @@
+import unittest
+from datetime import date, datetime, timezone
+from decimal import Decimal as D
+
+from domain import Movement, consumption, debt, delivery_total, deviation, forecast, order_remaining
+
+
+class DomainTests(unittest.TestCase):
+    def test_forecast_does_not_count_delivery_on_stock_date_or_future(self):
+        movements = [Movement(date(2026, 1, 1), D(100)), Movement(date(2026, 1, 5), D(7)), Movement(date(2026, 2, 1), D(50))]
+        self.assertEqual(forecast(D(10), date(2026, 1, 1), movements, D(60), date(2026, 1, 11)), D(-3))
+
+    def test_same_day_delivery_uses_recorded_order_when_known(self):
+        morning=datetime(2026,1,1,9,tzinfo=timezone.utc)
+        noon=datetime(2026,1,1,12,tzinfo=timezone.utc)
+        evening=datetime(2026,1,1,18,tzinfo=timezone.utc)
+        movements=[Movement(date(2026,1,1),D(10),morning),Movement(date(2026,1,1),D(20),evening),Movement(date(2026,1,1),D(99))]
+        self.assertEqual(forecast(D(100),date(2026,1,1),movements,D(0),date(2026,1,1),noon),D(120))
+
+    def test_deviation_and_missing_samples(self):
+        samples = [Movement(date(2026, 1, 1), D(100)), Movement(date(2026, 1, 31), D(40))]
+        self.assertEqual(deviation(samples, [], D(50), date(2026, 1, 31)), D(20))
+        self.assertIsNone(deviation(samples[:1], [], D(50), date(2026, 1, 31)))
+        self.assertIsNone(deviation(samples, [], D(0), date(2026, 1, 31)))
+
+    def test_orders_recompute_and_forced_completion(self):
+        self.assertEqual(order_remaining(D(100), [(D(30), False), (D(20), False)]), D(50))
+        self.assertEqual(order_remaining(D(100), [(D(30), True)]), D(0))
+        self.assertEqual(order_remaining(D(100), [(D(130), False)]), D(0))
+
+    def test_money(self):
+        total = delivery_total([(D(3), D('0.19'))])
+        self.assertEqual(total, D('0.68'))
+        self.assertEqual(debt(D('10.00'), [total], [D('2.00')]), D('8.68'))
+
+    def test_consumption_linear_percentile(self):
+        self.assertEqual(consumption([D(0), D(10), D(20), D(30)]), D('18.75'))
+
+
+if __name__ == '__main__':
+    unittest.main()

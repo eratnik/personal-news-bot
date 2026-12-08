@@ -1,0 +1,23 @@
+name: Учёт упаковки
+version: "0.1.0"
+slug: packaging_tracker
+description: Учёт и прогнозирование остатков упаковки
+arch:
+  - amd64
+  - aarch64
+ingress: true
+ingress_port: 8099
+ports:
+  8099/tcp: null
+ports_description:
+  8099/tcp: Необязательный доступ к API через защищённый HTTPS-прокси
+panel_icon: mdi:package-variant-closed
+startup: application
+boot: auto
+init: false
+options:
+  admin_login: admin
+  admin_password: ""
+schema:
+  admin_login: str
+  admin_password: password

@@ -150,7 +150,7 @@ class IntegrationTests(unittest.TestCase):
         first_item={'order_id':first_order,'quantity':10,'price':'1'}
         delivery=self.client.post('/api/deliveries',headers=self.worker,json={'day':day,'items':[first_item]}).json()['id']
         extra={'order_id':second_order,'quantity':20,'price':'2','expected_remaining':50}
-        response=self.client.put('/api/deliveries/'+str(delivery),headers=self.admin,json={'day':day,'items':[first_item,extra]})
+        response=self.client.put('/api/deliveries/'+str(delivery),headers=self.worker,json={'day':day,'items':[first_item,extra]})
         self.assertEqual(response.status_code,200)
         remaining={o['id']:o['remaining'] for o in self.client.get('/api/orders',headers=self.admin).json()}
         self.assertEqual(remaining,{first_order:'90',second_order:'30'})

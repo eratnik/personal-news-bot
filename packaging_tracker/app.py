@@ -434,7 +434,7 @@ def delete_delivery(delivery_id: int, user=Depends(admin)):
 
 
 @app.put('/api/deliveries/{delivery_id}')
-def update_delivery(delivery_id: int, data: DeliveryInput, user=Depends(admin)):
+def update_delivery(delivery_id: int, data: DeliveryInput, user=Depends(current_user)):
     if data.day > local_now().date():
         raise HTTPException(422,'Дата прихода не может быть в будущем')
     order_ids = [item.order_id for item in data.items if item.order_id is not None]

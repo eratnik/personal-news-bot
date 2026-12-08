@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from decimal import Decimal
 from importers import key, number, read_migration, sku_text
+from openpyxl.utils import get_column_letter
 
 
 def as_date(value):
@@ -28,7 +29,7 @@ def prepare(content):
     skus = set()
 
     def problem(sheet, row, column, value, message):
-        issues.append({'sheet': sheet, 'row': row, 'column': column, 'value': str(value or ''), 'message': message})
+        issues.append({'sheet': sheet, 'row': row, 'column': column, 'cell':f'{get_column_letter(column)}{row}', 'value': str(value or ''), 'message': message})
 
     def get_number(sheet, row, column, value, *, required=False):
         try:

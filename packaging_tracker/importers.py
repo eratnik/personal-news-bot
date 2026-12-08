@@ -8,6 +8,7 @@ from io import BytesIO
 import re
 
 from openpyxl import load_workbook
+from openpyxl.utils import get_column_letter
 from domain import consumption
 
 
@@ -88,7 +89,7 @@ def parse_sales(content: bytes, months: int = 12, as_of: date | None = None):
                 if value is not None:
                     values.append(value)
             except ValueError as exc:
-                issues.append({'row': row_index, 'column': column + 1, 'value': str(raw), 'error': str(exc)})
+                issues.append({'row': row_index, 'column': column + 1, 'cell':f'{get_column_letter(column+1)}{row_index}', 'value': str(raw), 'message': str(exc)})
         items.append(SalesItem(row_index, sku_text(row[0]), str(row[2]).strip(), values))
     wb.close()
     return items, issues

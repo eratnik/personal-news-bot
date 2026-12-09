@@ -1,5 +1,5 @@
 name: Учёт упаковки
-version: "0.1.4"
+version: "0.1.5"
 slug: packaging_tracker
 description: Учёт и прогнозирование остатков упаковки
 arch:

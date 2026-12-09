@@ -40,7 +40,7 @@ dummy_password_hash = passwords.hash(secrets.token_urlsafe(24))
 login_lock = threading.Lock()
 login_failures = {}
 bearer = HTTPBearer()
-app = FastAPI(title="Учёт упаковки", version="0.1.4",openapi_url=None)
+app = FastAPI(title="Учёт упаковки", version="0.1.5",openapi_url=None)
 app.mount('/static',StaticFiles(directory=Path(__file__).parent / 'static'),name='static')
 app.mount('/swagger-ui',StaticFiles(directory=swagger_ui_path),name='swagger-ui')
 
@@ -963,6 +963,7 @@ def check_notifications(daily=False):
             settings = {row['key']:row['value'] for row in db.execute('SELECT key,value FROM settings')}
             existing = {row['packaging_id']:dict(row) for row in db.execute('SELECT * FROM notification_state')}
         token, chat = settings.get('telegram_token',''), settings.get('telegram_chat','')
+        topic_id = settings.get('telegram_topic_id','')
         if not token or not chat:
             with database() as db:
                 db.execute('UPDATE notification_state SET critical=0 WHERE critical<>0')
@@ -990,7 +991,10 @@ def check_notifications(daily=False):
         sent = []
         for batch in batches:
             lines = ['Критический остаток упаковки (< 20 дней):'] + [line for _,line in batch]
-            payload = urllib.parse.urlencode({'chat_id':chat,'text':'\n'.join(lines)}).encode('utf-8')
+            message = {'chat_id':chat,'text':'\n'.join(lines)}
+            if topic_id:
+                message['message_thread_id'] = topic_id
+            payload = urllib.parse.urlencode(message).encode('utf-8')
             try:
                 request = urllib.request.Request('https://api.telegram.org/bot'+token+'/sendMessage',data=payload,method='POST')
                 with urllib.request.urlopen(request,timeout=15) as response:
@@ -1280,6 +1284,7 @@ class SettingsInput(BaseModel):
     telegram_token: str | None = None
     clear_telegram_token: bool = False
     telegram_chat: str = ''
+    telegram_topic_id: str | None = None
     telegram_time: str = '09:00'
     google_url: str = ''
 
@@ -1289,7 +1294,7 @@ def read_settings(user=Depends(admin)):
     with database() as db:
         values = {row['key']:row['value'] for row in db.execute('SELECT key,value FROM settings')}
     return {'opening_debt':values.get('opening_debt','0'), 'telegram_configured':bool(values.get('telegram_token')),
-            'telegram_chat':values.get('telegram_chat',''), 'telegram_time':values.get('telegram_time','09:00'),
+            'telegram_chat':values.get('telegram_chat',''), 'telegram_topic_id':values.get('telegram_topic_id',''), 'telegram_time':values.get('telegram_time','09:00'),
             'google_url':values.get('google_url','')}
 
 
@@ -1298,18 +1303,29 @@ def update_settings(data: SettingsInput, user=Depends(admin)):
     import re
     if not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d',data.telegram_time):
         raise HTTPException(422,'Время указывается в формате ЧЧ:ММ')
+    if data.telegram_topic_id is not None:
+        topic = data.telegram_topic_id.strip()
+        if topic and (not re.fullmatch(r'[0-9]{1,19}',topic) or not topic.lstrip('0')):
+            raise HTTPException(422,'ID темы Telegram должен быть положительным целым числом')
     entries = {'opening_debt':str(data.opening_debt),'telegram_chat':data.telegram_chat.strip(),
                'telegram_time':data.telegram_time,'google_url':data.google_url.strip()}
+    if data.telegram_topic_id is not None:
+        entries['telegram_topic_id'] = topic
     if data.clear_telegram_token:
         entries['telegram_token'] = ''
     elif data.telegram_token is not None:
         entries['telegram_token'] = data.telegram_token.strip()
     with database() as db:
+        destination_changed = False
         for key,value in entries.items():
             existing = db.execute('SELECT value FROM settings WHERE key=?',(key,)).fetchone()
             old = existing['value'] if existing else None
             if old == value:
                 continue
+            if key in ('telegram_token','telegram_chat','telegram_topic_id') and (old or '') != value:
+                destination_changed = True
             db.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,value))
             audit(db,user['id'],'settings',None,'update',old={key:'[скрыто]' if key=='telegram_token' and old else old},new={key:'[скрыто]' if key=='telegram_token' and value else value})
+        if destination_changed:
+            db.execute('UPDATE notification_state SET critical=0 WHERE critical<>0')
     return {'ok':True}

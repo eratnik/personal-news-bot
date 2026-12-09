@@ -56,6 +56,7 @@ class WorkflowTest(unittest.TestCase):
         with app.database() as db:
             db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('telegram_token','fake-token')")
             db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('telegram_chat','123')")
+            db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('telegram_topic_id','42')")
         moment=datetime(2026,1,1,12,tzinfo=timezone.utc)
         item={'id':package,'name':'Уведомления','critical':True,'orders':[],'forecast':'3','monthly_consumption':'30'}
         class FakeResponse:
@@ -67,15 +68,20 @@ class WorkflowTest(unittest.TestCase):
             app.check_notifications()
             app.check_notifications(daily=True)
             self.assertEqual(send.call_count,1)
+            from urllib.parse import parse_qs
+            self.assertEqual(parse_qs(send.call_args.args[0].data.decode())['message_thread_id'],['42'])
+            with app.database() as db:
+                db.execute("UPDATE settings SET value='' WHERE key='telegram_topic_id'")
             clock.return_value=moment+timedelta(days=1)
             app.check_notifications(daily=True)
             self.assertEqual(send.call_count,2)
+            self.assertNotIn('message_thread_id',parse_qs(send.call_args.args[0].data.decode()))
             item['orders']=[{'remaining':'10'}]
             clock.return_value=moment+timedelta(days=2)
             app.check_notifications(daily=True)
             self.assertEqual(send.call_count,2)
         with app.database() as db:
-            db.execute("DELETE FROM settings WHERE key IN ('telegram_token','telegram_chat')")
+            db.execute("DELETE FROM settings WHERE key IN ('telegram_token','telegram_chat','telegram_topic_id')")
 
     def test_backup_is_consistent_sqlite_database(self):
         app.backup_database()

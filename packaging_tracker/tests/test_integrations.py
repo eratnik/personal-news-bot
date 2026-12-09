@@ -46,6 +46,25 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(self.client.post('/api/products',headers=self.admin,json={'name':'Товар','sku':'123','packaging_id':pid}).status_code,201)
         return pid
 
+    def test_telegram_topic_settings_validate_and_remain_backward_compatible(self):
+        settings={'opening_debt':'0','telegram_chat':'-100123','telegram_topic_id':'42','telegram_time':'09:00','google_url':''}
+        self.assertEqual(self.client.put('/api/settings',headers=self.admin,json=settings).status_code,200)
+        package=self.package_and_product()
+        with app.database() as db:
+            db.execute("INSERT INTO notification_state(packaging_id,critical,last_sent_day) VALUES(?,1,'2026-01-01')",(package,))
+        self.assertEqual(self.client.put('/api/settings',headers=self.admin,json={**settings,'telegram_topic_id':'43'}).status_code,200)
+        with app.database() as db:
+            self.assertEqual(db.execute('SELECT critical FROM notification_state WHERE packaging_id=?',(package,)).fetchone()['critical'],0)
+        settings['telegram_topic_id']='43'
+        self.assertEqual(self.client.get('/api/settings',headers=self.admin).json()['telegram_topic_id'],'43')
+        for invalid in ['-1','0','abc','1.5']:
+            self.assertEqual(self.client.put('/api/settings',headers=self.admin,json={**settings,'telegram_topic_id':invalid}).status_code,422)
+        legacy={key:value for key,value in settings.items() if key!='telegram_topic_id'}
+        self.assertEqual(self.client.put('/api/settings',headers=self.admin,json=legacy).status_code,200)
+        self.assertEqual(self.client.get('/api/settings',headers=self.admin).json()['telegram_topic_id'],'43')
+        self.assertEqual(self.client.put('/api/settings',headers=self.admin,json={**settings,'telegram_topic_id':''}).status_code,200)
+        self.assertEqual(self.client.get('/api/settings',headers=self.admin).json()['telegram_topic_id'],'')
+
     def test_sales_preview_and_apply_sum_by_packaging(self):
         pid=self.package_and_product()
         book=Workbook(); sheet=book.active

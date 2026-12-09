@@ -162,8 +162,23 @@ async function renderProcessing(){
   }catch(err){$('#workspace').innerHTML=`<p class="notice warn">${esc(err.message)}</p>`;}
 }
 function renderFinance(){
-  const f=state.finance;head('Взаиморасчёты','Приходы и оплаты одного поставщика',`${exportButton('payments')}${isAdmin()?'<button class="primary" data-action="payment-add">＋ Оплата</button>':''}`);
-  $('#workspace').innerHTML=`<div class="cards"><div class="card">Текущая задолженность<strong>${n(f.debt)} BYN</strong></div><div class="card">Начальный долг<strong>${n(f.opening_debt)} BYN</strong></div></div><h2>История оплат</h2>${table(['Дата','Сумма с НДС, BYN','Примечание','Автор',''],f.payments.map(p=>`<tr><td>${esc(p.day)}</td><td class="num">${n(p.amount)}</td><td>${esc(p.note)}</td><td>${esc(p.login)}</td><td>${isAdmin()?`<button data-action="payment-edit" data-id="${p.id}">Изменить</button> <button data-action="payment-delete" data-id="${p.id}">Удалить</button>`:''}</td></tr>`).join(''))}${periodTotals(f.payments,'amount')}`;
+  const f=state.finance;head('Взаиморасчёты','',`${exportButton('payments')}${isAdmin()?'<button class="primary" data-action="payment-add">＋ Оплата</button>':''}`);
+  if(!state.paymentGroups)state.paymentGroups={years:new Set([today().slice(0,4)]),months:new Set()};
+  const years=new Map();
+  for(const p of f.payments){const year=p.day.slice(0,4),month=p.day.slice(0,7);if(!years.has(year))years.set(year,{cents:0,months:new Map()});const group=years.get(year);if(!group.months.has(month))group.months.set(month,{cents:0,payments:[]});const cents=Math.round(Number(p.amount)*100);group.cents+=cents;group.months.get(month).cents+=cents;group.months.get(month).payments.push(p);}
+  const monthNames=['Январь','Февраль','Март','Апрель','Май','Июнь','Июль','Август','Сентябрь','Октябрь','Ноябрь','Декабрь'];
+  const rows=[...years.entries()].sort((a,b)=>b[0].localeCompare(a[0])).map(([year,group])=>{
+    const yearOpen=state.paymentGroups.years.has(year);
+    const yearRow=`<tr class="payment-year"><td><button type="button" class="payment-toggle" data-action="payment-year" data-group="${esc(year)}" aria-expanded="${yearOpen}">${yearOpen?'▾':'▸'} ${esc(year)} — итого за год</button></td><td>${n(group.cents/100)}</td><td colspan="3"></td></tr>`;
+    const months=[...group.months.entries()].sort((a,b)=>b[0].localeCompare(a[0])).map(([month,details])=>{
+      const monthOpen=state.paymentGroups.months.has(month),hiddenYear=yearOpen?'':'hidden';
+      const monthRow=`<tr class="payment-month" ${hiddenYear}><td><button type="button" class="payment-toggle" data-action="payment-month" data-group="${esc(month)}" aria-expanded="${monthOpen}">${monthOpen?'▾':'▸'} ${monthNames[Number(month.slice(5,7))-1]} — итого за месяц</button></td><td>${n(details.cents/100)}</td><td colspan="3"></td></tr>`;
+      const items=details.payments.slice().sort((a,b)=>b.day.localeCompare(a.day)||b.id-a.id).map(p=>`<tr class="payment-entry" ${yearOpen&&monthOpen?'':'hidden'}><td>${esc(p.day)}</td><td>${n(p.amount)}</td><td>${esc(p.note)}</td><td>${esc(p.login)}</td><td>${isAdmin()?`<button data-action="payment-edit" data-id="${p.id}">Изменить</button> <button data-action="payment-delete" data-id="${p.id}">Удалить</button>`:''}</td></tr>`).join('');
+      return monthRow+items;
+    }).join('');return yearRow+months;
+  }).join('');
+  const history=table(['Дата','Сумма с НДС, BYN','Примечание','Автор',''],rows).replace('<table>','<table class="finance-payments">');
+  $('#workspace').innerHTML=`<div class="cards"><div class="card">Текущая задолженность<strong>${n(f.debt)} BYN</strong></div></div><h2>История оплат</h2>${history}`;
 }
 async function renderStocktakes(){
   head('История остатков','Замеры и корректировки',`<button class="primary" data-action="stocktake">＋ Остатки</button>`);state.stocktakes=await json('api/stocktakes');
@@ -240,6 +255,7 @@ document.addEventListener('click',async e=>{
     else if(action==='order-add-package')orderForm(null,id);
     else if(action==='order-edit')orderForm(state.orders.find(x=>x.id===id));
     else if(action==='payment-add')paymentForm();
+    else if(action==='payment-year'||action==='payment-month'){const groups=action==='payment-year'?state.paymentGroups.years:state.paymentGroups.months;const key=button.dataset.group;if(groups.has(key))groups.delete(key);else groups.add(key);renderFinance();}
     else if(action==='payment-edit')paymentForm(state.finance.payments.find(x=>x.id===id));
     else if(action==='user-add')userForm();
     else if(action==='user-edit')userForm(state.users.find(x=>x.id===id));

@@ -578,9 +578,11 @@ class TelegramDeliveryError(ValueError):
     pass
 
 
-def send_telegram(token, chat, message):
-    payload = json.dumps({"chat_id": chat, "text": message,
-                          "link_preview_options": {"is_disabled": True}}).encode()
+def send_telegram(token, chat, message, topic_id=None):
+    payload = {"chat_id": chat, "text": message, "link_preview_options": {"is_disabled": True}}
+    if topic_id is not None:
+        payload["message_thread_id"] = topic_id
+    payload = json.dumps(payload).encode()
     request = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage",
         data=payload, headers={"Content-Type": "application/json"})
     try:
@@ -602,6 +604,8 @@ def send_telegram(token, chat, message):
             hint = f'Группа стала супергруппой. Новый ID: {parameters["migrate_to_chat_id"]}.'
         elif "chat not found" in description:
             hint = "Проверьте ID группы и участие бота в ней."
+        elif "thread not found" in description:
+            hint = "Проверьте ID темы в этой группе."
         elif exc.code == 403 or "not enough rights" in description:
             hint = "Проверьте участие бота в группе и право отправлять сообщения."
         elif exc.code == 429:
@@ -635,8 +639,17 @@ def state(db, key):
 def send_goal_alerts():
     token = OPTIONS.get("goal_telegram_token")
     chat = str(OPTIONS.get("goal_telegram_chat") or "").strip()
+    topic = OPTIONS.get("goal_telegram_topic_id")
+    destinations = []
+    if chat:
+        destinations.append((chat, topic))
+    for destination in OPTIONS.get("goal_telegram_destinations") or []:
+        destination_chat = str(destination.get("chat") or "").strip()
+        if destination_chat:
+            destinations.append((destination_chat, destination.get("topic_id")))
+    destinations = list(dict.fromkeys(destinations))
     url = (OPTIONS.get("goal_app_url") or "").strip()
-    if not (token and chat and url):
+    if not (token and destinations and url):
         return
     app = urllib.parse.urlsplit(url)
     if app.scheme != "https" or not app.hostname or app.username or app.password or app.query or app.fragment:
@@ -645,21 +658,15 @@ def send_goal_alerts():
         if time.time() - state(db, "checked") > 2 * int(OPTIONS.get("poll_hours", 6)) * 3600:
             return
         rows = results(db)
-        sent = {row["item"]: (row["target_type"], row["target"]) for row in db.execute(
-            "SELECT item,target_type,target FROM goal_alerts WHERE chat=?", (chat,))}
+        sent = {(row["chat"], row["item"]): (row["target_type"], row["target"]) for row in db.execute(
+            "SELECT chat,item,target_type,target FROM goal_alerts")}
+    failures = []
     for row in rows:
         item = row["item"]
         target_type, target = row["target_type"], row["target"]
         if target is not None and (row["buy"] is None or (target_type != "buy" and row["market"] is None)):
             continue
         reason, priority = decision(row)
-        if priority != 1:
-            if item in sent:
-                with database() as db:
-                    db.execute("DELETE FROM goal_alerts WHERE chat=? AND item=?", (chat, item))
-            continue
-        if sent.get(item) == (target_type, target):
-            continue
         link = urllib.parse.urlunsplit(app._replace(query=urllib.parse.urlencode({"item": item})))
         currency = OPTIONS.get("currency", "BYN")
         lines = [reason, f'{row["name"]} · ID {item}', f'Цель · {target_label(row)}',
@@ -667,9 +674,26 @@ def send_goal_alerts():
         if row["note"]:
             lines.append(f'Комментарий · {row["note"]}')
         lines.append(link)
-        send_telegram(token, chat, "\n".join(lines))
-        with database() as db:
-            db.execute("REPLACE INTO goal_alerts VALUES(?,?,?,?)", (chat, item, target_type, target))
+        for chat, topic in destinations:
+            destination_key = f"{chat}:{topic}" if topic is not None else chat
+            if priority != 1:
+                if (destination_key, item) in sent:
+                    with database() as db:
+                        db.execute("DELETE FROM goal_alerts WHERE chat=? AND item=?", (destination_key, item))
+                continue
+            if sent.get((destination_key, item)) == (target_type, target):
+                continue
+            try:
+                send_telegram(token, chat, "\n".join(lines), topic)
+            except Exception as exc:
+                detail = str(exc) if isinstance(exc, TelegramDeliveryError) else type(exc).__name__
+                failures.append(f"Группа {chat}, тема {topic or 'общая'}: {detail}")
+                continue
+            with database() as db:
+                db.execute("REPLACE INTO goal_alerts VALUES(?,?,?,?)",
+                           (destination_key, item, target_type, target))
+    if failures:
+        raise TelegramDeliveryError("; ".join(dict.fromkeys(failures)))
 
 
 def send_due():

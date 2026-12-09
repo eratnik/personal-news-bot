@@ -109,6 +109,49 @@ class IntegrationTests(unittest.TestCase):
         dashboard=self.client.get('/api/dashboard',headers=self.admin).json()
         self.assertNotIn('999',[p['sku'] for box in dashboard for p in box['products']])
 
+    def test_move_existing_product_checks_original_packaging(self):
+        first=self.package_and_product()
+        second=self.client.post('/api/packaging',headers=self.admin,json={'name':'Вторая коробка'}).json()['id']
+        product=next(p for p in self.client.get('/api/dashboard',headers=self.admin).json() if p['id']==first)['products'][0]
+        move={'packaging_id':second,'expected_packaging_id':first}
+        self.assertEqual(self.client.post(f"/api/products/{product['id']}/move",headers=self.worker,json=move).status_code,403)
+        self.assertEqual(self.client.post(f"/api/products/{product['id']}/move",headers=self.admin,json=move).status_code,200)
+        self.assertEqual(self.client.post(f"/api/products/{product['id']}/move",headers=self.admin,json=move).status_code,409)
+        boxes=self.client.get('/api/dashboard',headers=self.admin).json()
+        self.assertEqual(next(p for p in boxes if p['id']==second)['products'][0]['sku'],'123')
+
+    def test_delivery_identifies_order_and_does_not_close_other_order(self):
+        package=self.package_and_product()
+        first=self.client.post('/api/orders',headers=self.admin,json={'packaging_id':package,'quantity':1000,'day':'2026-01-01'}).json()['id']
+        second=self.client.post('/api/orders',headers=self.admin,json={'packaging_id':package,'quantity':1000,'day':'2026-01-10'}).json()['id']
+        delivery={'day':'2026-01-15','items':[{'order_id':first,'quantity':1005,'price':'1'}]}
+        self.assertEqual(self.client.post('/api/deliveries',headers=self.worker,json=delivery).status_code,201)
+        orders={x['id']:x for x in self.client.get('/api/orders',headers=self.admin).json()}
+        self.assertEqual(orders[first]['remaining'],'0')
+        self.assertEqual(orders[second]['remaining'],'1000')
+        self.assertEqual(self.client.get('/api/finance',headers=self.admin).json()['deliveries'][0]['items'][0]['order_day'],'2026-01-01')
+
+    def test_plans_reduce_forecast_and_coverage_uses_measured_stock(self):
+        package=self.package_and_product();today=date.today().isoformat()
+        self.client.post('/api/stocktakes',headers=self.worker,json={'day':today,'items':[{'packaging_id':package,'quantity':40}]})
+        self.client.post('/api/orders',headers=self.admin,json={'packaging_id':package,'quantity':30,'day':today})
+        with app.database() as db:
+            db.execute('INSERT INTO mp_plans(imported_at,packaging_id,ozon,wb,plan_day) VALUES(?,?,?,?,?)',('2026-01-01',package,'30','20','2026-01-01'))
+        row=self.client.get('/api/dashboard',headers=self.admin).json()[0]
+        self.assertEqual(row['forecast_before_plans'],'40')
+        self.assertEqual(row['forecast'],'-10')
+        self.assertEqual(row['coverage'],'order')
+        self.assertEqual(self.client.get('/api/plan-history',headers=self.worker).json()[0]['plan_day'],'2026-01-01')
+
+    def test_invoice_price_applies_by_date_and_rejects_stale_preview(self):
+        package=self.package_and_product()
+        invoice={'packaging_id':package,'day':date.today().isoformat(),'price':'2.50','expected_price':'0'}
+        self.assertEqual(self.client.post('/api/prices/invoice',headers=self.worker,json=invoice).status_code,403)
+        self.assertEqual(self.client.post('/api/prices/invoice',headers=self.admin,json=invoice).status_code,201)
+        self.assertEqual(self.client.get('/api/dashboard',headers=self.admin).json()[0]['current_price'],'2.50')
+        self.assertEqual(self.client.post('/api/prices/invoice',headers=self.admin,json=invoice).status_code,409)
+        self.assertEqual(self.client.get('/api/prices',headers=self.admin).json()[0]['action'],'invoice')
+
     def test_plans_use_only_sku_and_suggestions_require_explicit_assignment(self):
         first=self.package_and_product()
         second=self.client.post('/api/packaging',headers=self.admin,json={'name':'Другая коробка'}).json()['id']
@@ -119,6 +162,7 @@ class IntegrationTests(unittest.TestCase):
         sheet.append(['коробка','артикул','название товара','план озон','план вб','итого план'])
         sheet.append(['Коробка',999,'Товар',4,7,999])
         sheet.append(['Коробка',456,'Товар',5,0,999])
+        sheet.append(['Коробка',777,'Нулевой план',0,0,0])
         data=workbook_bytes(book)
         class FakeResponse:
             def __enter__(self): return self
@@ -136,6 +180,8 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(preview['unmatched'][0]['sku'],'999')
             self.assertEqual(preview['unmatched'][0]['suggested_packaging_id'],first)
             self.assertEqual(preview['unmatched'][0]['suggestion_source'],'name')
+            all_rows=self.client.post('/api/import/plans?include_all=true',headers=self.admin).json()['unmatched']
+            self.assertIn('777',[x['sku'] for x in all_rows])
             assignment=[{'name':'Товар','sku':'999','packaging_id':first}]
             self.assertEqual(self.client.post('/api/products/assign-skus',headers=self.admin,json=assignment).status_code,200)
             self.assertEqual(self.client.post('/api/import/plans?apply=true&source_hash='+preview['source_hash'],headers=self.admin).status_code,409)
@@ -150,6 +196,8 @@ class IntegrationTests(unittest.TestCase):
             updated=self.client.post('/api/import/plans',headers=self.admin).json()
             self.assertEqual(updated['conflicts'],[])
             self.assertEqual({x['id']:x['total'] for x in updated['changes']}[first],'16')
+            self.assertEqual(self.client.post('/api/import/plans?apply=true&plan_day=2026-01-05&source_hash='+updated['source_hash'],headers=self.admin).status_code,200)
+            self.assertEqual(self.client.get('/api/plan-history',headers=self.admin).json()[0]['plan_day'],'2026-01-05')
 
     def test_conflicting_product_and_packaging_do_not_get_suggested(self):
         self.package_and_product()

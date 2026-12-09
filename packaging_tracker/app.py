@@ -40,7 +40,7 @@ dummy_password_hash = passwords.hash(secrets.token_urlsafe(24))
 login_lock = threading.Lock()
 login_failures = {}
 bearer = HTTPBearer()
-app = FastAPI(title="Учёт упаковки", version="0.1.2",openapi_url=None)
+app = FastAPI(title="Учёт упаковки", version="0.1.3",openapi_url=None)
 app.mount('/static',StaticFiles(directory=Path(__file__).parent / 'static'),name='static')
 app.mount('/swagger-ui',StaticFiles(directory=swagger_ui_path),name='swagger-ui')
 
@@ -123,6 +123,7 @@ def initialize():
             'products': [('note', "TEXT NOT NULL DEFAULT ''")],
             'deliveries': [('note', "TEXT NOT NULL DEFAULT ''"), ('created_at', 'TEXT')],
             'stocktakes': [('source_author', "TEXT NOT NULL DEFAULT ''"), ('note', "TEXT NOT NULL DEFAULT ''"), ('created_at', 'TEXT')],
+            'mp_plans': [('plan_day', 'TEXT')],
         }
         for table, columns in additions.items():
             existing = {row['name'] for row in db.execute(f'PRAGMA table_info({table})')}
@@ -503,6 +504,25 @@ class ProductAssignment(ProductInput):
     expected_packaging_id: int | None = None
 
 
+class ProductMove(BaseModel):
+    packaging_id: int
+    expected_packaging_id: int
+
+
+@app.post('/api/products/{product_id}/move')
+def move_product(product_id: int, data: ProductMove, user=Depends(admin)):
+    with database() as db:
+        db.execute('BEGIN IMMEDIATE')
+        old = db.execute('SELECT * FROM products WHERE id=?',(product_id,)).fetchone()
+        if not old or old['packaging_id'] != data.expected_packaging_id:
+            raise HTTPException(409,'Привязка товара изменилась; обновите страницу и проверьте её снова')
+        if not db.execute("SELECT 1 FROM packaging WHERE id=? AND status='active'",(data.packaging_id,)).fetchone():
+            raise HTTPException(409,'Выбранная упаковка не найдена или находится в архиве')
+        db.execute('UPDATE products SET packaging_id=? WHERE id=?',(data.packaging_id,product_id))
+        audit(db,user['id'],'products',product_id,'move',old={'packaging_id':old['packaging_id']},new={'packaging_id':data.packaging_id})
+    return {'ok':True}
+
+
 @app.post('/api/products', status_code=201)
 def create_product(data: ProductInput, user=Depends(admin)):
     with database() as db:
@@ -751,7 +771,7 @@ async def import_migration(file: UploadFile, apply: bool = False, allow_issues: 
 
 
 @app.post('/api/import/plans')
-def import_plans(apply: bool = False, source_hash: str | None = None, user=Depends(admin)):
+def import_plans(apply: bool = False, source_hash: str | None = None, include_all: bool = False, plan_day: date | None = None, user=Depends(admin)):
     import hashlib
     import re
     from urllib.request import Request, urlopen
@@ -798,7 +818,7 @@ def import_plans(apply: bool = False, source_hash: str | None = None, user=Depen
         for row in rows:
             package_id = by_sku.get(key(row['sku'])) if row['sku'] else None
             if package_id not in totals:
-                if row['ozon'] or row['wb']:
+                if row['ozon'] or row['wb'] or include_all:
                     suggestion = None
                     suggestion_source = None
                     if package_id is not None:
@@ -846,10 +866,16 @@ def import_plans(apply: bool = False, source_hash: str | None = None, user=Depen
         if apply:
             for record in changes:
                 previous = db.execute('SELECT ozon,wb FROM mp_plans WHERE packaging_id=? ORDER BY imported_at DESC,id DESC LIMIT 1',(record['id'],)).fetchone()
-                db.execute('INSERT INTO mp_plans(imported_at,packaging_id,ozon,wb) VALUES(?,?,?,?)',
-                           (now,record['id'],record['ozon'],record['wb']))
+                db.execute('INSERT INTO mp_plans(imported_at,packaging_id,ozon,wb,plan_day) VALUES(?,?,?,?,?)',
+                           (now,record['id'],record['ozon'],record['wb'],plan_day.isoformat() if plan_day else None))
                 audit(db,user['id'],'mp_plans',record['id'],'import',old=dict(previous) if previous else None,new=record)
         return {'applied':apply,'changes':changes,'unmatched':unmatched,'conflicts':conflicts,'issues':issues,'matching':matching,'source_hash':digest}
+
+
+@app.get('/api/plan-history')
+def plan_history(user=Depends(current_user)):
+    with database() as db:
+        return [dict(row) for row in db.execute('SELECT m.*,p.name FROM mp_plans m JOIN packaging p ON p.id=m.packaging_id ORDER BY m.imported_at DESC,m.id DESC')]
 
 
 @app.get('/api/export/{kind}.xlsx')
@@ -1101,17 +1127,37 @@ def dashboard(user=Depends(current_user)):
                 if difference is not None:
                     item['deviation_percent'] = str(difference)
                     item['deviation_alert'] = abs(difference) >= 20
-            last_price = db.execute('SELECT di.price FROM delivery_items di JOIN deliveries d ON d.id=di.delivery_id WHERE di.packaging_id=? AND d.day<=? ORDER BY d.day DESC,d.id DESC,di.id DESC LIMIT 1',(package['id'],local_now().date().isoformat())).fetchone()
-            item['current_price'] = last_price['price'] if last_price else (package['migration_price'] or package['initial_price'])
-            plan = db.execute('SELECT ozon,wb,imported_at FROM mp_plans WHERE packaging_id=? ORDER BY imported_at DESC,id DESC LIMIT 1',(package['id'],)).fetchone()
+            item['current_price'] = current_package_price(db,package)
+            plan = db.execute('SELECT ozon,wb,imported_at,plan_day FROM mp_plans WHERE packaging_id=? ORDER BY imported_at DESC,id DESC LIMIT 1',(package['id'],)).fetchone()
             item['plan'] = dict(plan) if plan else None
             if plan:
                 item['plan']['total'] = str(decimal(plan['ozon']) + decimal(plan['wb']))
             orders = db.execute('SELECT * FROM orders WHERE packaging_id=? AND cancelled=0 ORDER BY day,id',(package['id'],)).fetchall()
             item['orders'] = [{**dict(order),'remaining':str(remaining(db,order))} for order in orders if remaining(db,order)>0]
+            item['forecast_before_plans'] = item['forecast']
+            item['coverage'] = None
+            if stock and plan:
+                demand = decimal(plan['ozon']) + decimal(plan['wb'])
+                item['forecast'] = str(decimal(item['forecast']) - demand)
+                item['critical'] = decimal(item['forecast']) < decimal(package['monthly_consumption']) * Decimal(20) / Decimal(30)
+                measured = decimal(stock['quantity'])
+                ordered = sum((decimal(o['remaining']) for o in item['orders']),Decimal(0))
+                item['coverage'] = 'stock' if measured >= demand else ('order' if measured + ordered >= demand else 'shortage')
             item['products'] = [dict(p) for p in db.execute('SELECT id,name,sku,note FROM products WHERE packaging_id=? ORDER BY name',(package['id'],))]
             result.append(item)
         return result
+
+
+def current_package_price(db, package):
+    row=db.execute('''SELECT price FROM (
+        SELECT di.price AS price,d.day AS day,COALESCE(d.created_at,'') AS recorded,di.id AS sequence
+        FROM delivery_items di JOIN deliveries d ON d.id=di.delivery_id WHERE di.packaging_id=?
+        UNION ALL
+        SELECT new_price AS price,event_day AS day,occurred_at AS recorded,id AS sequence
+        FROM price_history WHERE packaging_id=? AND action='invoice' AND new_price IS NOT NULL
+        ) WHERE day<=? ORDER BY day DESC,recorded DESC,sequence DESC LIMIT 1''',
+        (package['id'],package['id'],local_now().date().isoformat())).fetchone()
+    return row['price'] if row else (package['migration_price'] or package['initial_price'])
 
 
 @app.get('/api/finance')
@@ -1121,7 +1167,7 @@ def get_finance(user=Depends(current_user)):
         deliveries = []
         for row in db.execute('SELECT d.*,u.login FROM deliveries d JOIN users u ON u.id=d.author ORDER BY d.day DESC,d.id DESC').fetchall():
             record = dict(row)
-            items = [dict(x) for x in db.execute('SELECT di.*,p.name AS packaging_name FROM delivery_items di JOIN packaging p ON p.id=di.packaging_id WHERE di.delivery_id=?',(row['id'],))]
+            items = [dict(x) for x in db.execute('SELECT di.*,p.name AS packaging_name,o.day AS order_day FROM delivery_items di JOIN packaging p ON p.id=di.packaging_id LEFT JOIN orders o ON o.id=di.order_id WHERE di.delivery_id=?',(row['id'],))]
             record['items'] = items
             record['total'] = str(delivery_total((decimal(x['quantity']),decimal(x['price'])) for x in items))
             deliveries.append(record)
@@ -1142,6 +1188,28 @@ def get_stocktakes(user=Depends(current_user)):
 def get_prices(user=Depends(current_user)):
     with database() as db:
         return [dict(row) for row in db.execute('SELECT ph.*,p.name,u.login FROM price_history ph JOIN packaging p ON p.id=ph.packaging_id JOIN users u ON u.id=ph.author ORDER BY ph.id DESC')]
+
+
+class InvoicePrice(BaseModel):
+    packaging_id: int
+    day: date
+    price: Decimal = Field(ge=0, allow_inf_nan=False)
+    expected_price: Decimal = Field(ge=0, allow_inf_nan=False)
+
+
+@app.post('/api/prices/invoice',status_code=201)
+def invoice_price(data: InvoicePrice,user=Depends(admin)):
+    with database() as db:
+        db.execute('BEGIN IMMEDIATE')
+        package=db.execute("SELECT * FROM packaging WHERE id=? AND status='active'",(data.packaging_id,)).fetchone()
+        if not package:
+            raise HTTPException(404,'Активная упаковка не найдена')
+        old=current_package_price(db,package)
+        if decimal(old)!=data.expected_price:
+            raise HTTPException(409,'Текущая цена изменилась; обновите данные и проверьте цену заново')
+        price_event(db,user['id'],package['id'],'invoice',day=data.day.isoformat(),old=old,new=data.price)
+        audit(db,user['id'],'price_history',package['id'],'invoice',old={'price':old},new=data.model_dump(mode='json'))
+    return {'ok':True}
 
 
 class UserInput(Credentials):

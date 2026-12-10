@@ -24,6 +24,8 @@
       <div class="brand"><span class="brand-mark">▦</span><span>Учёт упаковки</span></div>
       <div class="top-actions">
         <span id="user-name" class="user-name"></span>
+        <button data-view="audit" class="admin-only" title="Журнал изменений" aria-label="Журнал изменений" hidden>log</button>
+        <button data-view="settings" class="admin-only top-settings" title="Настройки" aria-label="Настройки" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7z"/><path d="M19 13.5v-3l-2-.5a6.7 6.7 0 0 0-.6-1.4l1.1-1.8-2.1-2.1-1.8 1.1a6.7 6.7 0 0 0-1.4-.6l-.5-2h-3l-.5 2a6.7 6.7 0 0 0-1.4.6L5 4.7 2.9 6.8 4 8.6a6.7 6.7 0 0 0-.6 1.4l-2 .5v3l2 .5a6.7 6.7 0 0 0 .6 1.4l-1.1 1.8L5 19.3l1.8-1.1a6.7 6.7 0 0 0 1.4.6l.5 2h3l.5-2a6.7 6.7 0 0 0 1.4-.6l1.8 1.1 2.1-2.1-1.1-1.8a6.7 6.7 0 0 0 .6-1.4z" transform="translate(1.7 0) scale(.86 1)"/></svg></button>
         <button id="logout" class="quiet">Выйти</button>
       </div>
     </header>
@@ -39,8 +41,6 @@
       <button data-action="delivery" class="accent">＋ Приход</button>
       <button data-action="stocktake" class="accent">＋ Остатки</button>
       <button data-view="stocktakes">История остатков</button>
-      <button data-view="audit">Изменения</button>
-      <button data-view="settings" class="admin-only">Настройки</button>
     </nav>
     <main class="content">
       <section id="section-head" class="section-head"></section>

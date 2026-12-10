@@ -50,7 +50,7 @@ class WorkflowTest(unittest.TestCase):
         row=next(x for x in c.get('/api/dashboard',headers=worker).json() if x['id']==package)
         self.assertEqual(row['forecast'],'17')
 
-    def test_notification_transition_daily_repeat_and_order_suppression(self):
+    def test_notification_repeats_for_critical_item_with_active_order(self):
         c, admin = self.client, self.admin
         package = c.post('/api/packaging',headers=admin,json={'name':'Уведомления'}).json()['id']
         with app.database() as db:
@@ -76,10 +76,11 @@ class WorkflowTest(unittest.TestCase):
             app.check_notifications(daily=True)
             self.assertEqual(send.call_count,2)
             self.assertNotIn('message_thread_id',parse_qs(send.call_args.args[0].data.decode()))
-            item['orders']=[{'remaining':'10'}]
+            item['orders']=[{'remaining':'10','day':'2026-01-01'}]
             clock.return_value=moment+timedelta(days=2)
             app.check_notifications(daily=True)
-            self.assertEqual(send.call_count,2)
+            self.assertEqual(send.call_count,3)
+            self.assertIn('Заявка: 10 шт. от 2026-01-01',parse_qs(send.call_args.args[0].data.decode())['text'][0])
         with app.database() as db:
             db.execute("DELETE FROM settings WHERE key IN ('telegram_token','telegram_chat','telegram_topic_id')")
 

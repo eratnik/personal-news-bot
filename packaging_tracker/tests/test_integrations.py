@@ -66,13 +66,37 @@ class IntegrationTests(unittest.TestCase):
         with patch('urllib.request.urlopen',return_value=FakeResponse()) as send:
             app.check_notifications()
             payload=parse_qs(send.call_args.args[0].data.decode())
-            self.assertIn('снятый остаток 150, план 220',payload['text'][0])
+            self.assertIn('Замер: 150 шт. · план: 220 шт.',payload['text'][0])
+            self.assertIn('Заявка: нет.',payload['text'][0])
             self.assertEqual(payload['message_thread_id'],['42'])
             app.check_notifications()
             self.assertEqual(send.call_count,1)
             self.client.post('/api/orders',headers=self.admin,json={'packaging_id':package,'quantity':1,'day':today})
             app.check_notifications(daily=True)
             self.assertEqual(send.call_count,1)
+
+    def test_notification_format_rounds_and_batches_multiple_items(self):
+        from urllib.parse import parse_qs
+        packages=[self.client.post('/api/packaging',headers=self.admin,json={'name':f'Коробка {i}'}).json()['id'] for i in range(25)]
+        with app.database() as db:
+            db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('telegram_token','fake-token'),('telegram_chat','123')")
+        items=[{'id':pid,'name':f'Коробка {i}\nтипография '+('А'*170),'critical':True,'orders':([{'day':'2026-01-01','remaining':'1250'}] if i==0 else []),'forecast':'-866.6666666666667','monthly_consumption':'2000'} for i,pid in enumerate(packages)]
+        class FakeResponse:
+            def __enter__(self): return self
+            def __exit__(self,*args): return False
+            def read(self,*args): return b'{"ok":true}'
+        with patch.object(app,'dashboard',return_value=items),patch('urllib.request.urlopen',return_value=FakeResponse()) as send:
+            app.check_notifications()
+            texts=[parse_qs(call.args[0].data.decode())['text'][0] for call in send.call_args_list]
+        self.assertGreater(len(texts),1)
+        self.assertTrue(all(len(text)<=3800 for text in texts))
+        joined='\n'.join(texts)
+        self.assertEqual(joined.count('• Коробка '),25)
+        self.assertIn('Коробка 0 типография',joined)
+        self.assertIn('Прогноз: -867 шт.',joined)
+        self.assertIn('Заявка: 1 250 шт. от 2026-01-01',joined)
+        self.assertIn('Заявка: нет.',joined)
+        self.assertEqual(app.notification_number('-0.49'),'0')
 
     def test_test_telegram_notification_uses_saved_topic_and_reports_failure(self):
         with app.database() as db:

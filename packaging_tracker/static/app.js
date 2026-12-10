@@ -123,8 +123,13 @@ function periodTotals(records,amountKey){
 }
 function renderOrders(completed=false){
   head(completed?'Выполненные заявки':'Заявки',completed?'История закрытых заявок':'Активные заявки; выполненные отражены в приходах',`${exportButton('orders')}${!completed&&isAdmin()?'<button class="primary" data-action="order-add">＋ Заявка</button>':''}`);
-  const labels={active:'Активна',completed:'Выполнена',cancelled:'Отменена'};
-  $('#workspace').innerHTML=table(['Упаковка','Заказано','Осталось','Дата','Примечание','Статус',''],state.orders.filter(o=>completed?o.status==='completed':o.status==='active').map(o=>`<tr><td>${esc(o.packaging_name)}</td><td class="num">${n(o.quantity)}</td><td class="num">${n(o.remaining)}</td><td>${esc(o.day)}</td><td>${esc(o.note)}</td><td>${esc(labels[o.status])}</td><td>${isAdmin()&&o.status==='active'?`<button data-action="order-edit" data-id="${o.id}">Изменить</button> <button data-action="order-cancel" data-id="${o.id}">Отменить</button>`:''}</td></tr>`).join(''));
+  const rows=state.orders.filter(o=>completed?o.status==='completed':o.status==='active').map(o=>{
+    const p=itemById(o.packaging_id);let deadline='Нет данных';
+    if(p?.forecast!=null){const value=Number(p.forecast),monthly=Number(p.monthly_consumption);if(value<=0)deadline='Уже не хватает';else if(monthly<=0)deadline='Нет расхода';else{const [y,m,d]=today().split('-').map(Number);const day=new Date(Date.UTC(y,m-1,d)+Math.floor(value*30/monthly)*86400000);deadline=Number.isFinite(day.getTime())?day.toISOString().slice(0,10):'Не определяется';}}
+    const actions=isAdmin()&&o.status==='active'?`<div class="order-actions"><button class="order-icon" data-action="order-edit" data-id="${o.id}" title="Изменить заявку" aria-label="Изменить заявку: ${esc(o.packaging_name)}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20l4-.8L19 8.2 15.8 5 4.8 16zM14.8 6l3.2 3.2"/></svg></button><button class="order-icon order-cancel" data-action="order-cancel" data-id="${o.id}" title="Отменить заявку" aria-label="Отменить заявку: ${esc(o.packaging_name)}"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M6.3 6.3l11.4 11.4"/></svg></button></div>`:'';
+    return `<tr><td>${esc(o.packaging_name)}</td><td class="num">${n(o.quantity)}</td><td class="num">${n(o.remaining)}</td><td>${esc(o.day)}</td><td class="num">${p?.plan?n(p.plan.total):'—'}</td><td class="num">${p?.forecast!=null?n(p.forecast):'—'}</td><td>${esc(deadline)}</td><td>${esc(o.note||'—')}</td><td>${actions}</td></tr>`;
+  }).join('');
+  $('#workspace').innerHTML=`<p class="muted small">Расчётный остаток учитывает планы и расход, но не включает заявки. Дата показывает, до какого дня его хватит при среднем расходе.</p>${table(['Упаковка','Заказано','Осталось','Дата заказа','Планы · всего','Расчётный остаток','Хватит до','Примечание',''],rows)}`;
 }
 async function renderArchive(){
   head('Архив упаковки','История архивных позиций сохраняется');

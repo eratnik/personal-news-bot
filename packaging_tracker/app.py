@@ -40,7 +40,7 @@ dummy_password_hash = passwords.hash(secrets.token_urlsafe(24))
 login_lock = threading.Lock()
 login_failures = {}
 bearer = HTTPBearer()
-app = FastAPI(title="Учёт упаковки", version="0.1.9",openapi_url=None)
+app = FastAPI(title="Учёт упаковки", version="0.1.10",openapi_url=None)
 app.mount('/static',StaticFiles(directory=Path(__file__).parent / 'static'),name='static')
 app.mount('/swagger-ui',StaticFiles(directory=swagger_ui_path),name='swagger-ui')
 
@@ -971,28 +971,36 @@ def check_notifications(daily=False):
         send, clear = [], []
         for item in items:
             state = existing.get(item['id'],{})
-            eligible = (item['critical'] or item.get('coverage') == 'shortage') and not item['orders']
+            eligible = item['critical'] or (not item['orders'] and item.get('coverage') == 'shortage')
             if not eligible:
                 clear.append(item['id'])
             elif not state.get('critical') or (daily and state.get('last_sent_day') != today):
                 send.append(item)
         batches, batch, size = [], [], 50
         for item in send:
-            line = f"• {item['name']}: прогноз {item['forecast']}, расход {item['monthly_consumption']} в месяц"
+            name=' '.join(item['name'].split())
+            line = f"• {name}\nПрогноз: {notification_number(item['forecast'])} шт. · расход: {notification_number(item['monthly_consumption'])} шт./мес."
             if item.get('coverage') == 'shortage':
-                line += f", снятый остаток {item['stock']['quantity']}, план {item['plan']['total']}"
-            if batch and size + len(line) > 3800:
+                line += f"\nЗамер: {notification_number(item['stock']['quantity'])} шт. · план: {notification_number(item['plan']['total'])} шт."
+            if item['orders']:
+                details=[f"{notification_number(o['remaining'])} шт. от {o['day']}" for o in item['orders'][:5]]
+                if len(item['orders'])>5:
+                    details.append(f"ещё {len(item['orders'])-5}")
+                line += '\nЗаявка: '+ '; '.join(details) + '. Проверьте поставку.'
+            else:
+                line += '\nЗаявка: нет.'
+            if batch and size + len(line) + 2 > 3800:
                 batches.append(batch)
                 batch, size = [], 50
             batch.append((item,line))
-            size += len(line) + 1
+            size += len(line) + 2
         if batch:
             batches.append(batch)
         sent = []
         for batch in batches:
-            lines = ['Недостаток упаковки, активной заявки нет:'] + [line for _,line in batch]
+            lines = ['⚠ Нехватка упаковки:'] + [line for _,line in batch]
             try:
-                send_telegram_message(token,chat,topic_id,'\n'.join(lines))
+                send_telegram_message(token,chat,topic_id,'\n\n'.join(lines))
                 sent.extend(item for item,_ in batch)
             except TelegramError as exc:
                 log.warning('Не удалось отправить уведомление Telegram: %s; повтор при следующей проверке',exc)
@@ -1002,6 +1010,12 @@ def check_notifications(daily=False):
                 db.execute('INSERT INTO notification_state(packaging_id,critical) VALUES(?,0) ON CONFLICT(packaging_id) DO UPDATE SET critical=0',(package_id,))
             for item in sent:
                 db.execute('INSERT INTO notification_state(packaging_id,critical,last_sent_day) VALUES(?,1,?) ON CONFLICT(packaging_id) DO UPDATE SET critical=1,last_sent_day=excluded.last_sent_day',(item['id'],today))
+
+
+def notification_number(value):
+    from decimal import ROUND_HALF_UP
+    rounded=decimal(value).quantize(Decimal('1'),rounding=ROUND_HALF_UP)
+    return f"{int(rounded):,}".replace(',', ' ')
 
 
 class TelegramError(Exception):

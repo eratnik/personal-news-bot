@@ -7,3 +7,4 @@
 .stocktake-table{width:100%;min-width:610px;table-layout:fixed}.stocktake-table th:nth-child(1){width:130px}.stocktake-table th:nth-child(2){width:100px}.stocktake-table th:nth-child(3){width:125px}.stocktake-table th:nth-child(4){width:135px}.stocktake-table th:nth-child(5){width:120px}.stocktake-table td:first-child{overflow-wrap:anywhere}.modal-scroll .stocktake-table input[type=number]{width:100%;max-width:110px;min-width:0}
 
 .stocktake-hint{display:none}@media(max-width:700px){.stocktake-hint{display:block;margin:10px 0}}
+.order-actions{display:flex;gap:4px;white-space:nowrap}.order-icon{display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;padding:6px;border-color:transparent}.order-icon svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}.order-icon.order-cancel{color:#b53737}.order-icon.order-cancel:hover{border-color:#b53737;color:#8e2626}

@@ -91,6 +91,16 @@ class WorkflowTest(unittest.TestCase):
             self.assertEqual(db.execute('PRAGMA integrity_check').fetchone()[0],'ok')
             self.assertGreater(db.execute('SELECT COUNT(*) FROM users').fetchone()[0],0)
 
+    def test_scheduler_checks_new_shortages_before_daily_time(self):
+        with app.database() as db:
+            db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('telegram_time','09:00')")
+        morning=datetime(2026,1,1,8,0,tzinfo=timezone.utc)
+        with patch.object(app.stop_scheduler,'wait',side_effect=[False,False,True]), patch.object(app,'local_now',side_effect=[morning,morning+timedelta(hours=1)]), patch.object(app,'backup_database'), patch.object(app,'check_notifications') as check:
+            app.scheduler_loop()
+        self.assertEqual(check.call_count,3)
+        self.assertEqual(check.call_args_list[1].kwargs,{'daily':False})
+        self.assertEqual(check.call_args_list[2].kwargs,{'daily':True})
+
 
 if __name__ == '__main__':
     unittest.main()

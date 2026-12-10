@@ -46,6 +46,63 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(self.client.post('/api/products',headers=self.admin,json={'name':'Товар','sku':'123','packaging_id':pid}).status_code,201)
         return pid
 
+    def test_shortage_notification_includes_plan_shortage_without_critical_forecast(self):
+        from urllib.parse import parse_qs
+        package=self.package_and_product();today=date.today().isoformat()
+        self.client.post('/api/stocktakes',headers=self.worker,json={'day':today,'items':[{'packaging_id':package,'quantity':150}]})
+        order=self.client.post('/api/orders',headers=self.admin,json={'packaging_id':package,'quantity':300,'day':today}).json()['id']
+        self.client.post('/api/deliveries',headers=self.worker,json={'day':today,'items':[{'order_id':order,'quantity':300,'price':'1'}]})
+        with app.database() as db:
+            db.execute('INSERT INTO mp_plans(imported_at,packaging_id,ozon,wb,plan_day) VALUES(?,?,?,?,?)',('2026-01-01',package,'70','150',today))
+            db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('telegram_token','fake-token'),('telegram_chat','123'),('telegram_topic_id','42')")
+        row=self.client.get('/api/dashboard',headers=self.admin).json()[0]
+        self.assertEqual(row['coverage'],'shortage')
+        self.assertFalse(row['critical'])
+        self.assertEqual(row['orders'],[])
+        class FakeResponse:
+            def __enter__(self): return self
+            def __exit__(self,*args): return False
+            def read(self,*args): return b'{"ok":true}'
+        with patch('urllib.request.urlopen',return_value=FakeResponse()) as send:
+            app.check_notifications()
+            payload=parse_qs(send.call_args.args[0].data.decode())
+            self.assertIn('снятый остаток 150, план 220',payload['text'][0])
+            self.assertEqual(payload['message_thread_id'],['42'])
+            app.check_notifications()
+            self.assertEqual(send.call_count,1)
+            self.client.post('/api/orders',headers=self.admin,json={'packaging_id':package,'quantity':1,'day':today})
+            app.check_notifications(daily=True)
+            self.assertEqual(send.call_count,1)
+
+    def test_test_telegram_notification_uses_saved_topic_and_reports_failure(self):
+        with app.database() as db:
+            db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('telegram_token','fake-token'),('telegram_chat','123'),('telegram_topic_id','42')")
+        with patch.object(app,'send_telegram_message') as send:
+            self.assertEqual(self.client.post('/api/notifications/test',headers=self.worker).status_code,403)
+            self.assertEqual(self.client.post('/api/notifications/test',headers=self.admin).status_code,200)
+            self.assertEqual(send.call_args.args[:3],('fake-token','123','42'))
+            send.side_effect=app.TelegramError('Ошибка проверки Telegram')
+            result=self.client.post('/api/notifications/test',headers=self.admin)
+            self.assertEqual(result.status_code,502)
+            self.assertEqual(result.json()['detail'],'Ошибка проверки Telegram')
+
+    def test_failed_telegram_send_retries_and_hides_token(self):
+        from urllib.error import HTTPError
+        package=self.package_and_product()
+        with app.database() as db:
+            db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('telegram_token','secret-token'),('telegram_chat','123')")
+        item={'id':package,'name':'Коробка','critical':True,'orders':[],'forecast':'-1','monthly_consumption':'10'}
+        error=HTTPError('https://api.telegram.org/botsecret-token/sendMessage',400,'Bad Request',None,None)
+        with patch.object(app,'dashboard',return_value=[item]), patch('urllib.request.urlopen',side_effect=error) as send:
+            app.check_notifications()
+            app.check_notifications()
+            self.assertEqual(send.call_count,2)
+            with app.database() as db:
+                self.assertIsNone(db.execute('SELECT * FROM notification_state WHERE packaging_id=?',(package,)).fetchone())
+            result=self.client.post('/api/notifications/test',headers=self.admin)
+            self.assertEqual(result.status_code,502)
+            self.assertNotIn('secret-token',result.text)
+
     def test_telegram_topic_settings_validate_and_remain_backward_compatible(self):
         settings={'opening_debt':'0','telegram_chat':'-100123','telegram_topic_id':'42','telegram_time':'09:00','google_url':''}
         self.assertEqual(self.client.put('/api/settings',headers=self.admin,json=settings).status_code,200)

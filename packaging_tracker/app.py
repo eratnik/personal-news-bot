@@ -40,7 +40,7 @@ dummy_password_hash = passwords.hash(secrets.token_urlsafe(24))
 login_lock = threading.Lock()
 login_failures = {}
 bearer = HTTPBearer()
-app = FastAPI(title="Учёт упаковки", version="0.1.8",openapi_url=None)
+app = FastAPI(title="Учёт упаковки", version="0.1.9",openapi_url=None)
 app.mount('/static',StaticFiles(directory=Path(__file__).parent / 'static'),name='static')
 app.mount('/swagger-ui',StaticFiles(directory=swagger_ui_path),name='swagger-ui')
 
@@ -956,8 +956,6 @@ def local_now():
 
 
 def check_notifications(daily=False):
-    import urllib.parse
-    import urllib.request
     with notification_lock:
         with database() as db:
             settings = {row['key']:row['value'] for row in db.execute('SELECT key,value FROM settings')}
@@ -973,7 +971,7 @@ def check_notifications(daily=False):
         send, clear = [], []
         for item in items:
             state = existing.get(item['id'],{})
-            eligible = item['critical'] and not item['orders']
+            eligible = (item['critical'] or item.get('coverage') == 'shortage') and not item['orders']
             if not eligible:
                 clear.append(item['id'])
             elif not state.get('critical') or (daily and state.get('last_sent_day') != today):
@@ -981,6 +979,8 @@ def check_notifications(daily=False):
         batches, batch, size = [], [], 50
         for item in send:
             line = f"• {item['name']}: прогноз {item['forecast']}, расход {item['monthly_consumption']} в месяц"
+            if item.get('coverage') == 'shortage':
+                line += f", снятый остаток {item['stock']['quantity']}, план {item['plan']['total']}"
             if batch and size + len(line) > 3800:
                 batches.append(batch)
                 batch, size = [], 50
@@ -990,26 +990,56 @@ def check_notifications(daily=False):
             batches.append(batch)
         sent = []
         for batch in batches:
-            lines = ['Критический остаток упаковки (< 20 дней):'] + [line for _,line in batch]
-            message = {'chat_id':chat,'text':'\n'.join(lines)}
-            if topic_id:
-                message['message_thread_id'] = topic_id
-            payload = urllib.parse.urlencode(message).encode('utf-8')
+            lines = ['Недостаток упаковки, активной заявки нет:'] + [line for _,line in batch]
             try:
-                request = urllib.request.Request('https://api.telegram.org/bot'+token+'/sendMessage',data=payload,method='POST')
-                with urllib.request.urlopen(request,timeout=15) as response:
-                    result = json.loads(response.read(65536))
-                    if not result.get('ok'):
-                        raise ValueError('Telegram did not accept the notification')
+                send_telegram_message(token,chat,topic_id,'\n'.join(lines))
                 sent.extend(item for item,_ in batch)
-            except Exception:
-                log.warning('Не удалось отправить уведомление Telegram; повтор при следующей проверке')
+            except TelegramError as exc:
+                log.warning('Не удалось отправить уведомление Telegram: %s; повтор при следующей проверке',exc)
                 break
         with database() as db:
             for package_id in clear:
                 db.execute('INSERT INTO notification_state(packaging_id,critical) VALUES(?,0) ON CONFLICT(packaging_id) DO UPDATE SET critical=0',(package_id,))
             for item in sent:
                 db.execute('INSERT INTO notification_state(packaging_id,critical,last_sent_day) VALUES(?,1,?) ON CONFLICT(packaging_id) DO UPDATE SET critical=1,last_sent_day=excluded.last_sent_day',(item['id'],today))
+
+
+class TelegramError(Exception):
+    pass
+
+
+def send_telegram_message(token,chat,topic_id,message_text):
+    import urllib.parse
+    import urllib.request
+    import urllib.error
+    message={'chat_id':chat,'text':message_text}
+    if topic_id:
+        message['message_thread_id']=topic_id
+    payload=urllib.parse.urlencode(message).encode('utf-8')
+    request=urllib.request.Request('https://api.telegram.org/bot'+token+'/sendMessage',data=payload,method='POST')
+    try:
+        with urllib.request.urlopen(request,timeout=15) as response:
+            result=json.loads(response.read(65536))
+            if not isinstance(result,dict) or not result.get('ok'):
+                raise TelegramError('Telegram не принял сообщение')
+    except urllib.error.HTTPError as exc:
+        raise TelegramError(f'Telegram вернул код {exc.code}; проверьте токен, ID группы, ID темы и права бота') from None
+    except (OSError,ValueError) as exc:
+        raise TelegramError('Не удалось связаться с Telegram или прочитать ответ') from None
+
+
+@app.post('/api/notifications/test')
+def test_telegram_notification(user=Depends(admin)):
+    with database() as db:
+        settings={row['key']:row['value'] for row in db.execute('SELECT key,value FROM settings')}
+    token,chat=settings.get('telegram_token',''),settings.get('telegram_chat','')
+    if not token or not chat:
+        raise HTTPException(422,'Сначала сохраните токен и ID чата Telegram в настройках')
+    try:
+        send_telegram_message(token,chat,settings.get('telegram_topic_id',''),'Проверка уведомлений приложения «Учёт упаковки».')
+    except TelegramError as exc:
+        raise HTTPException(502,str(exc)) from None
+    return {'ok':True}
 
 
 def backup_database():
@@ -1042,8 +1072,7 @@ def scheduler_loop():
                 backup_database()
             with database() as db:
                 row = db.execute("SELECT value FROM settings WHERE key='telegram_time'").fetchone()
-            if now.strftime('%H:%M') >= (row['value'] if row else '09:00'):
-                check_notifications(daily=True)
+            check_notifications(daily=now.strftime('%H:%M') >= (row['value'] if row else '09:00'))
         except Exception:
             log.exception('Ошибка фоновой проверки уведомлений или резервной копии')
 

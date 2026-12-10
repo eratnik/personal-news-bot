@@ -40,7 +40,7 @@ dummy_password_hash = passwords.hash(secrets.token_urlsafe(24))
 login_lock = threading.Lock()
 login_failures = {}
 bearer = HTTPBearer()
-app = FastAPI(title="Учёт упаковки", version="0.1.13",openapi_url=None)
+app = FastAPI(title="Учёт упаковки", version="0.1.14",openapi_url=None)
 app.mount('/static',StaticFiles(directory=Path(__file__).parent / 'static'),name='static')
 app.mount('/swagger-ui',StaticFiles(directory=swagger_ui_path),name='swagger-ui')
 
@@ -130,6 +130,16 @@ def initialize():
             for name, kind in columns:
                 if name not in existing:
                     db.execute(f'ALTER TABLE {table} ADD COLUMN {name} {kind}')
+        # Older installations required every product to have a package. Keep
+        # product identities and details while allowing a detached product.
+        if next(r for r in db.execute('PRAGMA table_info(products)') if r['name']=='packaging_id')['notnull']:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('ALTER TABLE products RENAME TO products_before_detach')
+            db.execute("CREATE TABLE products(id INTEGER PRIMARY KEY, name TEXT NOT NULL, sku TEXT, packaging_id INTEGER REFERENCES packaging(id), note TEXT NOT NULL DEFAULT '')")
+            db.execute('INSERT INTO products(id,name,sku,packaging_id,note) SELECT id,name,sku,packaging_id,note FROM products_before_detach')
+            db.execute('DROP TABLE products_before_detach')
+            db.execute("CREATE UNIQUE INDEX products_sku ON products(sku) WHERE sku IS NOT NULL AND sku <> ''")
+            db.execute("CREATE UNIQUE INDEX products_sku_nocase ON products(sku COLLATE NOCASE) WHERE sku IS NOT NULL AND sku <> ''")
 
 
 initialize()
@@ -506,7 +516,13 @@ class ProductAssignment(ProductInput):
 
 class ProductMove(BaseModel):
     packaging_id: int
-    expected_packaging_id: int
+    expected_packaging_id: int | None
+
+
+@app.get('/api/products/unassigned')
+def unassigned_products(user=Depends(admin)):
+    with database() as db:
+        return [dict(row) for row in db.execute('SELECT * FROM products WHERE packaging_id IS NULL ORDER BY name,id')]
 
 
 @app.post('/api/products/{product_id}/move')
@@ -599,8 +615,8 @@ def delete_product(product_id: int, user=Depends(admin)):
         old = db.execute('SELECT * FROM products WHERE id=?',(product_id,)).fetchone()
         if not old:
             raise HTTPException(404,'Товар не найден')
-        db.execute('DELETE FROM products WHERE id=?',(product_id,))
-        audit(db,user['id'],'products',product_id,'delete',old=dict(old))
+        db.execute('UPDATE products SET packaging_id=NULL WHERE id=?',(product_id,))
+        audit(db,user['id'],'products',product_id,'detach',old=dict(old),new={'packaging_id':None})
     return {'ok':True}
 
 
@@ -823,6 +839,8 @@ def import_plans(apply: bool = False, source_hash: str | None = None, include_al
                     suggestion_source = None
                     if package_id is not None:
                         reason = 'Артикул найден, но упаковка находится в архиве'
+                    elif row['sku'] and key(row['sku']) in by_sku:
+                        reason = 'Товар найден, но не привязан к упаковке'
                     elif not row['sku']:
                         reason = 'В таблице не указан артикул'
                     elif not row['packaging'] or row['packaging'] == '#N/A':
@@ -841,11 +859,11 @@ def import_plans(apply: bool = False, source_hash: str | None = None, include_al
                             suggestion = box_id
                             suggestion_source = 'packaging'
                         if suggestion is not None:
-                            reason = 'Артикул не найден; проверьте предложенную упаковку'
+                            reason = 'Проверьте предложенную упаковку для товара'
                             matching['suggested_'+suggestion_source] += 1
                     unmatched.append({'row':row['row'],'sku':row['sku'],'name':row['name'],'packaging':row['packaging'],
                                       'ozon':str(row['ozon']),'wb':str(row['wb']),'message':reason,
-                                      'linkable':bool(row['sku'] and row['name'] and key(row['sku']) not in by_sku),
+                                      'linkable':bool(row['sku'] and row['name'] and package_id is None),
                                       'suggested_packaging_id':suggestion,'suggestion_source':suggestion_source})
                 continue
             if row['ozon'] or row['wb']:
@@ -1372,3 +1390,4 @@ def update_settings(data: SettingsInput, user=Depends(admin)):
         if destination_changed:
             db.execute('UPDATE notification_state SET critical=0 WHERE critical<>0')
     return {'ok':True}
+

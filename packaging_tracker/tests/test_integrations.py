@@ -220,6 +220,60 @@ class IntegrationTests(unittest.TestCase):
         boxes=self.client.get('/api/dashboard',headers=self.admin).json()
         self.assertEqual(next(p for p in boxes if p['id']==second)['products'][0]['sku'],'123')
 
+    def test_detach_preserves_package_product_and_reassignment(self):
+        first=self.package_and_product()
+        second=self.client.post('/api/packaging',headers=self.admin,json={'name':'Вторая коробка'}).json()['id']
+        product=next(p for p in self.client.get('/api/dashboard',headers=self.admin).json() if p['id']==first)['products'][0]
+        self.assertEqual(self.client.delete(f"/api/products/{product['id']}",headers=self.worker).status_code,403)
+        self.assertEqual(self.client.delete(f"/api/products/{product['id']}",headers=self.admin).status_code,200)
+        boxes=self.client.get('/api/dashboard',headers=self.admin).json()
+        self.assertEqual(next(p for p in boxes if p['id']==first)['products'],[])
+        unassigned=self.client.get('/api/products/unassigned',headers=self.admin).json()
+        self.assertEqual([(p['id'],p['sku'],p['packaging_id']) for p in unassigned],[(product['id'],'123',None)])
+        move={'packaging_id':second,'expected_packaging_id':None}
+        self.assertEqual(self.client.post(f"/api/products/{product['id']}/move",headers=self.admin,json=move).status_code,200)
+        self.assertEqual(self.client.get('/api/products/unassigned',headers=self.admin).json(),[])
+        boxes=self.client.get('/api/dashboard',headers=self.admin).json()
+        self.assertEqual(next(p for p in boxes if p['id']==second)['products'][0]['id'],product['id'])
+
+    def test_legacy_products_migration_preserves_data_and_indexes(self):
+        first=self.package_and_product()
+        with app.database() as db:
+            db.execute('ALTER TABLE products RENAME TO new_products')
+            db.execute("CREATE TABLE products(id INTEGER PRIMARY KEY, name TEXT NOT NULL, sku TEXT, packaging_id INTEGER NOT NULL REFERENCES packaging(id), note TEXT NOT NULL DEFAULT '')")
+            db.execute('INSERT INTO products SELECT * FROM new_products')
+            db.execute('DROP TABLE new_products')
+        app.initialize()
+        with app.database() as db:
+            row=db.execute('SELECT * FROM products').fetchone()
+            self.assertEqual((row['sku'],row['packaging_id']),('123',first))
+            self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(),[])
+            self.assertEqual(len(db.execute("SELECT name FROM sqlite_master WHERE type='index' AND name IN ('products_sku','products_sku_nocase')").fetchall()),2)
+            db.execute('UPDATE products SET packaging_id=NULL WHERE id=?',(row['id'],))
+
+    def test_detached_product_can_be_assigned_from_plan_import(self):
+        package=self.package_and_product()
+        product=self.client.get('/api/dashboard',headers=self.admin).json()[0]['products'][0]
+        self.client.delete(f"/api/products/{product['id']}",headers=self.admin)
+        self.client.put('/api/settings',headers=self.admin,json={'opening_debt':'0','telegram_chat':'','telegram_time':'09:00','google_url':'https://docs.google.com/spreadsheets/d/example/edit'})
+        book=Workbook(); sheet=book.active; sheet.title='план '
+        sheet.append(['коробка','артикул','название товара','план озон','план вб','итого план'])
+        sheet.append(['Коробка',123,'Товар',4,7,11])
+        data=workbook_bytes(book)
+        class FakeResponse:
+            def __enter__(self): return self
+            def __exit__(self,*args): return False
+            def read(self,*args): return data
+        with patch('urllib.request.urlopen',return_value=FakeResponse()):
+            issue=self.client.post('/api/import/plans',headers=self.admin).json()['unmatched'][0]
+            self.assertTrue(issue['linkable'])
+            assignment=[{'name':'Товар','sku':'123','packaging_id':package,'expected_packaging_id':None}]
+            self.assertEqual(self.client.post('/api/products/assign-skus',headers=self.admin,json=assignment).status_code,200)
+            preview=self.client.post('/api/import/plans',headers=self.admin).json()
+            self.assertEqual(preview['changes'][0]['total'],'11')
+            self.assertEqual(preview['unmatched'],[])
+            self.assertEqual(self.client.get('/api/dashboard',headers=self.admin).json()[0]['products'][0]['id'],product['id'])
+
     def test_delivery_identifies_order_and_does_not_close_other_order(self):
         package=self.package_and_product()
         first=self.client.post('/api/orders',headers=self.admin,json={'packaging_id':package,'quantity':1000,'day':'2026-01-01'}).json()['id']
@@ -420,3 +474,4 @@ class IntegrationTests(unittest.TestCase):
 
 
 if __name__ == '__main__': unittest.main()
+

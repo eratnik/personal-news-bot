@@ -143,11 +143,18 @@ function periodTotals(records,amountKey){
 }
 function renderOrders(completed=false){
   head(completed?'Выполненные заявки':'Заявки',completed?'История закрытых заявок':'Активные заявки; выполненные отражены в приходах',`${exportButton('orders')}${!completed&&isAdmin()?'<button class="primary" data-action="order-add">＋ Заявка</button>':''}`);
-  const rows=state.orders.filter(o=>completed?o.status==='completed':o.status==='active').map(o=>{
+  if(!state.collapsedOrderDays)state.collapsedOrderDays=new Set();
+  const groups=new Map();
+  for(const order of state.orders.filter(o=>completed?o.status==='completed':o.status==='active')){if(!groups.has(order.day))groups.set(order.day,[]);groups.get(order.day).push(order);}
+  const rows=[...groups.entries()].sort((a,b)=>b[0].localeCompare(a[0])).map(([day,orders])=>{
+    const expanded=!state.collapsedOrderDays.has(day);
+    const group=`<tr class="order-day"><td colspan="9"><button type="button" class="payment-toggle" data-action="order-day" data-group="${esc(day)}" aria-expanded="${expanded}">${expanded?'▾':'▸'} ${esc(day)} · заявок: ${orders.length}</button></td></tr>`;
+    return group+orders.map(o=>{
     const p=itemById(o.packaging_id);let deadline='Нет данных';
     if(p?.forecast!=null){const value=Number(p.forecast),monthly=Number(p.monthly_consumption);if(value<=0)deadline='Уже не хватает';else if(monthly<=0)deadline='Нет расхода';else{const [y,m,d]=today().split('-').map(Number);const day=new Date(Date.UTC(y,m-1,d)+Math.floor(value*30/monthly)*86400000);deadline=Number.isFinite(day.getTime())?day.toISOString().slice(0,10):'Не определяется';}}
     const actions=isAdmin()&&o.status==='active'?`<div class="order-actions"><button class="order-icon" data-action="order-edit" data-id="${o.id}" title="Изменить заявку" aria-label="Изменить заявку: ${esc(o.packaging_name)}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20l4-.8L19 8.2 15.8 5 4.8 16zM14.8 6l3.2 3.2"/></svg></button><button class="order-icon order-cancel" data-action="order-cancel" data-id="${o.id}" title="Отменить заявку" aria-label="Отменить заявку: ${esc(o.packaging_name)}"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M6.3 6.3l11.4 11.4"/></svg></button></div>`:'';
-    return `<tr data-scroll-key="order-${o.id}"><td>${esc(o.packaging_name)}</td><td class="num">${n(o.quantity)}</td><td class="num">${n(o.remaining)}</td><td>${esc(o.day)}</td><td class="num">${p?.plan?n(p.plan.total):'—'}</td><td class="num">${p?.forecast!=null?n(p.forecast):'—'}</td><td>${esc(deadline)}</td><td>${esc(o.note||'—')}</td><td>${actions}</td></tr>`;
+    return `<tr data-scroll-key="order-${o.id}" ${expanded?'':'hidden'}><td>${esc(o.packaging_name)}</td><td class="num">${n(o.quantity)}</td><td class="num">${n(o.remaining)}</td><td>${esc(o.day)}</td><td class="num">${p?.plan?n(p.plan.total):'—'}</td><td class="num">${p?.forecast!=null?n(p.forecast):'—'}</td><td>${esc(deadline)}</td><td>${esc(o.note||'—')}</td><td>${actions}</td></tr>`;
+    }).join('');
   }).join('');
   $('#workspace').innerHTML=`<p class="muted small">Расчётный остаток учитывает планы и расход, но не включает заявки. Дата показывает, до какого дня его хватит при среднем расходе.</p>${table(['Упаковка','Заказано','Осталось','Дата заказа','Планы · всего','Расчётный остаток','Хватит до','Примечание',''],rows)}`;
 }
@@ -292,6 +299,7 @@ document.addEventListener('click',async e=>{
     else if(action==='order-add')orderForm();
     else if(action==='order-add-package')orderForm(null,id);
     else if(action==='order-edit')orderForm(state.orders.find(x=>x.id===id));
+    else if(action==='order-day'){const day=button.dataset.group;if(state.collapsedOrderDays.has(day))state.collapsedOrderDays.delete(day);else state.collapsedOrderDays.add(day);await render();}
     else if(action==='telegram-test'){await api('api/notifications/test',{method:'POST'});toast('Telegram принял тестовое сообщение');}
     else if(action==='payment-add')paymentForm();
     else if(action==='delivery-year'||action==='delivery-month'){const groups=action==='delivery-year'?state.deliveryGroups.years:state.deliveryGroups.months;const key=button.dataset.group;if(groups.has(key))groups.delete(key);else groups.add(key);await render();}

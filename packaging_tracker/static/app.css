@@ -14,3 +14,5 @@
 
 .product-list-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}.product-list-heading h3{margin:0}.product-list-heading button{font-size:12px}.product-row{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:12px;padding:8px 0;border-bottom:1px solid #edf1f2}.product-details{min-width:0;overflow-wrap:anywhere}.product-row .order-actions{align-self:start}.product-row .order-icon{padding:5px;width:30px;height:30px}#product-list{margin:8px 0 12px}
 
+.order-day td{background:#edf5f3;font-weight:700}
+

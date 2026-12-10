@@ -25,8 +25,10 @@ function showApp(){ $('#login-view').hidden=true; $('#app-view').hidden=false; $
 function isAdmin(){return state.user?.role==='admin';}
 async function refresh(){ [state.dashboard,state.orders,state.finance]=await Promise.all([json('api/dashboard'),json('api/orders'),json('api/finance')]); $('#debt-nav').textContent=`Долг ${n(state.finance.debt)} BYN`; }
 function head(title,subtitle='',actions=''){ $('#section-head').innerHTML=`<div><h1>${esc(title)}</h1><p>${esc(subtitle)}</p></div><div class="actions">${actions}</div>`; }
-function modal(title,html,wide=false){ const box=$('#modal'); box.classList.remove('product-dialog'); $('#modal-title').textContent=title; $('#modal-body').innerHTML=html; box.classList.toggle('wide',wide); if(!box.open) box.showModal(); }
-function closeModal(){ if($('#modal').open) $('#modal').close(); }
+function capturePosition(){return {view:state.view,x:window.scrollX,y:window.scrollY,tables:[...document.querySelectorAll('#workspace .table-wrap')].map(box=>{const edge=box.getBoundingClientRect().top+(box.querySelector('thead')?.getBoundingClientRect().height||0);const anchor=[...box.querySelectorAll('tbody tr[data-scroll-key]')].find(row=>{const r=row.getBoundingClientRect();return r.height>0&&r.bottom>edge&&r.top<box.getBoundingClientRect().bottom;});return {top:box.scrollTop,left:box.scrollLeft,key:anchor?.dataset.scrollKey,offset:anchor?anchor.getBoundingClientRect().top-box.getBoundingClientRect().top:null};})};}
+function restorePosition(position){if(!position||position.view!==state.view)return;const boxes=[...document.querySelectorAll('#workspace .table-wrap')];position.tables.forEach((saved,i)=>{const box=boxes[i];if(!box)return;box.scrollTop=saved.top;box.scrollLeft=saved.left;if(saved.key){const anchor=[...box.querySelectorAll('tbody tr[data-scroll-key]')].find(row=>row.dataset.scrollKey===saved.key);if(anchor&&anchor.getBoundingClientRect().height>0)box.scrollTop+=anchor.getBoundingClientRect().top-box.getBoundingClientRect().top-saved.offset;}});window.scrollTo(position.x,position.y);}
+function modal(title,html,wide=false){ const box=$('#modal'); if(!box.open)state.modalPosition=capturePosition(); box.classList.remove('product-dialog'); $('#modal-title').textContent=title; $('#modal-body').innerHTML=html; box.classList.toggle('wide',wide); if(!box.open) box.showModal(); }
+function closeModal(){ if($('#modal').open){$('#modal').close();restorePosition(state.modalPosition);state.modalPosition=null;} }
 function table(headers,rows){return `<div class="table-wrap"><table><thead><tr>${headers.map(x=>`<th>${esc(x)}</th>`).join('')}</tr></thead><tbody>${rows || `<tr><td class="empty" colspan="${headers.length}">Нет данных</td></tr>`}</tbody></table></div>`;}
 function buttons(html){return `<div class="form-actions">${html}</div>`;}
 function actionIcon(action,id,label,destructive=false,extra=''){
@@ -38,6 +40,11 @@ function itemById(id){return state.dashboard.find(x=>x.id===Number(id));}
 function formValues(form){return Object.fromEntries(new FormData(form).entries());}
 async function changeView(view){ state.view=view; document.querySelectorAll('[data-view]').forEach(x=>x.classList.toggle('nav-active',x.dataset.view===view)); try{await render();}catch(e){toast(e.message);} }
 async function render(){
+  const view=state.view,position=state.renderedView===view?capturePosition():null;
+  await renderView();
+  if(state.view===view){state.renderedView=view;restorePosition(position);}
+}
+async function renderView(){
   if(state.view==='dashboard') return renderDashboard();
   if(state.view==='orders') return renderOrders();
   if(state.view==='completed_orders') return renderOrders(true);
@@ -68,6 +75,7 @@ function renderDashboard(){
   drawDashboard();
 }
 function drawDashboard(){
+  const position=capturePosition();
   let rows=state.dashboard.filter(p=>{
     const text=[p.name,p.note,...p.products.map(x=>x.name)].join(' ').toLocaleLowerCase('ru');
     const orders=state.filters.orders, alerts=state.filters.alerts, category=state.filters.category;
@@ -78,8 +86,9 @@ function drawDashboard(){
   const groupName=p=>state.group==='category'?categories[p.category]:state.group==='critical'?(p.critical?'Критичные':'Остальные'):state.group==='order'?(p.orders.length?'С заявкой':'Без заявки'):'';
   const sortValue=p=>state.sort==='products'?p.products.map(x=>x.name).join(' '):state.sort==='stock'?p.stock?.quantity:state.sort==='plan'?p.plan?.total:state.sort==='order'?p.orders.reduce((sum,o)=>sum+Number(o.remaining),0):p[state.sort];
   rows.sort((a,b)=>{const group=groupName(a).localeCompare(groupName(b),'ru');if(group)return group;const x=sortValue(a),y=sortValue(b);if(['name','products','note'].includes(state.sort))return state.sortDirection*String(x||'').localeCompare(String(y||''),'ru');if(x==null)return y==null?0:1;if(y==null)return -1;return state.sortDirection*(Number(x)-Number(y));});
-  const html=rows.map((p,index)=>`${state.group!=='none'&&(!index||groupName(rows[index-1])!==groupName(p))?`<tr class="group-row"><td colspan="12">${esc(groupName(p))}</td></tr>`:''}<tr><td><span title="${esc(categories[p.category])}">${esc(categories[p.category]?.split(' ')[0])}</span> ${p.critical?'<span class="danger" title="Критический остаток: прогнозируемого остатка хватит менее чем на 20 дней среднего расхода">●</span>':''} ${p.deviation_alert?`<span class="warning" title="Отклонение фактического расхода от среднемесячной нормы на 20% или более">Δ ${n(p.deviation_percent)}%</span>`:''} ${p.coverage==='order'?'<span class="warning" title="Снятого остатка не хватает на планы; с учётом активных заявок хватает">⚠ Обеспечивается заявкой</span>':p.coverage==='shortage'?`<span class="danger" title="Снятого остатка и активных заявок не хватает на планы">⚠ Не хватает${p.orders.length?' · заявка есть':''}</span>`:''}</td><td class="name"><button class="link" data-action="package-edit" data-id="${p.id}">${esc(p.name)}</button></td><td class="products">${[...new Set(p.products.map(x=>x.name))].map(esc).join(', ')||'—'}</td><td class="note">${esc(p.note||'—')}</td><td class="num">${n(p.current_price,4)}</td><td class="num">${n(p.monthly_consumption)}</td><td class="num">${p.stock?`${n(p.stock.quantity)}<br><span class="muted small">${esc(p.stock.day)}</span>`:'—'}</td><td class="num ${Number(p.forecast)<0?'danger-bg danger':''}">${n(p.forecast)}</td><td class="num">${n(p.moq)}</td><td class="num ${p.coverage==='shortage'?'danger-bg':p.coverage==='order'?'warning-bg':''}">${p.plan?`${n(p.plan.ozon)} / ${n(p.plan.wb)}<br><strong>${n(p.plan.total)}</strong>`:'—'}</td><td>${p.orders.map(o=>`${n(o.remaining)} · ${esc(o.day)}`).join('<br>')||'—'} ${isAdmin()?`<button type="button" data-action="order-add-package" data-id="${p.id}" title="Добавить заявку: ${esc(p.name)}" aria-label="Добавить заявку: ${esc(p.name)}">＋</button>`:''}</td><td class="note">${p.orders.map(o=>esc(o.note||'—')).join('<br>')||'—'}</td></tr>`).join('');
+  const html=rows.map((p,index)=>`${state.group!=='none'&&(!index||groupName(rows[index-1])!==groupName(p))?`<tr class="group-row"><td colspan="12">${esc(groupName(p))}</td></tr>`:''}<tr data-scroll-key="package-${p.id}"><td><span title="${esc(categories[p.category])}">${esc(categories[p.category]?.split(' ')[0])}</span> ${p.critical?'<span class="danger" title="Критический остаток: прогнозируемого остатка хватит менее чем на 20 дней среднего расхода">●</span>':''} ${p.deviation_alert?`<span class="warning" title="Отклонение фактического расхода от среднемесячной нормы на 20% или более">Δ ${n(p.deviation_percent)}%</span>`:''} ${p.coverage==='order'?'<span class="warning" title="Снятого остатка не хватает на планы; с учётом активных заявок хватает">⚠ Обеспечивается заявкой</span>':p.coverage==='shortage'?`<span class="danger" title="Снятого остатка и активных заявок не хватает на планы">⚠ Не хватает${p.orders.length?' · заявка есть':''}</span>`:''}</td><td class="name"><button class="link" data-action="package-edit" data-id="${p.id}">${esc(p.name)}</button></td><td class="products">${[...new Set(p.products.map(x=>x.name))].map(esc).join(', ')||'—'}</td><td class="note">${esc(p.note||'—')}</td><td class="num">${n(p.current_price,4)}</td><td class="num">${n(p.monthly_consumption)}</td><td class="num">${p.stock?`${n(p.stock.quantity)}<br><span class="muted small">${esc(p.stock.day)}</span>`:'—'}</td><td class="num ${Number(p.forecast)<0?'danger-bg danger':''}">${n(p.forecast)}</td><td class="num">${n(p.moq)}</td><td class="num ${p.coverage==='shortage'?'danger-bg':p.coverage==='order'?'warning-bg':''}">${p.plan?`${n(p.plan.ozon)} / ${n(p.plan.wb)}<br><strong>${n(p.plan.total)}</strong>`:'—'}</td><td>${p.orders.map(o=>`${n(o.remaining)} · ${esc(o.day)}`).join('<br>')||'—'} ${isAdmin()?`<button type="button" data-action="order-add-package" data-id="${p.id}" title="Добавить заявку: ${esc(p.name)}" aria-label="Добавить заявку: ${esc(p.name)}">＋</button>`:''}</td><td class="note">${p.orders.map(o=>esc(o.note||'—')).join('<br>')||'—'}</td></tr>`).join('');
   $('#dashboard-table').innerHTML=table(['Важность','Упаковка','Товары','Примечание','Цена без НДС','Расход / мес.','Снятый остаток','Прогноз после планов','MOQ','Озон / ВБ · всего','Текущая заявка','Примечание к заявке'],html);
+  restorePosition(position);
 }
 function packageForm(item={}){
   const p={name:'',category:'normal',note:'',moq:0,initial_price:0,monthly_consumption:0,status:'active',products:[],...item};
@@ -137,14 +146,14 @@ function renderOrders(completed=false){
     const p=itemById(o.packaging_id);let deadline='Нет данных';
     if(p?.forecast!=null){const value=Number(p.forecast),monthly=Number(p.monthly_consumption);if(value<=0)deadline='Уже не хватает';else if(monthly<=0)deadline='Нет расхода';else{const [y,m,d]=today().split('-').map(Number);const day=new Date(Date.UTC(y,m-1,d)+Math.floor(value*30/monthly)*86400000);deadline=Number.isFinite(day.getTime())?day.toISOString().slice(0,10):'Не определяется';}}
     const actions=isAdmin()&&o.status==='active'?`<div class="order-actions"><button class="order-icon" data-action="order-edit" data-id="${o.id}" title="Изменить заявку" aria-label="Изменить заявку: ${esc(o.packaging_name)}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20l4-.8L19 8.2 15.8 5 4.8 16zM14.8 6l3.2 3.2"/></svg></button><button class="order-icon order-cancel" data-action="order-cancel" data-id="${o.id}" title="Отменить заявку" aria-label="Отменить заявку: ${esc(o.packaging_name)}"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M6.3 6.3l11.4 11.4"/></svg></button></div>`:'';
-    return `<tr><td>${esc(o.packaging_name)}</td><td class="num">${n(o.quantity)}</td><td class="num">${n(o.remaining)}</td><td>${esc(o.day)}</td><td class="num">${p?.plan?n(p.plan.total):'—'}</td><td class="num">${p?.forecast!=null?n(p.forecast):'—'}</td><td>${esc(deadline)}</td><td>${esc(o.note||'—')}</td><td>${actions}</td></tr>`;
+    return `<tr data-scroll-key="order-${o.id}"><td>${esc(o.packaging_name)}</td><td class="num">${n(o.quantity)}</td><td class="num">${n(o.remaining)}</td><td>${esc(o.day)}</td><td class="num">${p?.plan?n(p.plan.total):'—'}</td><td class="num">${p?.forecast!=null?n(p.forecast):'—'}</td><td>${esc(deadline)}</td><td>${esc(o.note||'—')}</td><td>${actions}</td></tr>`;
   }).join('');
   $('#workspace').innerHTML=`<p class="muted small">Расчётный остаток учитывает планы и расход, но не включает заявки. Дата показывает, до какого дня его хватит при среднем расходе.</p>${table(['Упаковка','Заказано','Осталось','Дата заказа','Планы · всего','Расчётный остаток','Хватит до','Примечание',''],rows)}`;
 }
 async function renderArchive(){
   head('Архив упаковки','История архивных позиций сохраняется');
   const rows=await json('api/packaging?status=archived');
-  $('#workspace').innerHTML=table(['Упаковка','Важность','Примечание',''],rows.map(p=>`<tr><td>${esc(p.name)}</td><td>${esc(categories[p.category])}</td><td>${esc(p.note)}</td><td>${isAdmin()?`<button data-action="restore" data-id="${p.id}">Восстановить</button>`:''}</td></tr>`).join(''));
+  $('#workspace').innerHTML=table(['Упаковка','Важность','Примечание',''],rows.map(p=>`<tr data-scroll-key="archive-${p.id}"><td>${esc(p.name)}</td><td>${esc(categories[p.category])}</td><td>${esc(p.note)}</td><td>${isAdmin()?`<button data-action="restore" data-id="${p.id}">Восстановить</button>`:''}</td></tr>`).join(''));
   state.archive=rows;
 }
 function renderDeliveries(){
@@ -159,7 +168,7 @@ function renderDeliveries(){
     const months=[...group.months.entries()].sort((a,b)=>b[0].localeCompare(a[0])).map(([month,details])=>{
       const monthOpen=state.deliveryGroups.months.has(month);
       const monthRow=`<tr class="payment-month" ${yearOpen?'':'hidden'}><td><button type="button" class="payment-toggle" data-action="delivery-month" data-group="${esc(month)}" aria-expanded="${monthOpen}">${monthOpen?'▾':'▸'} ${monthNames[Number(month.slice(5,7))-1]} — итого за месяц</button></td><td></td><td>${n(details.cents/100)}</td><td colspan="2"></td></tr>`;
-      const items=details.deliveries.slice().sort((a,b)=>b.day.localeCompare(a.day)||b.id-a.id).map(d=>`<tr class="payment-entry" ${yearOpen&&monthOpen?'':'hidden'}><td><button class="link" data-action="delivery-detail" data-id="${d.id}">${esc(d.day)}</button></td><td>${d.items.length}</td><td>${n(d.total)}</td><td>${esc(d.login)}</td><td><div class="order-actions">${actionIcon('delivery-edit',d.id,'Изменить приход')}${isAdmin()?actionIcon('delivery-delete',d.id,'Удалить приход',true):''}</div></td></tr>`).join('');return monthRow+items;
+      const items=details.deliveries.slice().sort((a,b)=>b.day.localeCompare(a.day)||b.id-a.id).map(d=>`<tr class="payment-entry" data-scroll-key="delivery-${d.id}" ${yearOpen&&monthOpen?'':'hidden'}><td><button class="link" data-action="delivery-detail" data-id="${d.id}">${esc(d.day)}</button></td><td>${d.items.length}</td><td>${n(d.total)}</td><td>${esc(d.login)}</td><td><div class="order-actions">${actionIcon('delivery-edit',d.id,'Изменить приход')}${isAdmin()?actionIcon('delivery-delete',d.id,'Удалить приход',true):''}</div></td></tr>`).join('');return monthRow+items;
     }).join('');return yearRow+months;
   }).join('');
   $('#workspace').innerHTML=table(['Дата накладной','Позиций','Сумма с НДС, BYN','Автор',''],rows).replace('<table>','<table class="delivery-table">');
@@ -169,7 +178,7 @@ function packageDeliveries(id){const p=itemById(id);if(!p)return;const rows=stat
 async function renderPrices(){
   head('История цен','Выберите упаковку, чтобы посмотреть изменения цены без НДС',isAdmin()?'<button data-action="invoice-price" class="primary">＋ Цена по счёту</button>':'');state.priceHistory=await json('api/prices');
   const packages=new Map(state.dashboard.map(p=>[p.id,p]));for(const row of state.priceHistory)if(!packages.has(row.packaging_id))packages.set(row.packaging_id,{id:row.packaging_id,name:row.name,current_price:null});
-  $('#workspace').innerHTML=table(['Упаковка','Текущая цена без НДС'],[...packages.values()].sort((a,b)=>a.name.localeCompare(b.name,'ru')).map(p=>`<tr><td><button class="link" data-action="price-detail" data-id="${p.id}">${esc(p.name)}</button></td><td class="num">${n(p.current_price,4)}</td></tr>`).join(''));
+  $('#workspace').innerHTML=table(['Упаковка','Текущая цена без НДС'],[...packages.values()].sort((a,b)=>a.name.localeCompare(b.name,'ru')).map(p=>`<tr data-scroll-key="price-${p.id}"><td><button class="link" data-action="price-detail" data-id="${p.id}">${esc(p.name)}</button></td><td class="num">${n(p.current_price,4)}</td></tr>`).join(''));
 }
 function invoicePriceForm(){
   const options=state.dashboard.map(p=>`<option value="${p.id}">${esc(p.name)}</option>`).join('');
@@ -183,10 +192,10 @@ async function renderProcessing(){
   $('#workspace').innerHTML='<p class="muted">Загружаем таблицу…</p>';
   try{
     const data=await json('api/import/plans?include_all=true',{method:'POST'});state.processing=data.unmatched||[];
-    const rows=state.processing.map((x,i)=>`<tr><td>${esc(x.sku||'—')}</td><td>${esc(x.name||'—')}</td><td>${esc(x.packaging||'—')}</td><td>${esc(x.message)}</td><td>${x.linkable?`<select data-processing="${i}"><option value="">Не привязывать</option>${state.dashboard.map(p=>`<option value="${p.id}">${esc(p.name)}</option>`).join('')}</select>`:'Укажите артикул в таблице или восстановите упаковку'}</td></tr>`).join('');
+    const rows=state.processing.map((x,i)=>`<tr data-scroll-key="processing-${esc(x.row)}"><td>${esc(x.sku||'—')}</td><td>${esc(x.name||'—')}</td><td>${esc(x.packaging||'—')}</td><td>${esc(x.message)}</td><td>${x.linkable?`<select data-processing="${i}"><option value="">Не привязывать</option>${state.dashboard.map(p=>`<option value="${p.id}">${esc(p.name)}</option>`).join('')}</select>`:'Укажите артикул в таблице или восстановите упаковку'}</td></tr>`).join('');
     $('#workspace').innerHTML=`<p>Строк для обработки: ${state.processing.length}. Предложения нужно проверить перед сохранением.</p><div class="actions"><button id="processing-suggest">Подставить предложения</button><button id="processing-save" class="primary">Сохранить выбранные связи</button><button data-action="plans-preview">Обновить планы</button></div>${table(['Артикул','Товар','Упаковка в таблице','Причина','Упаковка'],rows)}`;
     $('#processing-suggest').onclick=()=>document.querySelectorAll('[data-processing]').forEach(el=>{if(!el.value&&state.processing[Number(el.dataset.processing)].suggested_packaging_id)el.value=state.processing[Number(el.dataset.processing)].suggested_packaging_id;});
-    $('#processing-save').onclick=async()=>{const selected=[...document.querySelectorAll('[data-processing]')].filter(el=>el.value);if(!selected.length){toast('Выберите упаковку хотя бы для одного товара');return;}const assignments=selected.map(el=>{const x=state.processing[Number(el.dataset.processing)];return {sku:x.sku,name:x.name,packaging_id:Number(el.value)};});try{await api('api/products/assign-skus',{method:'POST',body:assignments});await refresh();await renderProcessing();toast('Связи сохранены. Для пересчёта обновите планы.');}catch(err){toast(err.message);}};
+    $('#processing-save').onclick=async()=>{const selected=[...document.querySelectorAll('[data-processing]')].filter(el=>el.value);if(!selected.length){toast('Выберите упаковку хотя бы для одного товара');return;}const assignments=selected.map(el=>{const x=state.processing[Number(el.dataset.processing)];return {sku:x.sku,name:x.name,packaging_id:Number(el.value)};});try{await api('api/products/assign-skus',{method:'POST',body:assignments});await refresh();await render();toast('Связи сохранены. Для пересчёта обновите планы.');}catch(err){toast(err.message);}};
   }catch(err){$('#workspace').innerHTML=`<p class="notice warn">${esc(err.message)}</p>`;}
 }
 function renderFinance(){
@@ -201,7 +210,7 @@ function renderFinance(){
     const months=[...group.months.entries()].sort((a,b)=>b[0].localeCompare(a[0])).map(([month,details])=>{
       const monthOpen=state.paymentGroups.months.has(month),hiddenYear=yearOpen?'':'hidden';
       const monthRow=`<tr class="payment-month" ${hiddenYear}><td><button type="button" class="payment-toggle" data-action="payment-month" data-group="${esc(month)}" aria-expanded="${monthOpen}">${monthOpen?'▾':'▸'} ${monthNames[Number(month.slice(5,7))-1]} — итого за месяц</button></td><td>${n(details.cents/100)}</td><td colspan="3"></td></tr>`;
-      const items=details.payments.slice().sort((a,b)=>b.day.localeCompare(a.day)||b.id-a.id).map(p=>`<tr class="payment-entry" ${yearOpen&&monthOpen?'':'hidden'}><td>${esc(p.day)}</td><td>${n(p.amount)}</td><td>${esc(p.note)}</td><td>${esc(p.login)}</td><td>${isAdmin()?`<div class="order-actions">${actionIcon('payment-edit',p.id,'Изменить оплату')}${actionIcon('payment-delete',p.id,'Удалить оплату',true)}</div>`:''}</td></tr>`).join('');
+      const items=details.payments.slice().sort((a,b)=>b.day.localeCompare(a.day)||b.id-a.id).map(p=>`<tr class="payment-entry" data-scroll-key="payment-${p.id}" ${yearOpen&&monthOpen?'':'hidden'}><td>${esc(p.day)}</td><td>${n(p.amount)}</td><td>${esc(p.note)}</td><td>${esc(p.login)}</td><td>${isAdmin()?`<div class="order-actions">${actionIcon('payment-edit',p.id,'Изменить оплату')}${actionIcon('payment-delete',p.id,'Удалить оплату',true)}</div>`:''}</td></tr>`).join('');
       return monthRow+items;
     }).join('');return yearRow+months;
   }).join('');
@@ -210,7 +219,7 @@ function renderFinance(){
 }
 async function renderStocktakes(){
   head('История остатков','Замеры и корректировки',`<button class="primary" data-action="stocktake">＋ Остатки</button>`);state.stocktakes=await json('api/stocktakes');
-  $('#workspace').innerHTML=table(['Дата','Позиции и остатки','Автор',''],state.stocktakes.map(s=>`<tr><td>${esc(s.day)}</td><td>${s.items.map(i=>`${esc(i.name)}: ${n(i.quantity)}`).join('<br>')}</td><td>${esc(s.source_author||s.login)}</td><td>${actionIcon('stocktake-edit',s.id,'Исправить замер остатков')}</td></tr>`).join(''));
+  $('#workspace').innerHTML=table(['Дата','Позиции и остатки','Автор',''],state.stocktakes.map(s=>`<tr data-scroll-key="stocktake-${s.id}"><td>${esc(s.day)}</td><td>${s.items.map(i=>`${esc(i.name)}: ${n(i.quantity)}`).join('<br>')}</td><td>${esc(s.source_author||s.login)}</td><td>${actionIcon('stocktake-edit',s.id,'Исправить замер остатков')}</td></tr>`).join(''));
 }
 async function renderAudit(){
   head('Журнал изменений','Автор, дата и содержимое изменений');const rows=await json('api/audit?limit=500');
@@ -223,12 +232,12 @@ async function renderSettings(){
   state.users=users;
   const heading=[...document.querySelectorAll('.settings-panel h2')].find(x=>x.textContent==='Пользователи');
   heading.nextElementSibling.innerHTML=users.map(u=>`<div class="user-row">${esc(u.login)} · ${u.role==='admin'?'администратор':'кладовщик'} ${actionIcon('user-edit',u.id,'Изменить пользователя')} ${u.id!==state.user.id?actionIcon('user-disable',u.id,'Отключить пользователя',true):''}</div>`).join('');
-  $('#settings-form').onsubmit=async e=>{e.preventDefault();try{const v=formValues(e.target);if(!v.telegram_token)delete v.telegram_token;v.clear_telegram_token=!!e.target.elements.clear_telegram_token?.checked;await api('api/settings',{method:'PUT',body:v});toast('Настройки сохранены');await renderSettings();}catch(err){toast(err.message);}};
+  $('#settings-form').onsubmit=async e=>{e.preventDefault();try{const v=formValues(e.target);if(!v.telegram_token)delete v.telegram_token;v.clear_telegram_token=!!e.target.elements.clear_telegram_token?.checked;await api('api/settings',{method:'PUT',body:v});toast('Настройки сохранены');await render();}catch(err){toast(err.message);}};
   document.querySelectorAll('.import-form').forEach(form=>form.onsubmit=async e=>{e.preventDefault();const file=form.elements.file.files[0];await importPreview(form.dataset.kind,file,form.elements.months?.value||12);});
 }
 function userForm(existing=null){
   modal(existing?'Изменить пользователя':'Новый пользователь',`<form id="user-form" class="grid">${input('login','Логин',existing?.login||'','text',existing?'disabled':'required')}${input('password',existing?'Новый пароль или PIN (необязательно)':'Пароль или PIN','','password',`minlength="4" ${existing?'':'required'}`)}<label class="full">Роль<select name="role"><option value="warehouse" ${existing?.role==='warehouse'?'selected':''}>Кладовщик</option><option value="admin" ${existing?.role==='admin'?'selected':''}>Администратор</option></select></label><p class="muted full">Пароль администратора должен содержать не менее 12 символов. Изменение пароля или роли завершает текущие сеансы пользователя.</p><div class="full">${buttons('<button type="button" data-action="close">Отмена</button><button class="primary">Сохранить</button>')}</div></form>`);
-  $('#user-form').onsubmit=async e=>{e.preventDefault();try{const v=formValues(e.target);if(existing&&!v.password)delete v.password;await api(existing?`api/users/${existing.id}`:'api/users',{method:existing?'PUT':'POST',body:v});closeModal();if(existing?.id===state.user.id){state.token='';localStorage.removeItem('packaging_token');showLogin();toast('Войдите снова');}else{await renderSettings();toast('Пользователь сохранён');}}catch(err){toast(err.message);}};
+  $('#user-form').onsubmit=async e=>{e.preventDefault();try{const v=formValues(e.target);if(existing&&!v.password)delete v.password;await api(existing?`api/users/${existing.id}`:'api/users',{method:existing?'PUT':'POST',body:v});closeModal();if(existing?.id===state.user.id){state.token='';localStorage.removeItem('packaging_token');showLogin();toast('Войдите снова');}else{await render();toast('Пользователь сохранён');}}catch(err){toast(err.message);}};
 }
 function downloadIssues(issues){
   const quote=value=>{let text=String(value??'');if(/^[=+\-@\t\r]/.test(text))text="'"+text;return '"'+text.replace(/"/g,'""')+'"';};
@@ -277,19 +286,19 @@ document.addEventListener('click',async e=>{
     else if(action==='package-deliveries')packageDeliveries(id);
     else if(action==='price-detail')priceDetail(id);
     else if(action==='invoice-price')invoicePriceForm();
-    else if(action==='processing-create'){const name=prompt('Название новой упаковки');if(name?.trim()){await api('api/packaging',{method:'POST',body:{name:name.trim()}});await refresh();await renderProcessing();toast('Упаковка создана; укажите её параметры в карточке');}}
+    else if(action==='processing-create'){const name=prompt('Название новой упаковки');if(name?.trim()){await api('api/packaging',{method:'POST',body:{name:name.trim()}});await refresh();await render();toast('Упаковка создана; укажите её параметры в карточке');}}
     else if(action==='delivery-edit')deliveryForm(state.finance.deliveries.find(x=>x.id===id));
     else if(action==='order-add')orderForm();
     else if(action==='order-add-package')orderForm(null,id);
     else if(action==='order-edit')orderForm(state.orders.find(x=>x.id===id));
     else if(action==='telegram-test'){await api('api/notifications/test',{method:'POST'});toast('Telegram принял тестовое сообщение');}
     else if(action==='payment-add')paymentForm();
-    else if(action==='delivery-year'||action==='delivery-month'){const groups=action==='delivery-year'?state.deliveryGroups.years:state.deliveryGroups.months;const key=button.dataset.group;if(groups.has(key))groups.delete(key);else groups.add(key);renderDeliveries();}
-    else if(action==='payment-year'||action==='payment-month'){const groups=action==='payment-year'?state.paymentGroups.years:state.paymentGroups.months;const key=button.dataset.group;if(groups.has(key))groups.delete(key);else groups.add(key);renderFinance();}
+    else if(action==='delivery-year'||action==='delivery-month'){const groups=action==='delivery-year'?state.deliveryGroups.years:state.deliveryGroups.months;const key=button.dataset.group;if(groups.has(key))groups.delete(key);else groups.add(key);await render();}
+    else if(action==='payment-year'||action==='payment-month'){const groups=action==='payment-year'?state.paymentGroups.years:state.paymentGroups.months;const key=button.dataset.group;if(groups.has(key))groups.delete(key);else groups.add(key);await render();}
     else if(action==='payment-edit')paymentForm(state.finance.payments.find(x=>x.id===id));
     else if(action==='user-add')userForm();
     else if(action==='user-edit')userForm(state.users.find(x=>x.id===id));
-    else if(action==='user-disable'&&confirm('Отключить пользователя? История действий сохранится.')){await api(`api/users/${id}`,{method:'DELETE'});await renderSettings();toast('Пользователь отключён');}
+    else if(action==='user-disable'&&confirm('Отключить пользователя? История действий сохранится.')){await api(`api/users/${id}`,{method:'DELETE'});await render();toast('Пользователь отключён');}
     else if(action==='plans-preview')await importPreview('plans');
     else if(action==='export')await download(button.dataset.kind);
     else if(action==='product-add')productForm(Number(button.dataset.package));

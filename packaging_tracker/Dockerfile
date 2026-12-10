@@ -1,5 +1,5 @@
 FROM python:3.13-slim
-ARG BUILD_VERSION=0.1.16
+ARG BUILD_VERSION=0.1.17
 LABEL io.hass.version="${BUILD_VERSION}" io.hass.type="app" io.hass.arch="aarch64|amd64"
 WORKDIR /app
 COPY requirements.txt ./

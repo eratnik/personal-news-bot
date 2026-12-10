@@ -148,11 +148,13 @@ function renderOrders(completed=false){
   for(const order of state.orders.filter(o=>completed?o.status==='completed':o.status==='active')){if(!groups.has(order.day))groups.set(order.day,[]);groups.get(order.day).push(order);}
   const rows=[...groups.entries()].sort((a,b)=>b[0].localeCompare(a[0])).map(([day,orders])=>{
     const expanded=!state.collapsedOrderDays.has(day);
-    const group=`<tr class="order-day"><td colspan="9"><button type="button" class="payment-toggle" data-action="order-day" data-group="${esc(day)}" aria-expanded="${expanded}">${expanded?'▾':'▸'} ${esc(day)} · заявок: ${orders.length}</button></td></tr>`;
+    const group=`<tr class="order-day"><td colspan="9"><button type="button" class="payment-toggle" data-action="order-day" data-group="${esc(day)}" aria-expanded="${expanded}">${expanded?'▾':'▸'} ${esc(day)} · заявок: ${orders.length}</button> <button type="button" class="order-export-day" data-action="order-export-day" data-group="${esc(day)}" title="Выгрузить заявки за эту дату">Скачать XLSX</button></td></tr>`;
     return group+orders.map(o=>{
     const p=itemById(o.packaging_id);let deadline='Нет данных';
     if(p?.forecast!=null){const value=Number(p.forecast),monthly=Number(p.monthly_consumption);if(value<=0)deadline='Уже не хватает';else if(monthly<=0)deadline='Нет расхода';else{const [y,m,d]=today().split('-').map(Number);const day=new Date(Date.UTC(y,m-1,d)+Math.floor(value*30/monthly)*86400000);deadline=Number.isFinite(day.getTime())?day.toISOString().slice(0,10):'Не определяется';}}
-    const actions=isAdmin()&&o.status==='active'?`<div class="order-actions"><button class="order-icon" data-action="order-edit" data-id="${o.id}" title="Изменить заявку" aria-label="Изменить заявку: ${esc(o.packaging_name)}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20l4-.8L19 8.2 15.8 5 4.8 16zM14.8 6l3.2 3.2"/></svg></button><button class="order-icon order-cancel" data-action="order-cancel" data-id="${o.id}" title="Отменить заявку" aria-label="Отменить заявку: ${esc(o.packaging_name)}"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M6.3 6.3l11.4 11.4"/></svg></button></div>`:'';
+    const downloadButton=`<button type="button" class="order-icon" data-action="order-export-one" data-id="${o.id}" title="Скачать заявку XLSX" aria-label="Скачать заявку XLSX: ${esc(o.packaging_name)}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-4-4 4 4 4-4M5 18v2h14v-2"/></svg></button>`;
+    const editActions=isAdmin()&&o.status==='active'?`<button class="order-icon" data-action="order-edit" data-id="${o.id}" title="Изменить заявку" aria-label="Изменить заявку: ${esc(o.packaging_name)}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20l4-.8L19 8.2 15.8 5 4.8 16zM14.8 6l3.2 3.2"/></svg></button><button class="order-icon order-cancel" data-action="order-cancel" data-id="${o.id}" title="Отменить заявку" aria-label="Отменить заявку: ${esc(o.packaging_name)}"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M6.3 6.3l11.4 11.4"/></svg></button>`:'';
+    const actions=`<div class="order-actions">${downloadButton}${editActions}</div>`;
     return `<tr data-scroll-key="order-${o.id}" ${expanded?'':'hidden'}><td>${esc(o.packaging_name)}</td><td class="num">${n(o.quantity)}</td><td class="num">${n(o.remaining)}</td><td>${esc(o.day)}</td><td class="num">${p?.plan?n(p.plan.total):'—'}</td><td class="num">${p?.forecast!=null?n(p.forecast):'—'}</td><td>${esc(deadline)}</td><td>${esc(o.note||'—')}</td><td>${actions}</td></tr>`;
     }).join('');
   }).join('');
@@ -277,6 +279,12 @@ async function importPreview(kind,file=null,months=12){
     $('#apply-import').onclick=async()=>{if(kind==='plans'&&!$('#plan-day').value){toast('Укажите дату плана');return;}if((kind==='migration'||kind==='plans')&&issues.length&&!$('#accept-issues').checked){toast('Подтвердите пропуск несопоставленных данных');return;}try{const separator=query?'&':'?';const options={method:'POST',...(file?{body:upload()}:{})};await api(endpoint+query+separator+'apply=true'+(kind==='migration'&&issues.length?'&allow_issues=true':'')+(data.source_hash?'&source_hash='+encodeURIComponent(data.source_hash):'')+(kind==='plans'?'&plan_day='+encodeURIComponent($('#plan-day').value):''),options);closeModal();await refresh();await render();toast('Импорт выполнен');}catch(err){if(kind==='plans'&&err.message.includes('предварительного просмотра')){closeModal();await refresh();await importPreview('plans');}toast(err.message);}};
   }catch(err){toast(err.message);}
 }
+function orderExportForm(orders,title){
+  if(!orders.length){toast('Нет активных заявок для выгрузки');return;}
+  const fields=[['packaging','Упаковка',true],['quantity','Кол-во заказа',true],['day','Дата заказа',true],['note','Примечание',true],['remaining','Осталось к поставке',false],['plan','Планы · всего',false],['forecast','Расчётный остаток',false],['deadline','Хватит до',false]];
+  modal('Выгрузка заявок',`<form id="order-export-form"><p class="muted">${esc(title)} · заявок: ${orders.length}</p><p>Выберите данные для выгрузки:</p><div class="export-fields">${fields.map(([value,label,checked])=>`<label class="checkbox-label"><input type="checkbox" name="fields" value="${value}" ${checked?'checked':''}> ${esc(label)}</label>`).join('')}</div>${buttons('<button type="button" data-action="close">Отмена</button><button class="primary">Скачать XLSX</button>')}</form>`);
+  $('#order-export-form').onsubmit=async e=>{e.preventDefault();const fields=[...e.target.querySelectorAll('input[name=fields]:checked')].map(x=>x.value);if(!fields.length){toast('Выберите хотя бы один столбец');return;}try{const response=await api('api/export/orders-selected.xlsx',{method:'POST',body:{order_ids:orders.map(o=>o.id),fields}});const blob=await response.blob(),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='orders.xlsx';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);closeModal();}catch(err){toast(err.message);}};
+}
 async function download(kind){const response=await api(`api/export/${kind}.xlsx`);const blob=await response.blob();const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=`${kind}.xlsx`;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
 document.addEventListener('click',async e=>{
   const button=e.target.closest('button[data-action],button[data-view]');if(!button)return;
@@ -299,6 +307,8 @@ document.addEventListener('click',async e=>{
     else if(action==='order-add')orderForm();
     else if(action==='order-add-package')orderForm(null,id);
     else if(action==='order-edit')orderForm(state.orders.find(x=>x.id===id));
+    else if(action==='order-export-one'){const order=state.orders.find(o=>o.id===id&&o.status==='active');orderExportForm(order?[order]:[],'Одна заявка');}
+    else if(action==='order-export-day'){const day=button.dataset.group;orderExportForm(state.orders.filter(o=>o.status==='active'&&o.day===day),`Дата ${day}`);}
     else if(action==='order-day'){const day=button.dataset.group;if(state.collapsedOrderDays.has(day))state.collapsedOrderDays.delete(day);else state.collapsedOrderDays.add(day);await render();}
     else if(action==='telegram-test'){await api('api/notifications/test',{method:'POST'});toast('Telegram принял тестовое сообщение');}
     else if(action==='payment-add')paymentForm();
@@ -309,7 +319,7 @@ document.addEventListener('click',async e=>{
     else if(action==='user-edit')userForm(state.users.find(x=>x.id===id));
     else if(action==='user-disable'&&confirm('Отключить пользователя? История действий сохранится.')){await api(`api/users/${id}`,{method:'DELETE'});await render();toast('Пользователь отключён');}
     else if(action==='plans-preview')await importPreview('plans');
-    else if(action==='export')await download(button.dataset.kind);
+    else if(action==='export'){if(button.dataset.kind==='orders')orderExportForm(state.orders.filter(o=>o.status==='active'),'Все активные заявки');else await download(button.dataset.kind);}
     else if(action==='product-copy'){const names=[...new Set(itemById(id).products.map(p=>p.name))].join('\n');if(!navigator.clipboard?.writeText)throw new Error('Не удалось скопировать: выделите названия в обзоре вручную');await navigator.clipboard.writeText(names);toast('Названия скопированы для 1С');}
     else if(action==='product-add')await productForm(Number(button.dataset.package));
     else if(action==='product-edit'){const p=itemById(button.dataset.package);await productForm(p.id,p.products.find(x=>x.id===id));}

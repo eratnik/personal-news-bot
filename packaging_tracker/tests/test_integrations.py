@@ -285,6 +285,26 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(orders[second]['remaining'],'1000')
         self.assertEqual(self.client.get('/api/finance',headers=self.admin).json()['deliveries'][0]['items'][0]['order_day'],'2026-01-01')
 
+    def test_selected_orders_export_fields_and_active_scope(self):
+        package=self.package_and_product()
+        first=self.client.post('/api/orders',headers=self.admin,json={'packaging_id':package,'quantity':100,'day':'2026-01-01','note':'=1+1'}).json()['id']
+        second=self.client.post('/api/orders',headers=self.admin,json={'packaging_id':package,'quantity':50,'day':'2026-01-01'}).json()['id']
+        self.client.post('/api/deliveries',headers=self.worker,json={'day':'2026-01-02','items':[{'order_id':first,'quantity':20,'price':'1'}]})
+        fields=['packaging','quantity','day','note','remaining']
+        response=self.client.post('/api/export/orders-selected.xlsx',headers=self.worker,json={'order_ids':[first,second],'fields':fields})
+        self.assertEqual(response.status_code,200)
+        sheet=load_workbook(BytesIO(response.content),data_only=False).active
+        self.assertEqual([x.value for x in sheet[1]],['Упаковка','Кол-во заказа','Дата заказа','Примечание','Осталось к поставке'])
+        self.assertEqual([x.value for x in sheet[2]],['Коробка',100,'2026-01-01','=1+1',80])
+        self.assertEqual(sheet['D2'].data_type,'s')
+        self.assertEqual(sheet['B3'].value,50)
+        selected=self.client.post('/api/export/orders-selected.xlsx',headers=self.admin,json={'order_ids':[second],'fields':['day','quantity']})
+        rows=list(load_workbook(BytesIO(selected.content)).active.values)
+        self.assertEqual(rows,[('Дата заказа','Кол-во заказа'),('2026-01-01',50)])
+        self.assertEqual(self.client.post('/api/export/orders-selected.xlsx',headers=self.admin,json={'order_ids':[first],'fields':[]}).status_code,422)
+        self.client.delete(f'/api/orders/{first}',headers=self.admin)
+        self.assertEqual(self.client.post('/api/export/orders-selected.xlsx',headers=self.admin,json={'order_ids':[first],'fields':fields}).status_code,409)
+
     def test_plans_reduce_forecast_and_coverage_uses_measured_stock(self):
         package=self.package_and_product();today=date.today().isoformat()
         self.client.post('/api/stocktakes',headers=self.worker,json={'day':today,'items':[{'packaging_id':package,'quantity':40}]})

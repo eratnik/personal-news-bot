@@ -16,3 +16,5 @@
 
 .order-day td{background:#edf5f3;font-weight:700}
 
+.order-export-day{font-size:12px;padding:4px 8px;margin-left:12px;font-weight:400}.export-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px 18px}.export-fields .checkbox-label{padding:3px 0}
+

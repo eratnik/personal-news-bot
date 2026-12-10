@@ -40,7 +40,7 @@ dummy_password_hash = passwords.hash(secrets.token_urlsafe(24))
 login_lock = threading.Lock()
 login_failures = {}
 bearer = HTTPBearer()
-app = FastAPI(title="Учёт упаковки", version="0.1.16",openapi_url=None)
+app = FastAPI(title="Учёт упаковки", version="0.1.17",openapi_url=None)
 app.mount('/static',StaticFiles(directory=Path(__file__).parent / 'static'),name='static')
 app.mount('/swagger-ui',StaticFiles(directory=swagger_ui_path),name='swagger-ui')
 
@@ -894,6 +894,53 @@ def import_plans(apply: bool = False, source_hash: str | None = None, include_al
 def plan_history(user=Depends(current_user)):
     with database() as db:
         return [dict(row) for row in db.execute('SELECT m.*,p.name FROM mp_plans m JOIN packaging p ON p.id=m.packaging_id ORDER BY m.imported_at DESC,m.id DESC')]
+
+
+class OrderExportInput(BaseModel):
+    order_ids: list[int] = Field(min_length=1, max_length=10000)
+    fields: list[Literal['packaging','quantity','day','note','remaining','plan','forecast','deadline']] = Field(min_length=1, max_length=8)
+
+
+@app.post('/api/export/orders-selected.xlsx')
+def export_selected_orders(data: OrderExportInput, user=Depends(current_user)):
+    from io import BytesIO
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+    from fastapi.responses import Response
+    if len(set(data.order_ids)) != len(data.order_ids) or len(set(data.fields)) != len(data.fields):
+        raise HTTPException(422,'Заявки и столбцы не должны повторяться')
+    orders = {o['id']:o for o in get_orders(user) if o['status']=='active'}
+    if any(order_id not in orders for order_id in data.order_ids):
+        raise HTTPException(409,'Одна из заявок больше не активна. Обновите список и повторите выгрузку')
+    packages = {p['id']:p for p in dashboard(user)}
+    titles = {'packaging':'Упаковка','quantity':'Кол-во заказа','day':'Дата заказа','note':'Примечание',
+              'remaining':'Осталось к поставке','plan':'Планы · всего','forecast':'Расчётный остаток','deadline':'Хватит до'}
+    book = Workbook(); sheet = book.active; sheet.title = 'Заявки'
+    sheet.append([titles[field] for field in data.fields])
+    for order_id in data.order_ids:
+        order=orders[order_id]; package=packages.get(order['packaging_id']); deadline='Нет данных'
+        forecast_value=package.get('forecast') if package else None
+        if forecast_value is not None:
+            value=decimal(forecast_value); monthly=decimal(package['monthly_consumption'])
+            if value <= 0: deadline='Уже не хватает'
+            elif monthly <= 0: deadline='Нет расхода'
+            else:
+                try: deadline=(local_now().date()+timedelta(days=int(value*30/monthly))).isoformat()
+                except (OverflowError,ValueError): deadline='Не определяется'
+        values={'packaging':order['packaging_name'],'quantity':float(decimal(order['quantity'])),
+                'day':order['day'],'note':order['note'],'remaining':float(decimal(order['remaining'])),
+                'plan':float(decimal(package['plan']['total'])) if package and package['plan'] else None,
+                'forecast':float(decimal(forecast_value)) if forecast_value is not None else None,'deadline':deadline}
+        sheet.append([values[field] for field in data.fields])
+        for cell in sheet[sheet.max_row]:
+            if isinstance(cell.value,str): cell.data_type='s'
+    sheet.freeze_panes='A2'; sheet.auto_filter.ref=sheet.dimensions
+    for cell in sheet[1]:
+        cell.font=Font(bold=True,color='FFFFFF'); cell.fill=PatternFill('solid',fgColor='24576B')
+    for column in sheet.columns:
+        sheet.column_dimensions[column[0].column_letter].width=min(55,max(14,max(len(str(c.value or '')) for c in column)+2))
+    output=BytesIO(); book.save(output)
+    return Response(content=output.getvalue(),media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',headers={'Content-Disposition':'attachment; filename="orders.xlsx"'})
 
 
 @app.get('/api/export/{kind}.xlsx')

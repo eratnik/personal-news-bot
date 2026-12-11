@@ -241,7 +241,7 @@ class IntegrationTests(unittest.TestCase):
         with app.database() as db:
             db.execute('ALTER TABLE products RENAME TO new_products')
             db.execute("CREATE TABLE products(id INTEGER PRIMARY KEY, name TEXT NOT NULL, sku TEXT, packaging_id INTEGER NOT NULL REFERENCES packaging(id), note TEXT NOT NULL DEFAULT '')")
-            db.execute('INSERT INTO products SELECT * FROM new_products')
+            db.execute('INSERT INTO products(id,name,sku,packaging_id,note) SELECT id,name,sku,packaging_id,note FROM new_products')
             db.execute('DROP TABLE new_products')
         app.initialize()
         with app.database() as db:
@@ -273,6 +273,35 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(preview['changes'][0]['total'],'11')
             self.assertEqual(preview['unmatched'],[])
             self.assertEqual(self.client.get('/api/dashboard',headers=self.admin).json()[0]['products'][0]['id'],product['id'])
+
+    def test_batch_and_no_packaging_persist_through_plan_import_and_can_be_reversed(self):
+        package=self.package_and_product()
+        self.client.put('/api/settings',headers=self.admin,json={'opening_debt':'0','google_url':'https://docs.google.com/spreadsheets/d/example/edit'})
+        book=Workbook(); sheet=book.active; sheet.title='план '
+        sheet.append(['коробка','артикул','название товара','план озон','план вб','итого план'])
+        sheet.append(['Коробка',111,'Товар один',4,7,11]); sheet.append(['Коробка',222,'Товар два',2,3,5]); sheet.append(['',333,'Без упаковки',1,2,3])
+        data=workbook_bytes(book)
+        class FakeResponse:
+            def __enter__(self): return self
+            def __exit__(self,*args): return False
+            def read(self,*args): return data
+        batch=[{'name':'Товар один','sku':'111','packaging_id':package},{'name':'Товар два','sku':'222','packaging_id':package},{'name':'Без упаковки','sku':'333','packaging_id':None,'no_packaging':True}]
+        self.assertEqual(self.client.post('/api/products/assign-skus',headers=self.worker,json=batch).status_code,403)
+        with patch('urllib.request.urlopen',return_value=FakeResponse()):
+            before=self.client.post('/api/import/plans?include_all=true',headers=self.admin).json()
+            self.assertEqual(len(before['unmatched']),3)
+            self.assertEqual(self.client.post('/api/products/assign-skus',headers=self.admin,json=batch).status_code,200)
+            after=self.client.post('/api/import/plans?include_all=true',headers=self.admin).json()
+            self.assertEqual(after['unmatched'],[])
+            self.assertEqual(after['changes'][0]['total'],'16')
+            self.assertEqual(self.client.post('/api/import/plans?apply=true&source_hash='+before['source_hash'],headers=self.admin).status_code,409)
+            unassigned=self.client.get('/api/products/unassigned',headers=self.admin).json()
+            no_box=next(p for p in unassigned if p['sku']=='333')
+            self.assertEqual(no_box['no_packaging'],1)
+            self.assertEqual(len(self.client.get('/api/dashboard',headers=self.admin).json()),1)
+            self.assertEqual(self.client.post(f"/api/products/{no_box['id']}/move",headers=self.admin,json={'packaging_id':package,'expected_packaging_id':None}).status_code,200)
+            preview=self.client.post('/api/import/plans?include_all=true',headers=self.admin).json()
+            self.assertEqual(preview['changes'][0]['total'],'19')
 
     def test_delivery_identifies_order_and_does_not_close_other_order(self):
         package=self.package_and_product()

@@ -40,7 +40,7 @@ dummy_password_hash = passwords.hash(secrets.token_urlsafe(24))
 login_lock = threading.Lock()
 login_failures = {}
 bearer = HTTPBearer()
-app = FastAPI(title="Учёт упаковки", version="0.1.19",openapi_url=None)
+app = FastAPI(title="Учёт упаковки", version="0.1.20",openapi_url=None)
 app.mount('/static',StaticFiles(directory=Path(__file__).parent / 'static'),name='static')
 app.mount('/swagger-ui',StaticFiles(directory=swagger_ui_path),name='swagger-ui')
 
@@ -120,7 +120,7 @@ def initialize():
         additions = {
             'users': [('active', 'INTEGER NOT NULL DEFAULT 1'), ('token_version', 'INTEGER NOT NULL DEFAULT 0')],
             'packaging': [('migration_price', 'TEXT')],
-            'products': [('note', "TEXT NOT NULL DEFAULT ''")],
+            'products': [('note', "TEXT NOT NULL DEFAULT ''"), ('no_packaging', 'INTEGER NOT NULL DEFAULT 0')],
             'deliveries': [('note', "TEXT NOT NULL DEFAULT ''"), ('created_at', 'TEXT')],
             'stocktakes': [('source_author', "TEXT NOT NULL DEFAULT ''"), ('note', "TEXT NOT NULL DEFAULT ''"), ('created_at', 'TEXT')],
             'mp_plans': [('plan_day', 'TEXT')],
@@ -135,8 +135,8 @@ def initialize():
         if next(r for r in db.execute('PRAGMA table_info(products)') if r['name']=='packaging_id')['notnull']:
             db.execute('BEGIN IMMEDIATE')
             db.execute('ALTER TABLE products RENAME TO products_before_detach')
-            db.execute("CREATE TABLE products(id INTEGER PRIMARY KEY, name TEXT NOT NULL, sku TEXT, packaging_id INTEGER REFERENCES packaging(id), note TEXT NOT NULL DEFAULT '')")
-            db.execute('INSERT INTO products(id,name,sku,packaging_id,note) SELECT id,name,sku,packaging_id,note FROM products_before_detach')
+            db.execute("CREATE TABLE products(id INTEGER PRIMARY KEY, name TEXT NOT NULL, sku TEXT, packaging_id INTEGER REFERENCES packaging(id), note TEXT NOT NULL DEFAULT '', no_packaging INTEGER NOT NULL DEFAULT 0)")
+            db.execute('INSERT INTO products(id,name,sku,packaging_id,note,no_packaging) SELECT id,name,sku,packaging_id,note,no_packaging FROM products_before_detach')
             db.execute('DROP TABLE products_before_detach')
             db.execute("CREATE UNIQUE INDEX products_sku ON products(sku) WHERE sku IS NOT NULL AND sku <> ''")
             db.execute("CREATE UNIQUE INDEX products_sku_nocase ON products(sku COLLATE NOCASE) WHERE sku IS NOT NULL AND sku <> ''")
@@ -510,7 +510,12 @@ class ProductInput(BaseModel):
     note: str = ''
 
 
-class ProductAssignment(ProductInput):
+class ProductAssignment(BaseModel):
+    name: str = Field(min_length=1,max_length=255)
+    sku: str | None = None
+    packaging_id: int | None = None
+    no_packaging: bool = False
+    note: str = ''
     expected_packaging_id: int | None = None
 
 
@@ -534,7 +539,7 @@ def move_product(product_id: int, data: ProductMove, user=Depends(admin)):
             raise HTTPException(409,'Привязка товара изменилась; обновите страницу и проверьте её снова')
         if not db.execute("SELECT 1 FROM packaging WHERE id=? AND status='active'",(data.packaging_id,)).fetchone():
             raise HTTPException(409,'Выбранная упаковка не найдена или находится в архиве')
-        db.execute('UPDATE products SET packaging_id=? WHERE id=?',(data.packaging_id,product_id))
+        db.execute('UPDATE products SET packaging_id=?,no_packaging=0 WHERE id=?',(data.packaging_id,product_id))
         audit(db,user['id'],'products',product_id,'move',old={'packaging_id':old['packaging_id']},new={'packaging_id':data.packaging_id})
     return {'ok':True}
 
@@ -559,8 +564,10 @@ def assign_product_skus(items: list[ProductAssignment] = Body(...,min_length=1,m
         sku = (item.sku or '').strip()
         if not sku or not item.name.strip():
             raise HTTPException(422,'Для каждой связи нужны артикул и наименование товара')
+        if (item.packaging_id is None) != item.no_packaging:
+            raise HTTPException(422,'Выберите упаковку или отметьте товар без упаковки')
         normalized = key(sku)
-        if normalized in selections and selections[normalized].packaging_id != item.packaging_id:
+        if normalized in selections and (selections[normalized].packaging_id,selections[normalized].no_packaging) != (item.packaging_id,item.no_packaging):
             raise HTTPException(422,'Один и тот же артикул нельзя привязать к разным упаковкам')
         selections.setdefault(normalized,item)
     with database() as db:
@@ -568,15 +575,15 @@ def assign_product_skus(items: list[ProductAssignment] = Body(...,min_length=1,m
         changes = []
         try:
             for sku_key,item in selections.items():
-                if not db.execute("SELECT 1 FROM packaging WHERE id=? AND status='active'",(item.packaging_id,)).fetchone():
+                if not item.no_packaging and not db.execute("SELECT 1 FROM packaging WHERE id=? AND status='active'",(item.packaging_id,)).fetchone():
                     raise HTTPException(409,'Выбранная упаковка не найдена или перемещена в архив')
                 existing = next((p for p in db.execute('SELECT * FROM products WHERE sku IS NOT NULL') if key(p['sku']) == sku_key),None)
                 if existing:
-                    if existing['packaging_id'] != item.packaging_id:
+                    if existing['packaging_id'] != item.packaging_id or bool(existing['no_packaging']) != item.no_packaging:
                         if item.expected_packaging_id != existing['packaging_id']:
                             raise HTTPException(409,'Артикул уже привязан к другой упаковке; проверьте справочник')
-                        db.execute('UPDATE products SET packaging_id=? WHERE id=?',(item.packaging_id,existing['id']))
-                        audit(db,user['id'],'products',existing['id'],'move_sku',old={'sku':existing['sku'],'packaging_id':existing['packaging_id']},new={'sku':existing['sku'],'packaging_id':item.packaging_id})
+                        db.execute('UPDATE products SET packaging_id=?,no_packaging=? WHERE id=?',(item.packaging_id,int(item.no_packaging),existing['id']))
+                        audit(db,user['id'],'products',existing['id'],'move_sku',old={'sku':existing['sku'],'packaging_id':existing['packaging_id'],'no_packaging':existing['no_packaging']},new={'sku':existing['sku'],'packaging_id':item.packaging_id,'no_packaging':item.no_packaging})
                         changes.append({'id':existing['id'],'sku':existing['sku']})
                     continue
                 candidates = [p for p in db.execute('SELECT * FROM products WHERE packaging_id=? AND (sku IS NULL OR sku=\'\')',(item.packaging_id,)) if key(p['name']) == key(item.name)]
@@ -586,8 +593,8 @@ def assign_product_skus(items: list[ProductAssignment] = Body(...,min_length=1,m
                     audit(db,user['id'],'products',old['id'],'assign_sku',old={'sku':old['sku']},new={'sku':(item.sku or '').strip(),'packaging_id':item.packaging_id})
                     changes.append({'id':old['id'],'sku':(item.sku or '').strip()})
                 else:
-                    cursor = db.execute('INSERT INTO products(name,sku,packaging_id,note) VALUES(?,?,?,?)',
-                                        (item.name.strip(),(item.sku or '').strip(),item.packaging_id,item.note))
+                    cursor = db.execute('INSERT INTO products(name,sku,packaging_id,note,no_packaging) VALUES(?,?,?,?,?)',
+                                        (item.name.strip(),(item.sku or '').strip(),item.packaging_id,item.note,int(item.no_packaging)))
                     audit(db,user['id'],'products',cursor.lastrowid,'create',new=item.model_dump(mode='json'))
                     changes.append({'id':cursor.lastrowid,'sku':(item.sku or '').strip()})
         except sqlite3.IntegrityError:
@@ -615,7 +622,7 @@ def delete_product(product_id: int, user=Depends(admin)):
         old = db.execute('SELECT * FROM products WHERE id=?',(product_id,)).fetchone()
         if not old:
             raise HTTPException(404,'Товар не найден')
-        db.execute('UPDATE products SET packaging_id=NULL WHERE id=?',(product_id,))
+        db.execute('UPDATE products SET packaging_id=NULL,no_packaging=0 WHERE id=?',(product_id,))
         audit(db,user['id'],'products',product_id,'detach',old=dict(old),new={'packaging_id':None})
     return {'ok':True}
 
@@ -816,12 +823,13 @@ def import_plans(apply: bool = False, source_hash: str | None = None, include_al
             db.execute('BEGIN IMMEDIATE')
         products = db.execute('SELECT * FROM products ORDER BY id').fetchall()
         packages = db.execute("SELECT * FROM packaging WHERE status='active' ORDER BY id").fetchall()
-        mapping_state = {'products':[(p['id'],p['sku'],p['name'],p['packaging_id']) for p in products],
+        mapping_state = {'products':[(p['id'],p['sku'],p['name'],p['packaging_id'],p['no_packaging']) for p in products],
                          'packages':[(p['id'],p['name']) for p in packages]}
         digest = hashlib.sha256(canonical+json.dumps(mapping_state,ensure_ascii=False,sort_keys=True).encode('utf-8')).hexdigest()
         if apply and source_hash and source_hash != digest:
             raise HTTPException(409,'Таблица или связи изменились после предварительного просмотра; проверьте их заново')
         by_sku = {key(p['sku']):p['packaging_id'] for p in products if p['sku']}
+        no_packaging_skus = {key(p['sku']) for p in products if p['sku'] and p['no_packaging']}
         by_name = {}
         for product in products:
             by_name.setdefault(key(product['name']),set()).add(product['packaging_id'])
@@ -832,6 +840,8 @@ def import_plans(apply: bool = False, source_hash: str | None = None, include_al
         conflicts = []
         matching = {'sku':0,'suggested_name':0,'suggested_packaging':0}
         for row in rows:
+            if row['sku'] and key(row['sku']) in no_packaging_skus:
+                continue
             package_id = by_sku.get(key(row['sku'])) if row['sku'] else None
             if package_id not in totals:
                 if row['ozon'] or row['wb'] or include_all:

@@ -40,7 +40,7 @@ dummy_password_hash = passwords.hash(secrets.token_urlsafe(24))
 login_lock = threading.Lock()
 login_failures = {}
 bearer = HTTPBearer()
-app = FastAPI(title="Учёт упаковки", version="0.1.18",openapi_url=None)
+app = FastAPI(title="Учёт упаковки", version="0.1.19",openapi_url=None)
 app.mount('/static',StaticFiles(directory=Path(__file__).parent / 'static'),name='static')
 app.mount('/swagger-ui',StaticFiles(directory=swagger_ui_path),name='swagger-ui')
 
@@ -1256,6 +1256,8 @@ def dashboard(user=Depends(current_user)):
                 ordered = sum((decimal(o['remaining']) for o in item['orders']),Decimal(0))
                 item['coverage'] = 'stock' if measured >= demand else ('order' if measured + ordered >= demand else 'shortage')
             item['products'] = [dict(p) for p in db.execute('SELECT id,name,sku,note FROM products WHERE packaging_id=? ORDER BY name',(package['id'],))]
+            last_delivery=db.execute('SELECT d.day,di.quantity FROM delivery_items di JOIN deliveries d ON d.id=di.delivery_id WHERE di.packaging_id=? AND d.day<=? ORDER BY d.day DESC,d.id DESC,di.id DESC LIMIT 1',(package['id'],local_now().date().isoformat())).fetchone()
+            item['last_delivery']=dict(last_delivery) if last_delivery else None
             result.append(item)
         return result
 
@@ -1395,6 +1397,14 @@ class SettingsInput(BaseModel):
     telegram_topic_id: str | None = None
     telegram_time: str = '09:00'
     google_url: str = ''
+    delivery_tolerance: Decimal | None = Field(default=None,ge=0,le=100,allow_inf_nan=False)
+
+
+@app.get('/api/delivery-options')
+def delivery_options(user=Depends(current_user)):
+    with database() as db:
+        value=db.execute("SELECT value FROM settings WHERE key='delivery_tolerance'").fetchone()
+    return {'delivery_tolerance':value['value'] if value else '5'}
 
 
 @app.get('/api/settings')
@@ -1403,7 +1413,7 @@ def read_settings(user=Depends(admin)):
         values = {row['key']:row['value'] for row in db.execute('SELECT key,value FROM settings')}
     return {'opening_debt':values.get('opening_debt','0'), 'telegram_configured':bool(values.get('telegram_token')),
             'telegram_chat':values.get('telegram_chat',''), 'telegram_topic_id':values.get('telegram_topic_id',''), 'telegram_time':values.get('telegram_time','09:00'),
-            'google_url':values.get('google_url','')}
+            'google_url':values.get('google_url',''), 'delivery_tolerance':values.get('delivery_tolerance','5')}
 
 
 @app.put('/api/settings')
@@ -1417,6 +1427,8 @@ def update_settings(data: SettingsInput, user=Depends(admin)):
             raise HTTPException(422,'ID темы Telegram должен быть положительным целым числом')
     entries = {'opening_debt':str(data.opening_debt),'telegram_chat':data.telegram_chat.strip(),
                'telegram_time':data.telegram_time,'google_url':data.google_url.strip()}
+    if data.delivery_tolerance is not None:
+        entries['delivery_tolerance']=str(data.delivery_tolerance)
     if data.telegram_topic_id is not None:
         entries['telegram_topic_id'] = topic
     if data.clear_telegram_token:

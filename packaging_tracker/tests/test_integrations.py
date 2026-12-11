@@ -285,6 +285,24 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(orders[second]['remaining'],'1000')
         self.assertEqual(self.client.get('/api/finance',headers=self.admin).json()['deliveries'][0]['items'][0]['order_day'],'2026-01-01')
 
+    def test_delivery_tolerance_settings_and_latest_delivery(self):
+        self.assertEqual(self.client.get('/api/delivery-options',headers=self.worker).json()['delivery_tolerance'],'5')
+        settings={'opening_debt':'0','delivery_tolerance':'2.5'}
+        self.assertEqual(self.client.put('/api/settings',headers=self.admin,json=settings).status_code,200)
+        self.assertEqual(self.client.get('/api/delivery-options',headers=self.worker).json()['delivery_tolerance'],'2.5')
+        self.assertEqual(self.client.put('/api/settings',headers=self.admin,json={'opening_debt':'0'}).status_code,200)
+        self.assertEqual(self.client.get('/api/delivery-options',headers=self.worker).json()['delivery_tolerance'],'2.5')
+        self.assertEqual(self.client.put('/api/settings',headers=self.admin,json={'opening_debt':'0','delivery_tolerance':'101'}).status_code,422)
+        package=self.package_and_product()
+        first=self.client.post('/api/orders',headers=self.admin,json={'packaging_id':package,'quantity':600,'day':'2026-01-01'}).json()['id']
+        second=self.client.post('/api/orders',headers=self.admin,json={'packaging_id':package,'quantity':100,'day':'2026-01-02'}).json()['id']
+        self.client.post('/api/deliveries',headers=self.worker,json={'day':'2026-01-04','items':[{'order_id':first,'quantity':300,'price':'1'}]})
+        self.client.post('/api/deliveries',headers=self.worker,json={'day':'2026-01-05','items':[{'order_id':first,'quantity':298,'price':'1','force_closed':True}]})
+        orders={x['id']:x for x in self.client.get('/api/orders',headers=self.admin).json()}
+        self.assertEqual(orders[first]['remaining'],'0')
+        self.assertEqual(orders[second]['remaining'],'100')
+        self.assertEqual(self.client.get('/api/dashboard',headers=self.admin).json()[0]['last_delivery'],{'day':'2026-01-05','quantity':'298'})
+
     def test_selected_orders_export_fields_and_active_scope(self):
         package=self.package_and_product()
         first=self.client.post('/api/orders',headers=self.admin,json={'packaging_id':package,'quantity':100,'day':'2026-01-01','note':'=1+1'}).json()['id']

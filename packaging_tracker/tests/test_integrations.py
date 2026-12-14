@@ -421,6 +421,57 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(self.client.post('/api/prices/invoice',headers=self.admin,json=invoice).status_code,409)
         self.assertEqual(self.client.get('/api/prices',headers=self.admin).json()[0]['action'],'invoice')
 
+    def test_batch_invoice_is_atomic_and_links_price_sources(self):
+        first=self.package_and_product()
+        second=self.client.post('/api/packaging',headers=self.admin,json={'name':'Другая коробка'}).json()['id']
+        day=date.today().isoformat()
+        payload={'day':day,'items':[{'packaging_id':first,'price':'2.50','expected_price':'0'},
+                                   {'packaging_id':second,'price':'3.75','expected_price':'1'}]}
+        self.assertEqual(self.client.post('/api/prices/invoices',headers=self.worker,json=payload).status_code,403)
+        self.assertEqual(self.client.post('/api/prices/invoices',headers=self.admin,json=payload).status_code,409)
+        self.assertFalse(any(x['action']=='invoice' for x in self.client.get('/api/prices',headers=self.admin).json()))
+        payload['items'][1]['expected_price']='0'
+        invoice=self.client.post('/api/prices/invoices',headers=self.admin,json=payload)
+        self.assertEqual(invoice.status_code,201)
+        invoice_id=invoice.json()['id']
+        events=[x for x in self.client.get('/api/prices',headers=self.admin).json() if x['action']=='invoice']
+        self.assertEqual(len(events),2)
+        self.assertEqual({x['invoice_id'] for x in events},{invoice_id})
+        dashboard={x['id']:x for x in self.client.get('/api/dashboard',headers=self.admin).json()}
+        self.assertEqual(dashboard[first]['current_price'],'2.50')
+        self.assertEqual(dashboard[second]['current_price'],'3.75')
+        self.assertEqual(dashboard[first]['price_source']['document_id'],invoice_id)
+        self.assertEqual(dashboard[first]['price_source']['day'],day)
+        self.assertEqual(self.client.post('/api/prices/invoices',headers=self.admin,json=payload).status_code,409)
+        self.assertEqual(self.client.post('/api/prices/invoices',headers=self.admin,json={'day':day,'items':[payload['items'][0]]*2}).status_code,422)
+
+    def test_last_price_change_points_to_first_of_equal_price_documents(self):
+        from datetime import timedelta
+        package=self.package_and_product()
+        earlier=(date.today()-timedelta(days=2)).isoformat()
+        later=(date.today()-timedelta(days=1)).isoformat()
+        for day,price,expected in [(earlier,'2','0'),(later,'2','2')]:
+            result=self.client.post('/api/prices/invoices',headers=self.admin,json={'day':day,'items':[{'packaging_id':package,'price':price,'expected_price':expected}]})
+            self.assertEqual(result.status_code,201)
+            if day==earlier: first_invoice=result.json()['id']
+        source=self.client.get('/api/dashboard',headers=self.admin).json()[0]['price_source']
+        self.assertEqual((source['day'],source['document_id']),(earlier,first_invoice))
+
+    def test_price_source_identifies_delivery_and_legacy_invoice(self):
+        package=self.package_and_product()
+        day=date.today().isoformat()
+        order=self.client.post('/api/orders',headers=self.admin,json={'packaging_id':package,'quantity':10,'day':day}).json()['id']
+        delivery=self.client.post('/api/deliveries',headers=self.worker,json={'day':day,'items':[{'order_id':order,'quantity':10,'price':'1.5'}]})
+        self.assertEqual(delivery.status_code,201)
+        source=self.client.get('/api/dashboard',headers=self.admin).json()[0]['price_source']
+        self.assertEqual((source['kind'],source['document_id']),('delivery',delivery.json()['id']))
+        old=self.client.post('/api/prices/invoice',headers=self.admin,json={'packaging_id':package,'day':day,'price':'2','expected_price':'1.5'})
+        self.assertEqual(old.status_code,201)
+        source=self.client.get('/api/dashboard',headers=self.admin).json()[0]['price_source']
+        self.assertEqual(source['kind'],'invoice')
+        self.assertIsNone(source['document_id'])
+        self.assertIsNotNone(source['history_id'])
+
     def test_plans_use_only_sku_and_suggestions_require_explicit_assignment(self):
         first=self.package_and_product()
         second=self.client.post('/api/packaging',headers=self.admin,json={'name':'Другая коробка'}).json()['id']
@@ -589,4 +640,3 @@ class IntegrationTests(unittest.TestCase):
 
 
 if __name__ == '__main__': unittest.main()
-

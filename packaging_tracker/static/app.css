@@ -19,4 +19,4 @@
 .order-export-day{font-size:12px;padding:4px 8px;margin-left:12px;font-weight:400}.export-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px 18px}.export-fields .checkbox-label{padding:3px 0}
 
 #dashboard-table td.products{min-width:280px;max-width:420px}#dashboard-table th:nth-child(8){width:125px;min-width:125px}#dashboard-table td:nth-child(8){width:125px}.processing-batch{margin-bottom:12px}.processing-batch label:not(.checkbox-label){min-width:240px;flex:1}
-
+.invoice-controls{display:flex;gap:12px;flex-wrap:wrap;align-items:end}.invoice-controls label:last-child{flex:1;min-width:180px}.invoice-table{min-width:620px;table-layout:fixed}.invoice-table th:first-child{width:48%}.invoice-table th:nth-child(2){width:16%}.invoice-table th:nth-child(3){width:19%}.invoice-table input{width:100%;max-width:140px}.invoice-table td:first-child{overflow-wrap:anywhere}#invoice-preview .table-wrap{max-height:180px;margin-bottom:12px}#invoice-preview:empty{display:none}

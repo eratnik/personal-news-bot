@@ -160,6 +160,32 @@ class IntegrationTests(unittest.TestCase):
         dashboard=self.client.get('/api/dashboard',headers=self.admin).json()
         self.assertEqual(next(p for p in dashboard if p['id']==pid)['monthly_consumption'],'18.75')
 
+    def test_reference_import_uses_sku_for_rename_and_rejects_ambiguous_rows(self):
+        package=self.package_and_product()
+        book=Workbook(); sheet=book.active
+        sheet.append(['Артикул','Наименование товара'])
+        sheet.append(['123','Новое название'])
+        sheet.append(['999','Товар'])
+        sheet.append(['777','Первое имя'])
+        sheet.append(['777','Второе имя'])
+        upload={'file':('products.xlsx',workbook_bytes(book),'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')}
+        preview=self.client.post('/api/import/products',headers=self.admin,files=upload).json()
+        self.assertEqual([(x['field'],x['old'],x['new']) for x in preview['changes']],[('name','Товар','Новое название')])
+        self.assertEqual(len(preview['issues']),3)
+        self.assertEqual(self.client.get('/api/dashboard',headers=self.admin).json()[0]['products'][0]['name'],'Товар')
+        self.assertEqual(self.client.post('/api/import/products?apply=true',headers=self.admin,files=upload).status_code,200)
+        product=self.client.get('/api/dashboard',headers=self.admin).json()[0]['products'][0]
+        self.assertEqual((product['name'],product['sku']),('Новое название','123'))
+        self.assertEqual(product['id'],1)
+
+    def test_reference_import_still_links_missing_sku_by_unique_name(self):
+        package=self.client.post('/api/packaging',headers=self.admin,json={'name':'Коробка'}).json()['id']
+        self.client.post('/api/products',headers=self.admin,json={'name':'Без артикула','packaging_id':package})
+        book=Workbook(); sheet=book.active; sheet.append(['Артикул','Наименование товара']); sheet.append(['567','Без артикула'])
+        upload={'file':('products.xlsx',workbook_bytes(book),'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')}
+        self.assertEqual(self.client.post('/api/import/products?apply=true',headers=self.admin,files=upload).status_code,200)
+        self.assertEqual(self.client.get('/api/dashboard',headers=self.admin).json()[0]['products'][0]['sku'],'567')
+
     def test_sales_name_fallback_accepts_multiple_skus_for_same_packaging(self):
         pid=self.package_and_product()
         self.client.post('/api/products/assign-skus',headers=self.admin,json=[{'name':'Товар','sku':'456','packaging_id':pid}])

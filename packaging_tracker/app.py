@@ -40,7 +40,7 @@ dummy_password_hash = passwords.hash(secrets.token_urlsafe(24))
 login_lock = threading.Lock()
 login_failures = {}
 bearer = HTTPBearer()
-app = FastAPI(title="Учёт упаковки", version="0.1.20",openapi_url=None)
+app = FastAPI(title="Учёт упаковки", version="0.1.21",openapi_url=None)
 app.mount('/static',StaticFiles(directory=Path(__file__).parent / 'static'),name='static')
 app.mount('/swagger-ui',StaticFiles(directory=swagger_ui_path),name='swagger-ui')
 
@@ -713,26 +713,39 @@ async def import_product_reference(file: UploadFile, apply: bool = False, user=D
         for product in products:
             names.setdefault(key(product['name']),[]).append(product)
             if product['sku']:
-                sku_owner[key(product['sku'])] = product['id']
+                sku_owner[key(product['sku'])] = product
+        sku_counts = {}
+        for row in rows:
+            normalized = key(row['sku'])
+            sku_counts[normalized] = sku_counts.get(normalized,0) + 1
         changes, issues, selected = [], [], set()
         for row in rows:
-            matches = names.get(key(row['name']),[])
-            if len(matches) != 1:
-                issues.append({**row,'message':'Товар не найден или наименование неоднозначно'})
+            if sku_counts[key(row['sku'])] > 1:
+                issues.append({**row,'message':'Артикул повторяется в справочнике'})
                 continue
-            product = matches[0]
             owner = sku_owner.get(key(row['sku']))
-            if product['id'] in selected or (owner is not None and owner != product['id']):
-                issues.append({**row,'message':'Артикул или товар повторяется'})
+            if owner:
+                product = owner
+            else:
+                matches = [p for p in names.get(key(row['name']),[]) if not p['sku']]
+                if len(matches) != 1:
+                    issues.append({**row,'message':'Артикул не найден или товар без артикула не найден однозначно'})
+                    continue
+                product = matches[0]
+            if product['id'] in selected:
+                issues.append({**row,'message':'Товар повторяется в справочнике'})
                 continue
             selected.add(product['id'])
-            sku_owner[key(row['sku'])] = product['id']
-            if product['sku'] != row['sku']:
-                changes.append({'id':product['id'],'name':product['name'],'old':product['sku'],'new':row['sku']})
+            sku_owner[key(row['sku'])] = product
+            if not product['sku']:
+                changes.append({'id':product['id'],'name':product['name'],'field':'sku','old':product['sku'],'new':row['sku']})
+            if owner and product['name'] != row['name']:
+                changes.append({'id':product['id'],'name':product['name'],'field':'name','old':product['name'],'new':row['name']})
         if apply:
             for change in changes:
-                db.execute('UPDATE products SET sku=? WHERE id=?',(change['new'],change['id']))
-                audit(db,user['id'],'products',change['id'],'import_sku',old={'sku':change['old']},new={'sku':change['new']})
+                field = change['field']
+                db.execute(f'UPDATE products SET {field}=? WHERE id=?',(change['new'],change['id']))
+                audit(db,user['id'],'products',change['id'],'import_reference',old={field:change['old']},new={field:change['new']})
         return {'applied':apply,'changes':changes,'issues':issues}
 
 

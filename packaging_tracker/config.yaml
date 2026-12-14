@@ -1,5 +1,5 @@
 name: Учёт упаковки
-version: "0.1.22"
+version: "0.1.23"
 slug: packaging_tracker
 description: Учёт и прогнозирование остатков упаковки
 arch:
@@ -21,4 +21,3 @@ options:
 schema:
   admin_login: str
   admin_password: password
-

@@ -40,7 +40,7 @@ dummy_password_hash = passwords.hash(secrets.token_urlsafe(24))
 login_lock = threading.Lock()
 login_failures = {}
 bearer = HTTPBearer()
-app = FastAPI(title="Учёт упаковки", version="0.1.22",openapi_url=None)
+app = FastAPI(title="Учёт упаковки", version="0.1.23",openapi_url=None)
 app.mount('/static',StaticFiles(directory=Path(__file__).parent / 'static'),name='static')
 app.mount('/swagger-ui',StaticFiles(directory=swagger_ui_path),name='swagger-ui')
 
@@ -117,6 +117,8 @@ def initialize():
         CREATE TABLE IF NOT EXISTS price_history(id INTEGER PRIMARY KEY, packaging_id INTEGER NOT NULL REFERENCES packaging(id),
           occurred_at TEXT NOT NULL, event_day TEXT, delivery_id INTEGER, action TEXT NOT NULL,
           old_price TEXT, new_price TEXT, quantity TEXT, author INTEGER NOT NULL REFERENCES users(id));
+        CREATE TABLE IF NOT EXISTS price_invoices(id INTEGER PRIMARY KEY, day TEXT NOT NULL,
+          author INTEGER NOT NULL REFERENCES users(id), created_at TEXT NOT NULL);
         """)
         additions = {
             'users': [('active', 'INTEGER NOT NULL DEFAULT 1'), ('token_version', 'INTEGER NOT NULL DEFAULT 0')],
@@ -125,6 +127,7 @@ def initialize():
             'deliveries': [('note', "TEXT NOT NULL DEFAULT ''"), ('created_at', 'TEXT')],
             'stocktakes': [('source_author', "TEXT NOT NULL DEFAULT ''"), ('note', "TEXT NOT NULL DEFAULT ''"), ('created_at', 'TEXT')],
             'mp_plans': [('plan_day', 'TEXT')],
+            'price_history': [('invoice_id', 'INTEGER REFERENCES price_invoices(id)')],
         }
         for table, columns in additions.items():
             existing = {row['name'] for row in db.execute(f'PRAGMA table_info({table})')}
@@ -191,9 +194,9 @@ def audit(db, user_id, entity, entity_id, action, old=None, new=None):
          json.dumps(new, ensure_ascii=False) if new is not None else None))
 
 
-def price_event(db, user_id, package_id, action, *, day=None, delivery_id=None, old=None, new=None, quantity=None):
-    db.execute('INSERT INTO price_history(packaging_id,occurred_at,event_day,delivery_id,action,old_price,new_price,quantity,author) VALUES(?,?,?,?,?,?,?,?,?)',
-               (package_id,datetime.now(timezone.utc).isoformat(),day,delivery_id,action,
+def price_event(db, user_id, package_id, action, *, day=None, delivery_id=None, invoice_id=None, old=None, new=None, quantity=None):
+    db.execute('INSERT INTO price_history(packaging_id,occurred_at,event_day,delivery_id,invoice_id,action,old_price,new_price,quantity,author) VALUES(?,?,?,?,?,?,?,?,?,?)',
+               (package_id,datetime.now(timezone.utc).isoformat(),day,delivery_id,invoice_id,action,
                 str(old) if old is not None else None,str(new) if new is not None else None,
                 str(quantity) if quantity is not None else None,user_id))
 
@@ -1266,6 +1269,7 @@ def dashboard(user=Depends(current_user)):
                     item['deviation_percent'] = str(difference)
                     item['deviation_alert'] = abs(difference) >= 20
             item['current_price'] = current_package_price(db,package)
+            item['price_source'] = current_price_source(db, package)
             plan = db.execute('SELECT ozon,wb,imported_at,plan_day FROM mp_plans WHERE packaging_id=? ORDER BY imported_at DESC,id DESC LIMIT 1',(package['id'],)).fetchone()
             item['plan'] = dict(plan) if plan else None
             if plan:
@@ -1298,6 +1302,30 @@ def current_package_price(db, package):
         ) WHERE day<=? ORDER BY day DESC,recorded DESC,sequence DESC LIMIT 1''',
         (package['id'],package['id'],local_now().date().isoformat())).fetchone()
     return row['price'] if row else (package['migration_price'] or package['initial_price'])
+
+
+def current_price_source(db, package):
+    # Use the same ordering as current_package_price; repeated equal prices do
+    # not make a later document the date of the last price *change*.
+    rows = db.execute('''SELECT * FROM (
+        SELECT di.price AS price,d.day AS day,COALESCE(d.created_at,'') AS recorded,
+               di.id AS sequence,'delivery' AS kind,d.id AS document_id,NULL AS history_id
+        FROM delivery_items di JOIN deliveries d ON d.id=di.delivery_id WHERE di.packaging_id=?
+        UNION ALL
+        SELECT new_price,event_day,occurred_at,id,'invoice',invoice_id,id
+        FROM price_history WHERE packaging_id=? AND action='invoice' AND new_price IS NOT NULL
+        ) WHERE day<=? ORDER BY day DESC,recorded DESC,sequence DESC''',
+        (package['id'],package['id'],local_now().date().isoformat())).fetchall()
+    if not rows:
+        return None
+    latest = rows[0]
+    source = latest
+    for row in rows[1:]:
+        if decimal(row['price']) != decimal(latest['price']):
+            break
+        source = row
+    return {'day':source['day'],'kind':source['kind'],'document_id':source['document_id'],
+            'history_id':source['history_id']}
 
 
 @app.get('/api/finance')
@@ -1335,6 +1363,43 @@ class InvoicePrice(BaseModel):
     day: date
     price: Decimal = Field(ge=0, allow_inf_nan=False)
     expected_price: Decimal = Field(ge=0, allow_inf_nan=False)
+
+
+class InvoiceLine(BaseModel):
+    packaging_id: int
+    price: Decimal = Field(ge=0, allow_inf_nan=False)
+    expected_price: Decimal = Field(ge=0, allow_inf_nan=False)
+
+
+class InvoiceBatch(BaseModel):
+    day: date
+    items: list[InvoiceLine] = Field(min_length=1)
+
+
+@app.post('/api/prices/invoices',status_code=201)
+def invoice_prices(data: InvoiceBatch,user=Depends(admin)):
+    ids = [item.packaging_id for item in data.items]
+    if len(set(ids)) != len(ids):
+        raise HTTPException(422,'Упаковка повторяется в счёте')
+    with database() as db:
+        db.execute('BEGIN IMMEDIATE')
+        checked = []
+        for item in data.items:
+            package = db.execute("SELECT * FROM packaging WHERE id=? AND status='active'",(item.packaging_id,)).fetchone()
+            if not package:
+                raise HTTPException(404,'Активная упаковка не найдена')
+            old = current_package_price(db,package)
+            if decimal(old) != item.expected_price:
+                raise HTTPException(409,f'Текущая цена изменилась: {package["name"]}; обновите данные и проверьте цены заново')
+            checked.append((item,package,old))
+        cursor = db.execute('INSERT INTO price_invoices(day,author,created_at) VALUES(?,?,?)',
+                            (data.day.isoformat(),user['id'],datetime.now(timezone.utc).isoformat()))
+        invoice_id = cursor.lastrowid
+        for item,package,old in checked:
+            price_event(db,user['id'],package['id'],'invoice',day=data.day.isoformat(),invoice_id=invoice_id,old=old,new=item.price)
+            audit(db,user['id'],'price_history',package['id'],'invoice',old={'price':old},
+                  new={'invoice_id':invoice_id,'day':data.day.isoformat(),'price':str(item.price)})
+    return {'id':invoice_id}
 
 
 @app.post('/api/prices/invoice',status_code=201)
@@ -1475,4 +1540,3 @@ def update_settings(data: SettingsInput, user=Depends(admin)):
         if destination_changed:
             db.execute('UPDATE notification_state SET critical=0 WHERE critical<>0')
     return {'ok':True}
-

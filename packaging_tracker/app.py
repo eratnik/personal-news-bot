@@ -21,7 +21,7 @@ from argon2.exceptions import VerifyMismatchError
 from fastapi import Body, Depends, FastAPI, HTTPException, UploadFile, Request
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from swagger_ui_bundle import swagger_ui_path
@@ -40,14 +40,15 @@ dummy_password_hash = passwords.hash(secrets.token_urlsafe(24))
 login_lock = threading.Lock()
 login_failures = {}
 bearer = HTTPBearer()
-app = FastAPI(title="Учёт упаковки", version="0.1.21",openapi_url=None)
+app = FastAPI(title="Учёт упаковки", version="0.1.22",openapi_url=None)
 app.mount('/static',StaticFiles(directory=Path(__file__).parent / 'static'),name='static')
 app.mount('/swagger-ui',StaticFiles(directory=swagger_ui_path),name='swagger-ui')
 
 
 @app.get('/',include_in_schema=False)
 def index():
-    return FileResponse(Path(__file__).parent / 'static' / 'index.html')
+    html=(Path(__file__).parent / 'static' / 'index.html').read_text(encoding='utf-8')
+    return HTMLResponse(html.replace('__APP_VERSION__',app.version),headers={'Cache-Control':'no-store'})
 
 
 @app.get('/docs',include_in_schema=False)
@@ -1196,6 +1197,8 @@ async def notify_after_mutation(request, call_next):
     if re.fullmatch(r'/api/hassio_ingress/[A-Za-z0-9_-]+/?',ingress):
         request.state.ingress_path = ingress.rstrip('/')
     response = await call_next(request)
+    if request.method == 'GET' and request.scope['path'].startswith('/static/'):
+        response.headers['Cache-Control'] = 'no-cache'
     prefixes = ('/api/packaging','/api/orders','/api/stocktakes','/api/deliveries','/api/import','/api/settings')
     if request.method in ('POST','PUT','DELETE') and request.scope['path'].startswith(prefixes) and 200 <= response.status_code < 300:
         if response.background is None:

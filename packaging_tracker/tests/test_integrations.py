@@ -46,6 +46,13 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(self.client.post('/api/products',headers=self.admin,json={'name':'Товар','sku':'123','packaging_id':pid}).status_code,201)
         return pid
 
+    def test_interface_assets_are_versioned_and_revalidated(self):
+        page=self.client.get('/')
+        self.assertEqual(page.headers['cache-control'],'no-store')
+        self.assertIn(f'static/app.js?v={app.app.version}',page.text)
+        self.assertIn(f'static/app.css?v={app.app.version}',page.text)
+        self.assertEqual(self.client.get('/static/app.js?v='+app.app.version).headers['cache-control'],'no-cache')
+
     def test_shortage_notification_includes_plan_shortage_without_critical_forecast(self):
         from urllib.parse import parse_qs
         package=self.package_and_product();today=date.today().isoformat()
@@ -339,6 +346,21 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(orders[first]['remaining'],'0')
         self.assertEqual(orders[second]['remaining'],'1000')
         self.assertEqual(self.client.get('/api/finance',headers=self.admin).json()['deliveries'][0]['items'][0]['order_day'],'2026-01-01')
+
+    def test_dashboard_orders_match_order_list_for_similar_packages_and_statuses(self):
+        first=self.client.post('/api/packaging',headers=self.admin,json={'name':'Ящик 730*630*30'}).json()['id']
+        second=self.client.post('/api/packaging',headers=self.admin,json={'name':'Ящик 730*730*30'}).json()['id']
+        def order(pid,quantity):
+            return self.client.post('/api/orders',headers=self.admin,json={'packaging_id':pid,'quantity':quantity,'day':'2026-01-01'}).json()['id']
+        cancelled=order(first,150); closed=order(first,100); partial=order(first,200); other=order(second,100)
+        self.client.delete(f'/api/orders/{cancelled}',headers=self.admin)
+        self.client.post('/api/deliveries',headers=self.worker,json={'day':'2026-01-02','items':[{'order_id':closed,'quantity':100,'price':'1'},{'order_id':partial,'quantity':50,'price':'1'}]})
+        listed=self.client.get('/api/orders',headers=self.admin).json()
+        expected={(o['id'],o['packaging_id'],o['remaining']) for o in listed if o['status']=='active'}
+        boxes=self.client.get('/api/dashboard',headers=self.admin).json()
+        actual={(o['id'],box['id'],o['remaining']) for box in boxes for o in box['orders']}
+        self.assertEqual(actual,expected)
+        self.assertEqual(actual,{(partial,first,'150'),(other,second,'100')})
 
     def test_delivery_tolerance_settings_and_latest_delivery(self):
         self.assertEqual(self.client.get('/api/delivery-options',headers=self.worker).json()['delivery_tolerance'],'5')

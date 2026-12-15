@@ -27,9 +27,12 @@ class IntegrationTests(unittest.TestCase):
         with app.database() as db:
             db.execute('INSERT INTO users(login,password_hash,role) VALUES(?,?,?)',('boss',app.passwords.hash('securepassword'),'admin'))
             db.execute('INSERT INTO users(login,password_hash,role) VALUES(?,?,?)',('worker',app.passwords.hash('1234'),'warehouse'))
+            market_role=db.execute("SELECT id FROM access_roles WHERE system_key='marketplaces'").fetchone()['id']
+            db.execute('INSERT INTO users(login,password_hash,role,access_role_id) VALUES(?,?,?,?)',('market',app.passwords.hash('1234'),'warehouse',market_role))
         self.client=TestClient(app.app)
         self.admin=self.headers('boss','securepassword')
         self.worker=self.headers('worker','1234')
+        self.market=self.headers('market','1234')
 
     def tearDown(self):
         self.client.close()
@@ -45,6 +48,62 @@ class IntegrationTests(unittest.TestCase):
         pid=self.client.post('/api/packaging',headers=self.admin,json={'name':'Коробка'}).json()['id']
         self.assertEqual(self.client.post('/api/products',headers=self.admin,json={'name':'Товар','sku':'123','packaging_id':pid}).status_code,201)
         return pid
+
+    def test_role_management_is_admin_only_and_persists_permissions(self):
+        self.assertEqual(self.client.get('/api/roles',headers=self.worker).status_code,403)
+        roles=self.client.get('/api/roles',headers=self.admin).json()
+        warehouse=next(x for x in roles['roles'] if x['system_key']=='warehouse')
+        self.assertTrue({'view','stocktake','delivery','processing_view','processing_edit'}.issubset(warehouse['permissions']))
+        role={'name':'Тестовая роль','permissions':['view','orders_create','price_history','prices']}
+        self.assertEqual(self.client.post('/api/roles',headers=self.worker,json=role).status_code,403)
+        created=self.client.post('/api/roles',headers=self.admin,json=role)
+        self.assertEqual(created.status_code,201)
+        self.assertEqual(self.client.post('/api/roles',headers=self.admin,json=role).status_code,409)
+        role_id=created.json()['id']
+        self.assertEqual(self.client.put(f'/api/roles/{role_id}',headers=self.admin,json={'name':'Тестовая роль','permissions':['unknown']}).status_code,422)
+        self.assertEqual(self.client.put(f'/api/roles/{role_id}',headers=self.admin,json={'name':'Тестовая роль','permissions':['view']}).status_code,200)
+        app.initialize()
+        roles=self.client.get('/api/roles',headers=self.admin).json()['roles']
+        self.assertEqual(next(x for x in roles if x['id']==role_id)['permissions'],['view'])
+
+    def test_default_roles_enforce_actions_and_hide_payments(self):
+        roles=self.client.get('/api/roles',headers=self.admin).json()['roles']
+        buyer=next(x for x in roles if x['system_key']=='buyer')
+        self.assertEqual(self.client.post('/api/users',headers=self.admin,json={'login':'buyer','password':'1234','role':f"role:{buyer['id']}"}).status_code,201)
+        buyer_headers=self.headers('buyer','1234')
+        package=self.package_and_product();day=date.today().isoformat()
+        order={'packaging_id':package,'quantity':10,'day':day}
+        self.assertEqual(self.client.post('/api/orders',headers=self.market,json=order).status_code,403)
+        created=self.client.post('/api/orders',headers=buyer_headers,json=order)
+        self.assertEqual(created.status_code,201)
+        self.assertEqual(self.client.put(f"/api/orders/{created.json()['id']}",headers=buyer_headers,json=order).status_code,403)
+        self.assertEqual(self.client.post('/api/payments',headers=buyer_headers,json={'day':day,'amount':'12'}).status_code,201)
+        finance=self.client.get('/api/finance',headers=self.market).json()
+        self.assertEqual(finance['payments'],[])
+        self.assertIsNone(finance['debt'])
+        self.assertEqual(self.client.get('/api/export/payments.xlsx',headers=self.market).status_code,403)
+        self.assertEqual(self.client.get('/api/prices',headers=self.market).status_code,403)
+        self.assertEqual(self.client.get('/api/audit',headers=self.market).status_code,403)
+        self.assertEqual(self.client.post('/api/import/plans?apply=true',headers=self.market).status_code,403)
+        self.assertEqual(self.client.get('/api/prices',headers=buyer_headers).status_code,200)
+        assignment=[{'sku':'new-sku','name':'Новый товар','packaging_id':package,'expected_packaging_id':None}]
+        self.assertEqual(self.client.post('/api/products/assign-skus',headers=self.market,json=assignment).status_code,403)
+        self.assertEqual(self.client.post('/api/products/assign-skus',headers=self.worker,json=assignment).status_code,200)
+        row=self.client.get('/api/dashboard',headers=buyer_headers).json()[0]
+        data={key:row[key] for key in ('name','status','category','note','moq','initial_price','monthly_consumption')}
+        changed={**data,'status':'archived','name':'Другое название'}
+        self.assertEqual(self.client.put(f'/api/packaging/{package}',headers=buyer_headers,json=changed).status_code,403)
+        self.assertEqual(self.client.put(f'/api/packaging/{package}',headers=buyer_headers,json={**data,'status':'archived'}).status_code,200)
+        self.assertEqual(self.client.put(f'/api/packaging/{package}',headers=buyer_headers,json=data).status_code,403)
+
+    def test_role_changes_end_sessions_and_apply_new_permissions(self):
+        roles=self.client.get('/api/roles',headers=self.admin).json()['roles']
+        role=next(x for x in roles if x['system_key']=='marketplaces')
+        self.assertEqual(self.client.get('/api/prices',headers=self.market).status_code,403)
+        changed={'name':role['name'],'permissions':['view','price_history']}
+        self.assertEqual(self.client.put(f"/api/roles/{role['id']}",headers=self.admin,json=changed).status_code,200)
+        self.assertEqual(self.client.get('/api/me',headers=self.market).status_code,401)
+        self.assertEqual(self.client.get('/api/prices',headers=self.headers('market','1234')).status_code,200)
 
     def test_interface_assets_are_versioned_and_revalidated(self):
         page=self.client.get('/')
@@ -229,7 +288,7 @@ class IntegrationTests(unittest.TestCase):
         second=self.client.post('/api/packaging',headers=self.admin,json={'name':'Другая коробка'}).json()['id']
         self.client.post('/api/products',headers=self.admin,json={'name':'Без артикула','packaging_id':first})
         assignment=[{'name':'Без артикула','sku':'456','packaging_id':first},{'name':'Новый товар','sku':'789','packaging_id':second}]
-        self.assertEqual(self.client.post('/api/products/assign-skus',headers=self.worker,json=assignment).status_code,403)
+        self.assertEqual(self.client.post('/api/products/assign-skus',headers=self.market,json=assignment).status_code,403)
         result=self.client.post('/api/products/assign-skus',headers=self.admin,json=assignment)
         self.assertEqual(result.status_code,200)
         dashboard=self.client.get('/api/dashboard',headers=self.admin).json()
@@ -247,7 +306,7 @@ class IntegrationTests(unittest.TestCase):
         second=self.client.post('/api/packaging',headers=self.admin,json={'name':'Вторая коробка'}).json()['id']
         product=next(p for p in self.client.get('/api/dashboard',headers=self.admin).json() if p['id']==first)['products'][0]
         move={'packaging_id':second,'expected_packaging_id':first}
-        self.assertEqual(self.client.post(f"/api/products/{product['id']}/move",headers=self.worker,json=move).status_code,403)
+        self.assertEqual(self.client.post(f"/api/products/{product['id']}/move",headers=self.market,json=move).status_code,403)
         self.assertEqual(self.client.post(f"/api/products/{product['id']}/move",headers=self.admin,json=move).status_code,200)
         self.assertEqual(self.client.post(f"/api/products/{product['id']}/move",headers=self.admin,json=move).status_code,409)
         boxes=self.client.get('/api/dashboard',headers=self.admin).json()
@@ -319,7 +378,7 @@ class IntegrationTests(unittest.TestCase):
             def __exit__(self,*args): return False
             def read(self,*args): return data
         batch=[{'name':'Товар один','sku':'111','packaging_id':package},{'name':'Товар два','sku':'222','packaging_id':package},{'name':'Без упаковки','sku':'333','packaging_id':None,'no_packaging':True}]
-        self.assertEqual(self.client.post('/api/products/assign-skus',headers=self.worker,json=batch).status_code,403)
+        self.assertEqual(self.client.post('/api/products/assign-skus',headers=self.market,json=batch).status_code,403)
         with patch('urllib.request.urlopen',return_value=FakeResponse()):
             before=self.client.post('/api/import/plans?include_all=true',headers=self.admin).json()
             self.assertEqual(len(before['unmatched']),3)

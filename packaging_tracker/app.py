@@ -40,9 +40,36 @@ dummy_password_hash = passwords.hash(secrets.token_urlsafe(24))
 login_lock = threading.Lock()
 login_failures = {}
 bearer = HTTPBearer()
-app = FastAPI(title="Учёт упаковки", version="0.1.23",openapi_url=None)
+app = FastAPI(title="Учёт упаковки", version="0.1.24",openapi_url=None)
 app.mount('/static',StaticFiles(directory=Path(__file__).parent / 'static'),name='static')
 app.mount('/swagger-ui',StaticFiles(directory=swagger_ui_path),name='swagger-ui')
+
+ROLE_PERMISSIONS = {
+    'view': 'Просмотр обзора, заявок, приходов, архива и истории остатков и планов',
+    'price_history': 'Просмотр истории цен',
+    'finance': 'Просмотр взаиморасчётов',
+    'stocktake': 'Ввод и исправление остатков',
+    'delivery': 'Оформление и исправление приходов',
+    'delivery_delete': 'Удаление приходов',
+    'orders_create': 'Создание заявок',
+    'orders_edit': 'Изменение и отмена заявок',
+    'packaging': 'Изменение упаковки и товаров',
+    'archive': 'Перенос упаковки в архив',
+    'archive_restore': 'Восстановление упаковки из архива',
+    'prices': 'Ввод цен по счёту',
+    'plans': 'Обновление планов маркетплейсов',
+    'processing_view': 'Просмотр раздела «Требует обработки»',
+    'processing_edit': 'Сопоставление товаров и упаковки',
+    'payments': 'Добавление и изменение оплат',
+    'payments_delete': 'Удаление оплат',
+    'import_sales': 'Импорт расхода и справочника товаров',
+    'audit': 'Просмотр журнала изменений',
+}
+DEFAULT_ROLES = (
+    ('warehouse','Кладовщик',['view','price_history','finance','stocktake','delivery','processing_view','processing_edit']),
+    ('buyer','Закупщик',['view','price_history','finance','delivery','orders_create','archive','payments']),
+    ('marketplaces','Маркетплейсы',['view','processing_view']),
+)
 
 
 @app.get('/',include_in_schema=False)
@@ -84,6 +111,8 @@ def initialize():
         db.executescript("""
         CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, login TEXT NOT NULL UNIQUE,
           password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('admin','warehouse')));
+        CREATE TABLE IF NOT EXISTS access_roles(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+          permissions TEXT NOT NULL DEFAULT '[]', system_key TEXT UNIQUE);
         CREATE TABLE IF NOT EXISTS packaging(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
           status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','archived')),
           category TEXT NOT NULL DEFAULT 'normal' CHECK(category IN ('hot_reserve','new','normal')),
@@ -121,7 +150,8 @@ def initialize():
           author INTEGER NOT NULL REFERENCES users(id), created_at TEXT NOT NULL);
         """)
         additions = {
-            'users': [('active', 'INTEGER NOT NULL DEFAULT 1'), ('token_version', 'INTEGER NOT NULL DEFAULT 0')],
+            'users': [('active', 'INTEGER NOT NULL DEFAULT 1'), ('token_version', 'INTEGER NOT NULL DEFAULT 0'),
+                      ('access_role_id', 'INTEGER REFERENCES access_roles(id)')],
             'packaging': [('migration_price', 'TEXT')],
             'products': [('note', "TEXT NOT NULL DEFAULT ''"), ('no_packaging', 'INTEGER NOT NULL DEFAULT 0')],
             'deliveries': [('note', "TEXT NOT NULL DEFAULT ''"), ('created_at', 'TEXT')],
@@ -144,6 +174,11 @@ def initialize():
             db.execute('DROP TABLE products_before_detach')
             db.execute("CREATE UNIQUE INDEX products_sku ON products(sku) WHERE sku IS NOT NULL AND sku <> ''")
             db.execute("CREATE UNIQUE INDEX products_sku_nocase ON products(sku COLLATE NOCASE) WHERE sku IS NOT NULL AND sku <> ''")
+        # Preserve the existing warehouse role when an installation is upgraded.
+        for system_key, name, permissions in DEFAULT_ROLES:
+            db.execute("INSERT OR IGNORE INTO access_roles(name,permissions,system_key) VALUES(?,?,?)",
+                       (name,json.dumps(permissions,ensure_ascii=False),system_key))
+        db.execute("UPDATE users SET access_role_id=(SELECT id FROM access_roles WHERE system_key='warehouse') WHERE role='warehouse' AND access_role_id IS NULL")
 
 
 initialize()
@@ -205,11 +240,18 @@ def current_user(credentials: HTTPAuthorizationCredentials = Depends(bearer)):
     try:
         payload = jwt.decode(credentials.credentials, KEY, algorithms=['HS256'], options={'require': ['sub', 'exp', 'jti']})
         with database() as db:
-            user = db.execute('SELECT id,login,role,token_version FROM users WHERE id=? AND active=1', (int(payload['sub']),)).fetchone()
+            user = db.execute('''SELECT u.id,u.login,u.role,u.token_version,u.access_role_id,
+                COALESCE(r.name,'Кладовщик') AS role_name,COALESCE(r.permissions,'[]') AS permissions
+                FROM users u LEFT JOIN access_roles r ON r.id=COALESCE(u.access_role_id,
+                    (SELECT id FROM access_roles WHERE system_key='warehouse'))
+                WHERE u.id=? AND u.active=1''', (int(payload['sub']),)).fetchone()
             revoked = db.execute('SELECT 1 FROM revoked_tokens WHERE jti=?',(payload['jti'],)).fetchone()
         if user is None or revoked or payload.get('ver',0) != user['token_version']:
             raise ValueError()
-        return dict(user)
+        result=dict(user)
+        result['permissions']=list(ROLE_PERMISSIONS) if result['role']=='admin' else json.loads(result['permissions'])
+        if result['role']=='admin': result['role_name']='Администратор'
+        return result
     except (jwt.PyJWTError, ValueError, KeyError):
         raise HTTPException(401, 'Недействительный или просроченный токен')
 
@@ -218,6 +260,14 @@ def admin(user=Depends(current_user)):
     if user['role'] != 'admin':
         raise HTTPException(403, 'Требуются права администратора')
     return user
+
+
+def require(*permissions):
+    def dependency(user=Depends(current_user)):
+        if user['role'] != 'admin' and not any(p in user['permissions'] for p in permissions):
+            raise HTTPException(403,'Недостаточно прав для этого действия')
+        return user
+    return dependency
 
 
 @app.get('/api/me')
@@ -262,14 +312,16 @@ def logout(credentials: HTTPAuthorizationCredentials = Depends(bearer), user=Dep
 
 
 @app.get('/api/packaging')
-def packages(status: Literal['active', 'archived'] = 'active', user=Depends(current_user)):
+def packages(status: Literal['active', 'archived'] = 'active', user=Depends(require('view'))):
     with database() as db:
         return [dict(row) for row in db.execute('SELECT * FROM packaging WHERE status=? ORDER BY name', (status,))]
 
 
 @app.post('/api/packaging', status_code=201)
-def create_package(item: Package, user=Depends(admin)):
+def create_package(item: Package, user=Depends(require('packaging'))):
     data = item.model_dump(mode='json')
+    if item.status=='archived' and user['role'] != 'admin' and 'archive' not in user['permissions']:
+        raise HTTPException(403,'Недостаточно прав для переноса в архив')
     with database() as db:
         try:
             cursor = db.execute('INSERT INTO packaging(name,status,category,note,moq,initial_price,monthly_consumption) VALUES(?,?,?,?,?,?,?)', tuple(data.values()))
@@ -281,12 +333,20 @@ def create_package(item: Package, user=Depends(admin)):
 
 
 @app.put('/api/packaging/{package_id}')
-def update_package(package_id: int, item: Package, user=Depends(admin)):
+def update_package(package_id: int, item: Package, user=Depends(require('packaging','archive','archive_restore'))):
     data = item.model_dump(mode='json')
     with database() as db:
         old = db.execute('SELECT * FROM packaging WHERE id=?', (package_id,)).fetchone()
         if not old:
             raise HTTPException(404, 'Позиция не найдена')
+        if user['role'] != 'admin' and 'packaging' not in user['permissions']:
+            numeric={'moq','initial_price','monthly_consumption'}
+            if any((decimal(data[k]) != decimal(old[k]) if k in numeric else data[k] != old[k]) for k in data if k != 'status'):
+                raise HTTPException(403,'Разрешён только перенос упаковки в архив или восстановление')
+        if user['role'] != 'admin' and data['status'] != old['status']:
+            required = 'archive' if data['status']=='archived' else 'archive_restore'
+            if required not in user['permissions']:
+                raise HTTPException(403,'Недостаточно прав для изменения статуса упаковки')
         try:
             db.execute('UPDATE packaging SET name=?,status=?,category=?,note=?,moq=?,initial_price=?,monthly_consumption=? WHERE id=?', (*data.values(), package_id))
         except sqlite3.IntegrityError:
@@ -344,7 +404,7 @@ def remaining(db, order):
 
 
 @app.get('/api/orders')
-def get_orders(user=Depends(current_user)):
+def get_orders(user=Depends(require('view'))):
     with database() as db:
         result = []
         for row in db.execute('SELECT o.*,p.name AS packaging_name FROM orders o JOIN packaging p ON p.id=o.packaging_id ORDER BY o.day DESC,o.id DESC').fetchall():
@@ -356,7 +416,7 @@ def get_orders(user=Depends(current_user)):
 
 
 @app.post('/api/orders', status_code=201)
-def create_order(data: OrderInput, user=Depends(admin)):
+def create_order(data: OrderInput, user=Depends(require('orders_create'))):
     with database() as db:
         if not db.execute("SELECT 1 FROM packaging WHERE id=? AND status='active'", (data.packaging_id,)).fetchone():
             raise HTTPException(404, 'Активная упаковка не найдена')
@@ -366,7 +426,7 @@ def create_order(data: OrderInput, user=Depends(admin)):
 
 
 @app.put('/api/orders/{order_id}')
-def update_order(order_id: int, data: OrderInput, user=Depends(admin)):
+def update_order(order_id: int, data: OrderInput, user=Depends(require('orders_edit'))):
     with database() as db:
         old = db.execute('SELECT * FROM orders WHERE id=?',(order_id,)).fetchone()
         if not old:
@@ -381,7 +441,7 @@ def update_order(order_id: int, data: OrderInput, user=Depends(admin)):
 
 
 @app.delete('/api/orders/{order_id}')
-def cancel_order(order_id: int, user=Depends(admin)):
+def cancel_order(order_id: int, user=Depends(require('orders_edit'))):
     with database() as db:
         old = db.execute('SELECT * FROM orders WHERE id=?',(order_id,)).fetchone()
         if not old:
@@ -394,7 +454,7 @@ def cancel_order(order_id: int, user=Depends(admin)):
 
 
 @app.post('/api/stocktakes', status_code=201)
-def create_stocktake(data: StocktakeInput, user=Depends(current_user)):
+def create_stocktake(data: StocktakeInput, user=Depends(require('stocktake'))):
     if data.day > local_now().date():
         raise HTTPException(422, 'Дата замера не может быть в будущем')
     if len({item.packaging_id for item in data.items}) != len(data.items):
@@ -411,7 +471,7 @@ def create_stocktake(data: StocktakeInput, user=Depends(current_user)):
 
 
 @app.post('/api/deliveries', status_code=201)
-def create_delivery(data: DeliveryInput, user=Depends(current_user)):
+def create_delivery(data: DeliveryInput, user=Depends(require('delivery'))):
     if data.day > local_now().date():
         raise HTTPException(422,'Дата прихода не может быть в будущем')
     if any(item.order_id is None for item in data.items) or len({item.order_id for item in data.items}) != len(data.items):
@@ -435,7 +495,7 @@ def create_delivery(data: DeliveryInput, user=Depends(current_user)):
 
 
 @app.delete('/api/deliveries/{delivery_id}')
-def delete_delivery(delivery_id: int, user=Depends(admin)):
+def delete_delivery(delivery_id: int, user=Depends(require('delivery_delete'))):
     with database() as db:
         delivery = db.execute('SELECT * FROM deliveries WHERE id=?',(delivery_id,)).fetchone()
         if not delivery:
@@ -449,7 +509,7 @@ def delete_delivery(delivery_id: int, user=Depends(admin)):
 
 
 @app.put('/api/deliveries/{delivery_id}')
-def update_delivery(delivery_id: int, data: DeliveryInput, user=Depends(current_user)):
+def update_delivery(delivery_id: int, data: DeliveryInput, user=Depends(require('delivery'))):
     if data.day > local_now().date():
         raise HTTPException(422,'Дата прихода не может быть в будущем')
     order_ids = [item.order_id for item in data.items if item.order_id is not None]
@@ -489,7 +549,7 @@ def update_delivery(delivery_id: int, data: DeliveryInput, user=Depends(current_
 
 
 @app.put('/api/stocktakes/{stocktake_id}')
-def update_stocktake(stocktake_id: int, data: StocktakeInput, user=Depends(current_user)):
+def update_stocktake(stocktake_id: int, data: StocktakeInput, user=Depends(require('stocktake'))):
     if data.day > local_now().date() or len({item.packaging_id for item in data.items}) != len(data.items):
         raise HTTPException(422,'Проверьте дату и повторяющиеся позиции')
     with database() as db:
@@ -529,13 +589,13 @@ class ProductMove(BaseModel):
 
 
 @app.get('/api/products/unassigned')
-def unassigned_products(user=Depends(admin)):
+def unassigned_products(user=Depends(require('processing_edit','packaging'))):
     with database() as db:
         return [dict(row) for row in db.execute('SELECT * FROM products WHERE packaging_id IS NULL ORDER BY name,id')]
 
 
 @app.post('/api/products/{product_id}/move')
-def move_product(product_id: int, data: ProductMove, user=Depends(admin)):
+def move_product(product_id: int, data: ProductMove, user=Depends(require('processing_edit','packaging'))):
     with database() as db:
         db.execute('BEGIN IMMEDIATE')
         old = db.execute('SELECT * FROM products WHERE id=?',(product_id,)).fetchone()
@@ -549,7 +609,7 @@ def move_product(product_id: int, data: ProductMove, user=Depends(admin)):
 
 
 @app.post('/api/products', status_code=201)
-def create_product(data: ProductInput, user=Depends(admin)):
+def create_product(data: ProductInput, user=Depends(require('packaging'))):
     with database() as db:
         try:
             cursor = db.execute('INSERT INTO products(name,sku,packaging_id,note) VALUES(?,?,?,?)',(data.name,data.sku or None,data.packaging_id,data.note))
@@ -560,7 +620,7 @@ def create_product(data: ProductInput, user=Depends(admin)):
 
 
 @app.post('/api/products/assign-skus')
-def assign_product_skus(items: list[ProductAssignment] = Body(...,min_length=1,max_length=1000), user=Depends(admin)):
+def assign_product_skus(items: list[ProductAssignment] = Body(...,min_length=1,max_length=1000), user=Depends(require('processing_edit','packaging'))):
     """Explicitly link unrecognized marketplace SKUs to selected packaging."""
     from importers import key
     selections = {}
@@ -607,7 +667,7 @@ def assign_product_skus(items: list[ProductAssignment] = Body(...,min_length=1,m
 
 
 @app.put('/api/products/{product_id}')
-def update_product(product_id: int, data: ProductInput, user=Depends(admin)):
+def update_product(product_id: int, data: ProductInput, user=Depends(require('packaging'))):
     with database() as db:
         old = db.execute('SELECT * FROM products WHERE id=?',(product_id,)).fetchone()
         if not old:
@@ -621,7 +681,7 @@ def update_product(product_id: int, data: ProductInput, user=Depends(admin)):
 
 
 @app.delete('/api/products/{product_id}')
-def delete_product(product_id: int, user=Depends(admin)):
+def delete_product(product_id: int, user=Depends(require('packaging'))):
     with database() as db:
         old = db.execute('SELECT * FROM products WHERE id=?',(product_id,)).fetchone()
         if not old:
@@ -632,7 +692,7 @@ def delete_product(product_id: int, user=Depends(admin)):
 
 
 @app.get('/api/audit')
-def get_audit(limit: int = 100, packaging_id: int | None = None, user=Depends(current_user)):
+def get_audit(limit: int = 100, packaging_id: int | None = None, user=Depends(require('audit'))):
     with database() as db:
         limit = min(max(limit,1),1000)
         if packaging_id is None:
@@ -661,7 +721,7 @@ def get_audit(limit: int = 100, packaging_id: int | None = None, user=Depends(cu
 
 
 @app.post('/api/import/sales')
-async def import_sales(file: UploadFile, months: int = 12, apply: bool = False, user=Depends(admin)):
+async def import_sales(file: UploadFile, months: int = 12, apply: bool = False, user=Depends(require('import_sales'))):
     from importers import key, parse_sales
     raw = await file.read(20 * 1024 * 1024 + 1)
     if len(raw) > 20 * 1024 * 1024:
@@ -702,7 +762,7 @@ async def import_sales(file: UploadFile, months: int = 12, apply: bool = False, 
 
 
 @app.post('/api/import/products')
-async def import_product_reference(file: UploadFile, apply: bool = False, user=Depends(admin)):
+async def import_product_reference(file: UploadFile, apply: bool = False, user=Depends(require('import_sales'))):
     from importers import key, parse_product_reference
     raw = await file.read(20 * 1024 * 1024 + 1)
     if len(raw) > 20 * 1024 * 1024:
@@ -811,7 +871,9 @@ async def import_migration(file: UploadFile, apply: bool = False, allow_issues: 
 
 
 @app.post('/api/import/plans')
-def import_plans(apply: bool = False, source_hash: str | None = None, include_all: bool = False, plan_day: date | None = None, user=Depends(admin)):
+def import_plans(apply: bool = False, source_hash: str | None = None, include_all: bool = False, plan_day: date | None = None, user=Depends(require('plans','processing_view','processing_edit'))):
+    if apply and user['role'] != 'admin' and 'plans' not in user['permissions']:
+        raise HTTPException(403,'Нет прав на обновление планов')
     import hashlib
     import re
     from urllib.request import Request, urlopen
@@ -918,7 +980,7 @@ def import_plans(apply: bool = False, source_hash: str | None = None, include_al
 
 
 @app.get('/api/plan-history')
-def plan_history(user=Depends(current_user)):
+def plan_history(user=Depends(require('view'))):
     with database() as db:
         return [dict(row) for row in db.execute('SELECT m.*,p.name FROM mp_plans m JOIN packaging p ON p.id=m.packaging_id ORDER BY m.imported_at DESC,m.id DESC')]
 
@@ -929,7 +991,7 @@ class OrderExportInput(BaseModel):
 
 
 @app.post('/api/export/orders-selected.xlsx')
-def export_selected_orders(data: OrderExportInput, user=Depends(current_user)):
+def export_selected_orders(data: OrderExportInput, user=Depends(require('view'))):
     from io import BytesIO
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill
@@ -971,7 +1033,9 @@ def export_selected_orders(data: OrderExportInput, user=Depends(current_user)):
 
 
 @app.get('/api/export/{kind}.xlsx')
-def export_xlsx(kind: Literal['orders','deliveries','payments'], user=Depends(current_user)):
+def export_xlsx(kind: Literal['orders','deliveries','payments'], user=Depends(require('view'))):
+    if kind=='payments' and user['role'] != 'admin' and 'finance' not in user['permissions']:
+        raise HTTPException(403,'Нет прав на просмотр оплат')
     from io import BytesIO
     from collections import defaultdict
     from openpyxl import Workbook
@@ -1071,16 +1135,16 @@ def check_notifications(daily=False):
         batches, batch, size = [], [], 50
         for item in send:
             name=' '.join(item['name'].split())
-            line = f"• {name}\nПрогноз: {notification_number(item['forecast'])} шт. · расход: {notification_number(item['monthly_consumption'])} шт./мес."
+            line = f"• {name}\r\nПрогноз: {notification_number(item['forecast'])} шт. · расход: {notification_number(item['monthly_consumption'])} шт./мес."
             if item.get('coverage') == 'shortage':
-                line += f"\nЗамер: {notification_number(item['stock']['quantity'])} шт. · план: {notification_number(item['plan']['total'])} шт."
+                line += f"\r\nЗамер: {notification_number(item['stock']['quantity'])} шт. · план: {notification_number(item['plan']['total'])} шт."
             if item['orders']:
                 details=[f"{notification_number(o['remaining'])} шт. от {o['day']}" for o in item['orders'][:5]]
                 if len(item['orders'])>5:
                     details.append(f"ещё {len(item['orders'])-5}")
-                line += '\nЗаявка: '+ '; '.join(details) + '. Проверьте поставку.'
+                line += '\r\nЗаявка: '+ '; '.join(details) + '. Проверьте поставку.'
             else:
-                line += '\nЗаявка: нет.'
+                line += '\r\nЗаявка: нет.'
             if batch and size + len(line) + 2 > 3800:
                 batches.append(batch)
                 batch, size = [], 50
@@ -1092,7 +1156,7 @@ def check_notifications(daily=False):
         for batch in batches:
             lines = ['⚠ Нехватка упаковки:'] + [line for _,line in batch]
             try:
-                send_telegram_message(token,chat,topic_id,'\n\n'.join(lines))
+                send_telegram_message(token,chat,topic_id,'\r\n\r\n'.join(lines))
                 sent.extend(item for item,_ in batch)
             except TelegramError as exc:
                 log.warning('Не удалось отправить уведомление Telegram: %s; повтор при следующей проверке',exc)
@@ -1211,7 +1275,7 @@ async def notify_after_mutation(request, call_next):
 
 
 @app.post('/api/payments', status_code=201)
-def create_payment(data: PaymentInput, user=Depends(admin)):
+def create_payment(data: PaymentInput, user=Depends(require('payments'))):
     if data.day > local_now().date():
         raise HTTPException(422,'Дата оплаты не может быть в будущем')
     with database() as db:
@@ -1221,7 +1285,7 @@ def create_payment(data: PaymentInput, user=Depends(admin)):
 
 
 @app.put('/api/payments/{payment_id}')
-def update_payment(payment_id: int, data: PaymentInput, user=Depends(admin)):
+def update_payment(payment_id: int, data: PaymentInput, user=Depends(require('payments'))):
     if data.day > local_now().date():
         raise HTTPException(422,'Дата оплаты не может быть в будущем')
     with database() as db:
@@ -1234,7 +1298,7 @@ def update_payment(payment_id: int, data: PaymentInput, user=Depends(admin)):
 
 
 @app.delete('/api/payments/{payment_id}')
-def delete_payment(payment_id: int, user=Depends(admin)):
+def delete_payment(payment_id: int, user=Depends(require('payments_delete'))):
     with database() as db:
         old=db.execute('SELECT * FROM payments WHERE id=?',(payment_id,)).fetchone()
         if not old:
@@ -1245,7 +1309,7 @@ def delete_payment(payment_id: int, user=Depends(admin)):
 
 
 @app.get('/api/dashboard')
-def dashboard(user=Depends(current_user)):
+def dashboard(user=Depends(require('view'))):
     with database() as db:
         result = []
         for package in db.execute("SELECT * FROM packaging WHERE status='active' ORDER BY name").fetchall():
@@ -1329,7 +1393,7 @@ def current_price_source(db, package):
 
 
 @app.get('/api/finance')
-def get_finance(user=Depends(current_user)):
+def get_finance(user=Depends(require('view'))):
     with database() as db:
         opening = decimal(db.execute("SELECT value FROM settings WHERE key='opening_debt'").fetchone()['value'])
         deliveries = []
@@ -1339,12 +1403,14 @@ def get_finance(user=Depends(current_user)):
             record['items'] = items
             record['total'] = str(delivery_total((decimal(x['quantity']),decimal(x['price'])) for x in items))
             deliveries.append(record)
+        if user['role'] != 'admin' and 'finance' not in user['permissions']:
+            return {'opening_debt':None,'debt':None,'deliveries':deliveries,'payments':[]}
         payments = [dict(row) for row in db.execute('SELECT p.*,u.login FROM payments p JOIN users u ON u.id=p.author ORDER BY p.day DESC,p.id DESC')]
         return {'opening_debt':str(opening), 'debt':str(debt(opening,(decimal(x['total']) for x in deliveries),(decimal(x['amount']) for x in payments))), 'deliveries':deliveries, 'payments':payments}
 
 
 @app.get('/api/stocktakes')
-def get_stocktakes(user=Depends(current_user)):
+def get_stocktakes(user=Depends(require('view'))):
     with database() as db:
         rows = [dict(row) for row in db.execute('SELECT s.*,u.login FROM stocktakes s JOIN users u ON u.id=s.author ORDER BY s.day DESC,s.id DESC')]
         for row in rows:
@@ -1353,7 +1419,7 @@ def get_stocktakes(user=Depends(current_user)):
 
 
 @app.get('/api/prices')
-def get_prices(user=Depends(current_user)):
+def get_prices(user=Depends(require('price_history','prices'))):
     with database() as db:
         return [dict(row) for row in db.execute('SELECT ph.*,p.name,u.login FROM price_history ph JOIN packaging p ON p.id=ph.packaging_id JOIN users u ON u.id=ph.author ORDER BY ph.id DESC')]
 
@@ -1377,7 +1443,7 @@ class InvoiceBatch(BaseModel):
 
 
 @app.post('/api/prices/invoices',status_code=201)
-def invoice_prices(data: InvoiceBatch,user=Depends(admin)):
+def invoice_prices(data: InvoiceBatch,user=Depends(require('prices'))):
     ids = [item.packaging_id for item in data.items]
     if len(set(ids)) != len(ids):
         raise HTTPException(422,'Упаковка повторяется в счёте')
@@ -1403,7 +1469,7 @@ def invoice_prices(data: InvoiceBatch,user=Depends(admin)):
 
 
 @app.post('/api/prices/invoice',status_code=201)
-def invoice_price(data: InvoicePrice,user=Depends(admin)):
+def invoice_price(data: InvoicePrice,user=Depends(require('prices'))):
     with database() as db:
         db.execute('BEGIN IMMEDIATE')
         package=db.execute("SELECT * FROM packaging WHERE id=? AND status='active'",(data.packaging_id,)).fetchone()
@@ -1417,14 +1483,86 @@ def invoice_price(data: InvoicePrice,user=Depends(admin)):
     return {'ok':True}
 
 
+class RoleInput(BaseModel):
+    name: str = Field(min_length=1,max_length=100)
+    permissions: list[str] = Field(default_factory=list)
+
+
+def checked_role_input(data):
+    name=data.name.strip()
+    if not name or name.casefold()=='администратор':
+        raise HTTPException(422,'Укажите другое название роли')
+    permissions=list(dict.fromkeys(data.permissions))
+    if set(permissions)-set(ROLE_PERMISSIONS):
+        raise HTTPException(422,'Неизвестное разрешение')
+    if 'view' not in permissions:
+        raise HTTPException(422,'Для работы приложения требуется основной просмотр')
+    for action,required in [('processing_edit','processing_view'),('prices','price_history'),('payments','finance'),('payments_delete','finance')]:
+        if action in permissions and required not in permissions:
+            raise HTTPException(422,f'Для разрешения «{ROLE_PERMISSIONS[action]}» необходимо «{ROLE_PERMISSIONS[required]}»')
+    return name,permissions
+
+
+@app.get('/api/roles')
+def list_roles(user=Depends(admin)):
+    with database() as db:
+        roles=[{**dict(row),'permissions':json.loads(row['permissions'])} for row in db.execute('SELECT * FROM access_roles ORDER BY name')]
+    return {'roles':roles,'permissions':ROLE_PERMISSIONS}
+
+
+@app.post('/api/roles',status_code=201)
+def create_role(data: RoleInput,user=Depends(admin)):
+    name,permissions=checked_role_input(data)
+    with database() as db:
+        try:
+            role_id=db.execute('INSERT INTO access_roles(name,permissions) VALUES(?,?)',(name,json.dumps(permissions))).lastrowid
+        except sqlite3.IntegrityError:
+            raise HTTPException(409,'Роль с таким названием уже существует')
+        audit(db,user['id'],'roles',role_id,'create',new={'name':name,'permissions':permissions})
+    return {'id':role_id}
+
+
+@app.put('/api/roles/{role_id}')
+def update_role(role_id:int,data: RoleInput,user=Depends(admin)):
+    name,permissions=checked_role_input(data)
+    with database() as db:
+        old=db.execute('SELECT * FROM access_roles WHERE id=?',(role_id,)).fetchone()
+        if not old:
+            raise HTTPException(404,'Роль не найдена')
+        try:
+            db.execute('UPDATE access_roles SET name=?,permissions=? WHERE id=?',(name,json.dumps(permissions),role_id))
+        except sqlite3.IntegrityError:
+            raise HTTPException(409,'Роль с таким названием уже существует')
+        db.execute('UPDATE users SET token_version=token_version+1 WHERE role=? AND access_role_id=?',('warehouse',role_id))
+        audit(db,user['id'],'roles',role_id,'update',old={'name':old['name'],'permissions':json.loads(old['permissions'])},new={'name':name,'permissions':permissions})
+    return {'ok':True}
+
+
 class UserInput(Credentials):
-    role: Literal['admin','warehouse']
+    role: str
+
+
+def resolve_user_role(db, value):
+    if value == 'admin':
+        return 'admin',None
+    if value == 'warehouse':
+        role=db.execute("SELECT id FROM access_roles WHERE system_key='warehouse'").fetchone()
+    elif re.fullmatch(r'role:[1-9][0-9]*',value):
+        role=db.execute('SELECT id FROM access_roles WHERE id=?',(int(value[5:]),)).fetchone()
+    else:
+        role=None
+    if not role:
+        raise HTTPException(422,'Выберите существующую роль')
+    return 'warehouse',role['id']
 
 
 @app.get('/api/users')
 def list_users(user=Depends(admin)):
     with database() as db:
-        return [dict(row) for row in db.execute('SELECT id,login,role FROM users WHERE active=1 ORDER BY login')]
+        return [dict(row) for row in db.execute('''SELECT u.id,u.login,u.role,u.access_role_id,
+          CASE WHEN u.role='admin' THEN 'Администратор' ELSE COALESCE(r.name,'Кладовщик') END AS role_name
+          FROM users u LEFT JOIN access_roles r ON r.id=COALESCE(u.access_role_id,
+            (SELECT id FROM access_roles WHERE system_key='warehouse')) WHERE u.active=1 ORDER BY u.login''')]
 
 
 @app.post('/api/users', status_code=201)
@@ -1432,8 +1570,9 @@ def create_user(data: UserInput, user=Depends(admin)):
     if data.role == 'admin' and len(data.password) < 12:
         raise HTTPException(422,'Пароль администратора должен содержать не менее 12 символов')
     with database() as db:
+        legacy_role,role_id=resolve_user_role(db,data.role)
         try:
-            cursor = db.execute('INSERT INTO users(login,password_hash,role) VALUES(?,?,?)',(data.login,passwords.hash(data.password),data.role))
+            cursor = db.execute('INSERT INTO users(login,password_hash,role,access_role_id) VALUES(?,?,?,?)',(data.login,passwords.hash(data.password),legacy_role,role_id))
         except sqlite3.IntegrityError:
             raise HTTPException(409,'Логин уже занят')
         audit(db,user['id'],'users',cursor.lastrowid,'create',new={'login':data.login,'role':data.role})
@@ -1441,7 +1580,7 @@ def create_user(data: UserInput, user=Depends(admin)):
 
 
 class UserUpdate(BaseModel):
-    role: Literal['admin','warehouse']
+    role: str
     password: str | None = Field(default=None,min_length=4,max_length=200)
 
 
@@ -1450,17 +1589,18 @@ def update_user(user_id: int, data: UserUpdate, user=Depends(admin)):
     if data.role == 'admin' and data.password is not None and len(data.password)<12:
         raise HTTPException(422,'Пароль администратора должен содержать не менее 12 символов')
     with database() as db:
+        legacy_role,role_id=resolve_user_role(db,data.role)
         old = db.execute('SELECT * FROM users WHERE id=? AND active=1',(user_id,)).fetchone()
         if not old:
             raise HTTPException(404,'Пользователь не найден')
-        if old['role'] != 'admin' and data.role == 'admin' and not data.password:
+        if old['role'] != 'admin' and legacy_role == 'admin' and not data.password:
             raise HTTPException(422,'Для назначения администратором задайте новый пароль')
-        if old['role']=='admin' and data.role!='admin' and db.execute("SELECT count(*) FROM users WHERE active=1 AND role='admin'").fetchone()[0] <= 1:
+        if old['role']=='admin' and legacy_role!='admin' and db.execute("SELECT count(*) FROM users WHERE active=1 AND role='admin'").fetchone()[0] <= 1:
             raise HTTPException(409,'Нельзя изменить роль последнего администратора')
         password_hash = passwords.hash(data.password) if data.password else old['password_hash']
-        changed = bool(data.password) or old['role'] != data.role
-        db.execute('UPDATE users SET role=?,password_hash=?,token_version=token_version+? WHERE id=?',
-                   (data.role,password_hash,int(changed),user_id))
+        changed = bool(data.password) or old['role'] != legacy_role or old['access_role_id'] != role_id
+        db.execute('UPDATE users SET role=?,access_role_id=?,password_hash=?,token_version=token_version+? WHERE id=?',
+                   (legacy_role,role_id,password_hash,int(changed),user_id))
         audit(db,user['id'],'users',user_id,'update',old={'login':old['login'],'role':old['role']},new={'role':data.role,'password_changed':bool(data.password)})
     return {'ok':True}
 
@@ -1492,7 +1632,7 @@ class SettingsInput(BaseModel):
 
 
 @app.get('/api/delivery-options')
-def delivery_options(user=Depends(current_user)):
+def delivery_options(user=Depends(require('delivery'))):
     with database() as db:
         value=db.execute("SELECT value FROM settings WHERE key='delivery_tolerance'").fetchone()
     return {'delivery_tolerance':value['value'] if value else '5'}

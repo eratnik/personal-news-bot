@@ -1036,11 +1036,10 @@ def stock_table(row, form):
     for label, amount_stock, norm in zip(("Минск", "Гомель", "Могилёв"),
                                          row["stock_regions"], row["stock_norms"]):
         diff = amount_stock - norm if amount_stock is not None and norm is not None else None
-        cells.append(f'<td>{esc(amount_stock if amount_stock is not None else "—")}</td>'
+        cells.append(f'<tr><th scope="row">{esc(label)}</th>'
+                     f'<td>{esc(amount_stock if amount_stock is not None else "—")}</td>'
                      f'<td>{esc(norm if norm is not None else "—")}</td>'
-                     f'<td>{f"{diff:+d}" if diff is not None else "—"}</td>')
-    header = "".join(f'<th colspan="3">{region}</th>' for region in ("Минск", "Гомель", "Могилёв"))
-    subheaders = "<th>Остаток</th><th>Норматив</th><th>Отклонение</th>" * 3
+                     f'<td>{f"{diff:+d}" if diff is not None else "—"}</td></tr>')
     fields = "".join(f'<label>{region}<input name="{key}" type="number" min="0" step="1" '
                      f'value="{norm if norm is not None else ""}"></label>'
                      for key, region, norm in zip(("minsk", "gomel", "mogilev"),
@@ -1055,8 +1054,9 @@ def stock_table(row, form):
     article = f'Артикул 1С · {esc(row["stock_article"])}' if row["stock_article"] else "Артикул 1С не сопоставлен"
     return (f'<h3>Остатки и нормативы</h3><p class="sub">Загрузка 1С · {stamp}</p>'
             f'<p class="sub">{article}. Незаполненный норматив не участвует в общем отклонении.</p>'
-            f'<div class="table"><table><thead><tr>{header}</tr><tr>{subheaders}</tr></thead>'
-            f'<tbody><tr>{"".join(cells)}</tr></tbody></table></div>{edit}{binding}')
+            '<div class="table"><table><thead><tr><th>Город</th><th>Остаток</th>'
+            '<th>Норматив</th><th>Отклонение</th></tr></thead>'
+            f'<tbody>{"".join(cells)}</tbody></table></div>{edit}{binding}')
 
 
 def model_chooser(selected, models, term, checked, form):

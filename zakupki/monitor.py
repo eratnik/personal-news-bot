@@ -1,6 +1,7 @@
 import csv
 import hashlib
 import hmac
+import imaplib
 import html
 import io
 import ipaddress
@@ -23,11 +24,13 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from email.message import EmailMessage
 from email.parser import BytesParser
 from email.policy import default as email_policy
+from email.utils import parseaddr
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
+from stock_import import parse_stock_workbook
 
 LIMIT = 32 * 1024 * 1024
 DATA = Path(os.getenv("DATA_DIR", "/data"))
@@ -36,7 +39,8 @@ EDITOR_PORT = 8100
 EDITOR_SESSION = "__Host-purchase_session"
 EDITOR_LOGIN = "__Host-purchase_login"
 EDITOR_SESSION_SECONDS = 7 * 86400
-EDITOR_ACTIONS = frozenset({"add", "watch", "remove", "model_bind", "model_clear", "model_missing"})
+EDITOR_ACTIONS = frozenset({"add", "watch", "remove", "model_bind", "model_clear", "model_missing",
+                            "stock_bind", "stock_unbind", "stock_norms"})
 IMPORT_LIMIT = 5 * 1024 * 1024
 XLSX_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 LOCK = threading.Lock()
@@ -87,6 +91,20 @@ def initialize():
             ) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS offers_item ON offers(item, snapshot);
             CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value INTEGER);
+            CREATE TABLE IF NOT EXISTS stock_articles (
+                article TEXT PRIMARY KEY, name TEXT NOT NULL, minsk INTEGER NOT NULL,
+                gomel INTEGER NOT NULL, mogilev INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS stock_bindings (
+                article TEXT PRIMARY KEY, item TEXT NOT NULL UNIQUE
+            );
+            CREATE TABLE IF NOT EXISTS stock_norms (
+                item TEXT PRIMARY KEY, minsk INTEGER, gomel INTEGER, mogilev INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS stock_goal_alerts (
+                chat TEXT NOT NULL, item TEXT NOT NULL, target_type TEXT NOT NULL, target INTEGER NOT NULL,
+                PRIMARY KEY(chat,item)
+            );
             CREATE TABLE IF NOT EXISTS editor_sessions (
                 id_hash TEXT PRIMARY KEY, expires INTEGER NOT NULL, csrf TEXT NOT NULL, account_tag BLOB NOT NULL
             );
@@ -387,6 +405,15 @@ def results(db):
         for offer in db.execute("SELECT title,shop,price FROM visible_market WHERE price IS NOT NULL ORDER BY shop"):
             if offer["price"] == prices[offer["title"]]:
                 cheapest_shops.setdefault(offer["title"], []).append(offer["shop"])
+    stock = {row["item"]: dict(row) for row in db.execute("""
+        SELECT b.item, b.article, coalesce(a.minsk,0) AS minsk, coalesce(a.gomel,0) AS gomel,
+               coalesce(a.mogilev,0) AS mogilev, n.minsk AS norm_minsk,
+               n.gomel AS norm_gomel, n.mogilev AS norm_mogilev
+        FROM stock_bindings b LEFT JOIN stock_articles a ON a.article=b.article
+        LEFT JOIN stock_norms n ON n.item=b.item
+    """)}
+    norms = {row["item"]: dict(row) for row in db.execute("SELECT * FROM stock_norms")}
+    stock_checked = state(db, "stock_checked")
     results = []
     for row in rows:
         entry = dict(row)
@@ -394,6 +421,20 @@ def results(db):
         entry["market_title"] = title
         entry["market"] = prices.get(title) if fresh else None
         entry["market_shops"] = cheapest_shops.get(title, [])
+        region = stock.get(row["item"])
+        norm = norms.get(row["item"], {})
+        entry["stock_article"] = region["article"] if region else None
+        entry["stock_regions"] = ([region["minsk"], region["gomel"], region["mogilev"]]
+                                  if region and stock_checked else [None, None, None])
+        entry["stock_norms"] = [norm.get("minsk"), norm.get("gomel"), norm.get("mogilev")]
+        entry["stock_total"] = (sum(entry["stock_regions"])
+                                if all(value is not None for value in entry["stock_regions"]) else None)
+        entry["stock_norm_total"] = (sum(entry["stock_norms"])
+                                     if all(value is not None for value in entry["stock_norms"]) else None)
+        entry["stock_deviation"] = (entry["stock_total"] - entry["stock_norm_total"]
+                                    if entry["stock_total"] is not None and entry["stock_norm_total"] is not None
+                                    else None)
+        entry["stock_checked"] = stock_checked
         results.append(entry)
     return results
 
@@ -659,27 +700,32 @@ def send_goal_alerts():
             return
         rows = results(db)
         sent = {(row["chat"], row["item"]): (row["target_type"], row["target"]) for row in db.execute(
-            "SELECT chat,item,target_type,target FROM goal_alerts")}
+            "SELECT chat,item,target_type,target FROM stock_goal_alerts")}
     failures = []
     for row in rows:
         item = row["item"]
         target_type, target = row["target_type"], row["target"]
-        if target is not None and (row["buy"] is None or (target_type != "buy" and row["market"] is None)):
+        if target is not None and (row["buy"] is None or (target_type != "buy" and row["market"] is None)
+                                   or row["stock_deviation"] is None):
             continue
         reason, priority = decision(row)
+        if priority == 1 and (row["stock_deviation"] is None or row["stock_deviation"] >= 0):
+            priority = 0
         link = urllib.parse.urlunsplit(app._replace(query=urllib.parse.urlencode({"item": item})))
         currency = OPTIONS.get("currency", "BYN")
         lines = [reason, f'{row["name"]} · ID {item}', f'Цель · {target_label(row)}',
                  f'Закупка {amount(row["buy"])} {currency} · {row["buy_supplier"]}']
         if row["note"]:
             lines.append(f'Комментарий · {row["note"]}')
+        if row["stock_deviation"] is not None:
+            lines.append(f'Отклонение от нормы: {row["stock_deviation"]:+d} шт.')
         lines.append(link)
         for chat, topic in destinations:
             destination_key = f"{chat}:{topic}" if topic is not None else chat
             if priority != 1:
                 if (destination_key, item) in sent:
                     with database() as db:
-                        db.execute("DELETE FROM goal_alerts WHERE chat=? AND item=?", (destination_key, item))
+                        db.execute("DELETE FROM stock_goal_alerts WHERE chat=? AND item=?", (destination_key, item))
                 continue
             if sent.get((destination_key, item)) == (target_type, target):
                 continue
@@ -690,7 +736,7 @@ def send_goal_alerts():
                 failures.append(f"Группа {chat}, тема {topic or 'общая'}: {detail}")
                 continue
             with database() as db:
-                db.execute("REPLACE INTO goal_alerts VALUES(?,?,?,?)",
+                db.execute("REPLACE INTO stock_goal_alerts VALUES(?,?,?,?)",
                            (destination_key, item, target_type, target))
     if failures:
         raise TelegramDeliveryError("; ".join(dict.fromkeys(failures)))
@@ -746,6 +792,7 @@ def worker():
     global LAST_ERROR
     last_attempt = 0
     last_alert_failure = 0
+    last_stock_mail_attempt = 0
     while True:
         try:
             with LOCK:
@@ -759,6 +806,13 @@ def worker():
                         and now - min(checked) >= int(OPTIONS.get("poll_hours", 6)) * 3600):
                     last_attempt = now
                     LAST_ERROR = sync()
+                if now - last_stock_mail_attempt >= 300:
+                    last_stock_mail_attempt = now
+                    try:
+                        poll_stock_mail()
+                    except Exception as exc:
+                        detail = str(exc) if isinstance(exc, FormError) else type(exc).__name__
+                        print(f"Остатки 1С · ошибка почты: {detail}", flush=True)
                 if time.time() - last_alert_failure >= 300:
                     try:
                         send_goal_alerts()
@@ -872,6 +926,137 @@ def import_xlsx(raw):
             category=coalesce(nullif(excluded.category,''),watch_metadata.category)""",
             ((item, brand, category) for item, (_, brand, category) in products.items() if brand or category))
     return inserted, len(products) - inserted, invalid, duplicates
+
+
+def import_stock(raw, received=None):
+    try:
+        products = parse_stock_workbook(raw)
+    except ValueError as exc:
+        raise FormError(str(exc)) from None
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if received is not None and received <= state(db, "stock_checked"):
+            return None
+        db.execute("DELETE FROM stock_articles")
+        db.executemany("INSERT INTO stock_articles VALUES(?,?,?,?,?)", (
+            (article, product["name"], product["regions"].get("Минск", 0),
+             product["regions"].get("Гомель", 0), product["regions"].get("Могилёв", 0))
+            for article, product in products.items()))
+        existing_articles = {row["article"] for row in db.execute("SELECT article FROM stock_bindings")}
+        existing_items = {row["item"] for row in db.execute("SELECT item FROM stock_bindings")}
+        watched = results(db)
+        candidates = {}
+        for article in products:
+            key = model_key(article)
+            compact = key.replace(" ", "")
+            if (article in existing_articles or len(compact) < 5
+                    or not any(c.isdigit() for c in compact)
+                    or not any(c.isalpha() for c in compact)):
+                continue
+            matches = [row["item"] for row in watched
+                       if row["item"] not in existing_items
+                       and re.search(r"(?<!\w)" + re.escape(key) + r"$", model_key(row["name"]))]
+            if len(matches) == 1:
+                candidates[article] = matches[0]
+        for article, item in candidates.items():
+            if list(candidates.values()).count(item) == 1:
+                db.execute("INSERT INTO stock_bindings VALUES (?,?)", (article, item))
+        db.execute("REPLACE INTO state VALUES('stock_checked',?)", (int(time.time()),))
+    return len(products)
+
+
+def poll_stock_mail():
+    host = OPTIONS.get("stock_imap_host", "").strip()
+    username = OPTIONS.get("stock_imap_user", "").strip()
+    password = OPTIONS.get("stock_imap_password", "")
+    sender = OPTIONS.get("stock_mail_sender", "").strip().casefold()
+    subject = OPTIONS.get("stock_mail_subject", "").strip().casefold()
+    if not all((host, username, password, sender, subject)):
+        return
+    with database() as db:
+        latest = state(db, "stock_checked")
+    client = imaplib.IMAP4_SSL(host, int(OPTIONS.get("stock_imap_port", 993)),
+                               ssl_context=ssl.create_default_context(), timeout=20)
+    try:
+        client.login(username, password)
+        status, _ = client.select("INBOX", readonly=True)
+        if status != "OK":
+            raise ValueError("Не удалось открыть входящие письма")
+        status, data = client.uid("search", None, "ALL")
+        if status != "OK":
+            raise ValueError("Не удалось получить список писем")
+        for uid in reversed(data[0].split()[-100:]):
+            status, details = client.uid("fetch", uid, "(INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)])")
+            if status != "OK":
+                raise ValueError("Не удалось получить заголовок письма")
+            record = next((part for part in details if isinstance(part, tuple)), None)
+            if not record:
+                raise ValueError("Не удалось получить дату письма")
+            timestamp = imaplib.Internaldate2tuple(record[0])
+            if timestamp is None:
+                raise ValueError("Не удалось проверить дату письма")
+            received = int(time.mktime(timestamp))
+            if received > int(time.time()):
+                raise ValueError("Дата получения письма находится в будущем")
+            if received <= latest:
+                continue
+            header = BytesParser(policy=email_policy).parsebytes(record[1])
+            if parseaddr(str(header.get("From", "")))[1].casefold() != sender:
+                continue
+            if subject not in str(header.get("Subject", "")).casefold():
+                continue
+            size_match = re.search(rb"RFC822\.SIZE\s+(\d+)", record[0])
+            if not size_match or int(size_match.group(1)) > 12 * 1024 * 1024:
+                raise ValueError("Письмо с отчётом слишком большое")
+            status, body = client.uid("fetch", uid, "(BODY.PEEK[])")
+            if status != "OK":
+                raise ValueError("Не удалось получить письмо")
+            content = next((part[1] for part in body if isinstance(part, tuple)), None)
+            if content is None:
+                raise ValueError("Письмо не содержит данных")
+            message = BytesParser(policy=email_policy).parsebytes(content)
+            attachments = [part for part in message.walk()
+                           if (part.get_filename() or "").lower().endswith(".xlsx")]
+            if len(attachments) != 1:
+                raise ValueError("Письмо должно содержать один файл XLSX")
+            raw = attachments[0].get_payload(decode=True)
+            if not raw or len(raw) > IMPORT_LIMIT:
+                raise ValueError("Некорректный размер вложения")
+            import_stock(raw, received=received)
+            return
+    finally:
+        try:
+            client.logout()
+        except (OSError, imaplib.IMAP4.error):
+            pass
+
+
+def stock_table(row, form):
+    cells = []
+    for label, amount_stock, norm in zip(("Минск", "Гомель", "Могилёв"),
+                                         row["stock_regions"], row["stock_norms"]):
+        diff = amount_stock - norm if amount_stock is not None and norm is not None else None
+        cells.append(f'<td>{esc(amount_stock if amount_stock is not None else "—")}</td>'
+                     f'<td>{esc(norm if norm is not None else "—")}</td>'
+                     f'<td>{f"{diff:+d}" if diff is not None else "—"}</td>')
+    header = "".join(f'<th colspan="3">{region}</th>' for region in ("Минск", "Гомель", "Могилёв"))
+    subheaders = "<th>Остаток</th><th>Норматив</th><th>Отклонение</th>" * 3
+    fields = "".join(f'<label>{region}<input name="{key}" type="number" min="0" step="1" '
+                     f'value="{norm if norm is not None else ""}"></label>'
+                     for key, region, norm in zip(("minsk", "gomel", "mogilev"),
+                                                  ("Минск", "Гомель", "Могилёв"), row["stock_norms"]))
+    edit = form("stock_norms", f'<input type="hidden" name="item" value="{esc(row["item"])}">'
+                f'{fields}<button>Сохранить нормативы</button>', "fields")
+    binding = (form("stock_unbind", f'<input type="hidden" name="item" value="{esc(row["item"])}">'
+                    '<button class="quiet">Снять сопоставление</button>') if row["stock_article"] else
+               '<p><a href="?stocks=1">Сопоставить артикул 1С</a></p>')
+    stamp = (datetime.fromtimestamp(row["stock_checked"] + 3 * 3600, timezone.utc).strftime("%d.%m.%Y %H:%M")
+             if row["stock_checked"] else "файл ещё не загружен")
+    article = f'Артикул 1С · {esc(row["stock_article"])}' if row["stock_article"] else "Артикул 1С не сопоставлен"
+    return (f'<h3>Остатки и нормативы</h3><p class="sub">Загрузка 1С · {stamp}</p>'
+            f'<p class="sub">{article}. Незаполненный норматив не участвует в общем отклонении.</p>'
+            f'<div class="table"><table><thead><tr>{header}</tr><tr>{subheaders}</tr></thead>'
+            f'<tbody><tr>{"".join(cells)}</tr></tbody></table></div>{edit}{binding}')
 
 
 def model_chooser(selected, models, term, checked, form):
@@ -996,7 +1181,8 @@ def watch_view(rows, query):
 def watch_workbook(rows):
     headers = ("ID", "Товар", "Бренд", "Категория", "Закупка", "Поставщик",
                "Наличие", "Мин. за 90 дней", "Конкуренты", "Магазины",
-               "Разница с конкурентом", "Цель", "Сигнал", "Комментарий")
+               "Разница с конкурентом", "Цель", "Сигнал", "Комментарий",
+               "Остаток", "Норматив", "Отклонение")
 
     def price(value):
         return None if value is None else Decimal(value) / 100
@@ -1008,20 +1194,21 @@ def watch_workbook(rows):
         return (row["item"], row["name"], row["brand"], row["category"], price(buy),
                 row["buy_supplier"], stock, price(row["low_90"]), price(row["market"]),
                 ", ".join(row["market_shops"]), competitor_gap(row), target_label(row),
-                decision(row)[0], row["note"])
+                decision(row)[0], row["note"], row["stock_total"], row["stock_norm_total"],
+                row["stock_deviation"])
 
     sheet = ET.Element("worksheet", xmlns=XLSX_NS[1:-1])
     columns = ET.SubElement(sheet, "cols")
-    for index, width in enumerate((16, 36, 20, 24, 14, 24, 27, 16, 15, 26, 32, 24, 38, 40), 1):
+    for index, width in enumerate((16, 36, 20, 24, 14, 24, 27, 16, 15, 26, 32, 24, 38, 40, 14, 14, 16), 1):
         ET.SubElement(columns, "col", min=str(index), max=str(index), width=str(width), customWidth="1")
     data = ET.SubElement(sheet, "sheetData")
     for index, record in enumerate([headers, *(values(row) for row in rows)], 1):
         line = ET.SubElement(data, "row", r=str(index))
-        for column, value in zip("ABCDEFGHIJKLMN", record):
+        for column, value in zip("ABCDEFGHIJKLMNOPQ", record):
             if value is None:
                 continue
             cell = ET.SubElement(line, "c", r=f"{column}{index}")
-            if isinstance(value, Decimal):
+            if isinstance(value, (Decimal, int)):
                 ET.SubElement(cell, "v").text = str(value)
             else:
                 cell.set("t", "inlineStr")
@@ -1130,7 +1317,9 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     item = query.get("item", [""])[0][:120]
     choosing = query.get("choose") == ["1"]
     managing_shops = not editor and not item and query.get("shops") == ["1"]
-    adding_product = not (item or managing_shops) and (
+    managing_stock = not item and query.get("stocks") == ["1"]
+    stock_search = query.get("stock_q", [""])[0].strip()[:120]
+    adding_product = not (item or managing_shops or managing_stock) and (
         query.get("add") == ["1"] or "q" in query or addition is not None
         or "import_result" in query or "add_error" in query
     )
@@ -1140,6 +1329,9 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         market_checked = state(db, "market_checked")
         latest = db.execute("SELECT max(id) FROM snapshots").fetchone()[0]
         rows = results(db)
+        unmatched = db.execute("""SELECT a.article,a.name FROM stock_articles a
+            LEFT JOIN stock_bindings b ON b.article=a.article
+            WHERE b.article IS NULL ORDER BY a.name COLLATE NOCASE""").fetchall() if managing_stock else []
         selected = next((row for row in rows if row["item"] == item), None)
         market_models = db.execute("SELECT title, price FROM market_models ORDER BY title").fetchall() if selected and choosing else []
         market_rows = db.execute("""SELECT datetime(observed,'unixepoch','+3 hours') AS stamp,
@@ -1187,7 +1379,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
             add_feedback = (f'<p class="add-feedback" role="status"><strong>{label}.</strong> '
                             f'<a href="{esc(link)}">{esc(added["name"])} · ID {esc(added_item)}</a></p>')
     cards = []
-    on_dashboard = not (item or managing_shops or adding_product)
+    on_dashboard = not (item or managing_shops or adding_product or managing_stock)
     visible_rows, watch_filters = watch_view(rows, query) if on_dashboard else ([], {})
     controls = watch_controls(rows, watch_filters) if rows and watch_filters else ""
     for row in visible_rows:
@@ -1201,6 +1393,9 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         cards.append(f'<tr><td><a href="{esc(detail)}#product-details">{esc(row["name"])}</a>'
                      f'{subtitle}</td>'
                      f'<td>{buy}</td><td>{low}</td><td>{market}</td>'
+                     f'<td>{esc(row["stock_total"] if row["stock_total"] is not None else "Нет сопоставления" if row["stock_checked"] and not row["stock_article"] else "Нет данных")}</td>'
+                     f'<td>{esc(row["stock_norm_total"] if row["stock_norm_total"] is not None else "Не заполнен")}</td>'
+                     f'<td>{f"{row["stock_deviation"]:+d}" if row["stock_deviation"] is not None else "—"}</td>'
                      f'<td>{target}</td><td>{status}</td><td class="note">{note}</td><td>{action}</td></tr>')
     roles = {"unassigned": "Автоматически", "supplier": "Поставщик", "ignored": "Не учитывать"}
     source_forms = []
@@ -1271,7 +1466,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         heading = selected["name"] if selected else (known["name"] if known else f"Товар {item}")
         summary = product_summary(selected) if selected else ""
         history = (f'<section id="product-details"><h2>{esc(heading)}</h2><p class="sub">ID {esc(item)}</p>'
-                   f'{summary}{edit}{chart}{purchase_history_view(details)}</section>')
+                   f'{summary}{edit}{stock_table(selected, render_form) if selected else ""}{chart}{purchase_history_view(details)}</section>')
         if market_rows:
             prices = "".join(f'<tr><td>{esc(row["stamp"])}</td><td>{esc(row["shop"])}</td>'
                              f'<td>{amount(row["price"])}</td></tr>' for row in market_rows)
@@ -1301,7 +1496,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     form_problem = f'<p class="error" role="alert">{esc(add_error)}</p>' if add_error else ""
     table = (f'<div class="table watch-scroll" role="region" aria-label="Список наблюдения" tabindex="0">'
              f'<table class="watch-table"><thead><tr><th>Товар</th><th>Закупка</th>'
-             f'<th>Мин. за 90 дней</th><th>Конкуренты</th><th>Цель</th>'
+             f'<th>Мин. за 90 дней</th><th>Конкуренты</th><th>Остаток</th><th>Норматив</th><th>Отклонение</th><th>Цель</th>'
              f'<th>Сигнал</th><th>Комментарий</th><th aria-label="Действия"></th></tr></thead><tbody>{"".join(cards)}</tbody></table></div>'
              if cards else ('<p>По выбранным фильтрам ничего не найдено.</p>' if rows else
                             '<p>Добавьте первый товар по ID из выгрузки.</p>'))
@@ -1331,12 +1526,54 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     <button class="quiet">Найти</button></form>
     {"<ul class='matches'>" + "".join(search_results) + "</ul>" if search_results else ("<p>Совпадений нет</p>" if search else "")}
     {upload}</section>"""
+    stock_page = ""
+    if managing_stock:
+        upload_stock = render_form("import_stock",
+            '<label>Полный отчёт 1С (.xlsx)<input type="file" name="workbook" accept=".xlsx" required></label>'
+            '<button>Загрузить остатки</button>', "fields", multipart=True)
+        options = '<option value="">Выберите товар</option>' + "".join(
+            f'<option value="{esc(row["item"])}">{esc(row["name"])} · ID {esc(row["item"])}</option>'
+            for row in rows)
+        displayed = [entry for entry in unmatched if stock_search.casefold() in
+                     (entry["article"] + " " + entry["name"]).casefold()]
+        page_input = query.get("stock_page", ["1"])[0]
+        page_number = int(page_input) if page_input.isascii() and page_input.isdigit() and len(page_input) <= 6 else 1
+        page_count = max(1, (len(displayed) + 39) // 40)
+        page_number = min(max(1, page_number), page_count)
+        entries = displayed[(page_number - 1) * 40:page_number * 40]
+        forms = "".join(render_form("stock_bind",
+            f'<input type="hidden" name="article" value="{esc(entry["article"])}">'
+            f'<input type="hidden" name="stock_q" value="{esc(stock_search)}">'
+            f'<input type="hidden" name="stock_page" value="{page_number}">'
+            f'<label>{esc(entry["article"])} · {esc(entry["name"])}'
+            f'<select name="item" required>{options}</select></label><button>Сопоставить</button>', "source")
+            for entry in entries)
+        search_stock = (f'<form method="get" class="search"><input type="hidden" name="stocks" value="1">'
+                        f'<label>Поиск артикула<input name="stock_q" value="{esc(stock_search)}"></label>'
+                        '<button>Найти</button></form>')
+        pagination = []
+        for number, label in ((page_number - 1, "← Назад"), (page_number + 1, "Далее →")):
+            if 1 <= number <= page_count:
+                url = "?" + urllib.parse.urlencode({"stocks": "1", "stock_q": stock_search, "stock_page": number})
+                pagination.append(f'<a href="{esc(url)}">{label}</a>')
+        pages = f'<p>Страница {page_number} из {page_count} · {" · ".join(pagination)}</p>'
+        imported = query.get("stock_imported", [""])[0]
+        feedback = (f'<p class="add-feedback" role="status">Загружено артикулов: {esc(imported)}.</p>'
+                    if imported.isdigit() else "")
+        stock_page = (f'<section><h2>Остатки 1С</h2>{feedback}'
+                      '<p>Загрузите полный отчёт. Для сопоставленных товаров, отсутствующих в нём, остаток считается нулевым.</p>'
+                      f'{upload_stock}'
+                      f'<h3>Несопоставленные артикулы · {len(displayed)} из {len(unmatched)}</h3>'
+                      '<p>Выберите товар из списка наблюдения. При необходимости сначала '
+                      '<a href="?add=1">добавьте товар</a>.</p>'
+                      f'{search_stock}{pages}{forms}{pages}</section>')
     navigation = "" if on_dashboard else '<p><a href="?#watchlist">← К списку наблюдения</a></p>'
     if choosing and selected:
         card_url = esc("?" + urllib.parse.urlencode({"item": item}) + "#product-details")
         navigation = f'<p><a href="{card_url}">← К карточке товара</a></p>'
     shops_link = '<br><a href="?shops=1">Настроить магазины</a>' if on_dashboard and not editor else ""
-    add_link = '<a class="primary-link" href="?add=1">Добавить товар</a>' if on_dashboard else ""
+    add_link = ('<a class="primary-link" href="?add=1">Добавить товар</a>'
+                '<a class="quiet primary-link" href="?stocks=1">Остатки 1С</a>') if on_dashboard else ""
     content = dashboard
     if item:
         content = chooser or history
@@ -1344,6 +1581,8 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         content = shop_settings
     elif adding_product:
         content = add_page
+    elif managing_stock:
+        content = stock_page
     return f"""<!doctype html><html lang="ru"><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <title>Монитор закупок</title><style>
@@ -1376,19 +1615,12 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     .add-feedback{{padding:10px 12px;background:#e1f2e9;border-radius:8px}}
     .signal{{display:inline-block;padding:4px 8px;border-radius:6px;background:#e1f2e9;color:#164e38}}
     .signal-2{{background:#fff0cf;color:#704600}} .signal-3{{background:#e8eff9;color:#234566}}
-    .watch-table{{min-width:800px;table-layout:fixed;font-variant-numeric:tabular-nums}}
+    .watch-table{{min-width:1300px;table-layout:auto;font-variant-numeric:tabular-nums}}
     .watch-scroll{{max-height:70vh;max-height:70dvh}}
     .watch-table thead th{{position:sticky;top:0;z-index:1;background:#f7faf9;
       box-shadow:inset 0 -1px #dce6e3}}
     .watch-table th,.watch-table td{{padding:10px 8px;white-space:normal;overflow-wrap:anywhere;vertical-align:middle}}
-    .watch-table th:nth-child(1){{width:20%}}
-    .watch-table th:nth-child(2){{width:11%}}
-    .watch-table th:nth-child(3){{width:10%}}
-    .watch-table th:nth-child(4){{width:14%}}
-    .watch-table th:nth-child(5){{width:8%}}
-    .watch-table th:nth-child(6){{width:14%}}
-    .watch-table th:nth-child(7){{width:15%}}
-    .watch-table th:nth-child(8){{width:8%}}
+    .watch-table th:first-child{{min-width:185px}}
     .watch-table tr:hover td{{background:#f7faf9}}
     .watch-table td.note{{white-space:pre-wrap}}
     .watch-table td:last-child button{{padding:5px 6px;font-size:14px}}
@@ -1530,12 +1762,21 @@ class Handler(BaseHTTPRequestHandler):
                              "model_q": [data.get("model_q", "")]})
             elif action == "market_shop":
                 self.render({"shops": ["1"]})
+            elif action == "stock_bind":
+                self.render({"stocks": ["1"], "stock_q": [data.get("stock_q", "")],
+                             "stock_page": [data.get("stock_page", "1")]})
+            elif action in {"stock_norms", "stock_unbind"}:
+                self.render({"item": [data["item"].strip()]})
             else:
                 self.render({})
         except FormError as exc:
             query = {}
             if data.get("action") == "market_shop":
                 query["shops"] = ["1"]
+            if data.get("action") == "stock_bind":
+                query["stocks"] = ["1"]
+                query["stock_q"] = [data.get("stock_q", "")]
+                query["stock_page"] = [data.get("stock_page", "1")]
             if data.get("action") == "add":
                 query["add_error"] = ["1"]
             if data.get("q"):
@@ -1543,7 +1784,7 @@ class Handler(BaseHTTPRequestHandler):
             elif data.get("action") == "add":
                 query["add_id"] = [data.get("item", "")]
                 query["add_name"] = [data.get("name", "")]
-            elif data.get("item"):
+            elif data.get("item") and data.get("action") != "stock_bind":
                 query["item"] = [data["item"]]
                 if data.get("action") in {"model_bind", "model_clear", "model_missing"}:
                     query["choose"] = ["1"]
@@ -1570,7 +1811,8 @@ class Handler(BaseHTTPRequestHandler):
             if not secrets.compare_digest(payload.get("token") or b"", self.csrf_token.encode("ascii")):
                 self.send_error(403)
                 return
-            if payload.get("action") != b"import_xlsx":
+            action = payload.get("action")
+            if action not in (b"import_xlsx", b"import_stock"):
                 self.send_error(400)
                 return
             entry = fields.get("workbook")
@@ -1579,10 +1821,15 @@ class Handler(BaseHTTPRequestHandler):
                 raise FormError("Выберите выгрузку ShopManager в формате .xlsx.")
             if len(raw) > IMPORT_LIMIT:
                 raise FormError("Размер файла Excel должен быть не больше 5 МБ.")
-            counts = import_xlsx(raw)
-            self.render({"import_result": counts})
+            if action == b"import_stock":
+                count = import_stock(raw)
+                self.render({"stocks": ["1"], "stock_imported": [str(count)]})
+            else:
+                counts = import_xlsx(raw)
+                self.render({"import_result": counts})
         except FormError as exc:
-            self.render({"add_error": ["1"]}, str(exc), 400)
+            self.render({"stocks": ["1"]} if locals().get("action") == b"import_stock"
+                        else {"add_error": ["1"]}, str(exc), 400)
 
     def change(self, data, action):
         if action == "settings":
@@ -1607,9 +1854,32 @@ class Handler(BaseHTTPRequestHandler):
             item = data.get("item", "").strip()
             if not 0 < len(item) <= 120:
                 raise FormError("Введите ID товара длиной до 120 символов.")
-            if action == "remove":
+            if action == "stock_bind":
+                article = data.get("article", "")
+                if not db.execute("SELECT 1 FROM stock_articles WHERE article=?", (article,)).fetchone():
+                    raise FormError("Артикул отсутствует в текущем отчёте.")
+                if not db.execute("SELECT 1 FROM watch WHERE item=?", (item,)).fetchone():
+                    raise FormError("Выберите товар из списка наблюдения.")
+                if db.execute("SELECT 1 FROM stock_bindings WHERE item=? AND article<>?", (item, article)).fetchone():
+                    raise FormError("У товара уже есть сопоставленный артикул. Сначала снимите его в карточке.")
+                db.execute("INSERT OR REPLACE INTO stock_bindings VALUES (?,?)", (article, item))
+            elif action == "stock_unbind":
+                db.execute("DELETE FROM stock_bindings WHERE item=?", (item,))
+            elif action == "stock_norms":
+                if not db.execute("SELECT 1 FROM watch WHERE item=?", (item,)).fetchone():
+                    raise FormError("Товар не найден.")
+                values = [data.get(key, "").strip() for key in ("minsk", "gomel", "mogilev")]
+                if any(value and (not value.isascii() or not value.isdigit() or int(value) > 100000000)
+                       for value in values):
+                    raise FormError("Нормативы должны быть целыми неотрицательными числами.")
+                db.execute("REPLACE INTO stock_norms VALUES (?,?,?,?)",
+                           (item, *(int(value) if value else None for value in values)))
+            elif action == "remove":
                 db.execute("DELETE FROM watch WHERE item=?", (item,))
                 db.execute("DELETE FROM goal_alerts WHERE item=?", (item,))
+                db.execute("DELETE FROM stock_goal_alerts WHERE item=?", (item,))
+                db.execute("DELETE FROM stock_norms WHERE item=?", (item,))
+                db.execute("DELETE FROM stock_bindings WHERE item=?", (item,))
                 db.execute("DELETE FROM market_links WHERE item=?", (item,))
                 db.execute("DELETE FROM market_missing WHERE item=?", (item,))
                 db.execute("DELETE FROM watch_notes WHERE item=?", (item,))

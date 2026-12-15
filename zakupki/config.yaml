@@ -1,5 +1,5 @@
 name: Монитор закупок
-version: "0.1.32"
+version: "0.1.33"
 slug: zakupki
 description: История цен и сводки по закупкам
 arch:
@@ -45,6 +45,12 @@ schema:
     - chat: str
       topic_id: int(1,)?
   goal_app_url: str?
+  stock_imap_host: str?
+  stock_imap_port: port?
+  stock_imap_user: str?
+  stock_imap_password: password?
+  stock_mail_sender: str?
+  stock_mail_subject: str?
   smtp_host: str?
   smtp_port: port?
   smtp_user: str?

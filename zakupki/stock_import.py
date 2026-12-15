@@ -1,0 +1,103 @@
+"""Read a complete 1C stock report and aggregate the agreed locations."""
+
+import io
+import re
+import xml.etree.ElementTree as ET
+from decimal import Decimal, InvalidOperation
+from zipfile import BadZipFile, ZipFile
+
+NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+LOCATIONS = {
+    'Маг "Гефест", Витебск, пр, Московский, 13': "Минск",
+    'Маг "Горизонт", Витебск, ул, Чкалова, 19/1': "Минск",
+    "Склад Минск 4, ул. Радиальная,40А/4": "Минск",
+    'Маг "Атлант-Гефест" Гомель, ул. Советская, 119': "Гомель",
+    'Маг "Атлант", Гомель, ул. Ильича, 87-4': "Гомель",
+    'Маг "Гефест" Гомель, ул. Интернациональная, 48': "Гомель",
+    "Склад Гомель, ул. Могилёвская, 1А/2": "Гомель",
+    'Маг "Гефест" Могилев1, пр Пушкинский, 30': "Могилёв",
+    "СК Могилев, ул. Залуцкого, 23/5": "Могилёв",
+}
+
+
+def parse_stock_workbook(raw):
+    """Return product names and regional excess, or reject an unsuitable report."""
+    def read_xml(archive, name):
+        if archive.getinfo(name).file_size > 24 * 1024 * 1024:
+            raise ValueError("Лист Excel слишком большой")
+        raw_xml = archive.read(name)
+        if b"<!DOCTYPE" in raw_xml.upper():
+            raise ValueError("Неподдерживаемый формат XML")
+        return ET.fromstring(raw_xml)
+
+    def string(node):
+        return "".join(part.text or "" for part in node.iter(NS + "t"))
+
+    try:
+        with ZipFile(io.BytesIO(raw)) as archive:
+            names = archive.namelist()
+            strings = ([string(node) for node in read_xml(archive, "xl/sharedStrings.xml")]
+                       if "xl/sharedStrings.xml" in names else [])
+            sheets = [name for name in names if re.fullmatch(r"xl/worksheets/sheet[0-9]+\.xml", name)]
+            for sheet in sheets[:10]:
+                values = []
+                for row in read_xml(archive, sheet).iter(NS + "row"):
+                    cells = {}
+                    for cell in row.findall(NS + "c"):
+                        column = re.match(r"[A-Z]+", cell.get("r", ""))
+                        if not column:
+                            continue
+                        if cell.find(NS + "f") is not None:
+                            raise ValueError("Отчёт содержит формулы")
+                        value = cell.findtext(NS + "v", "")
+                        if cell.get("t") == "s":
+                            value = strings[int(value)]
+                        elif cell.get("t") == "inlineStr":
+                            value = string(cell)
+                        cells[column[0]] = value.strip()
+                    values.append(cells)
+                header = next((i for i, row in enumerate(values[:30])
+                               if row.get("A") == "Артикул"
+                               and row.get("D") == "Номенклатура, Характеристика"
+                               and row.get("R") == "Излишек"), None)
+                if header is not None:
+                    return aggregate(values[header + 1:])
+    except (BadZipFile, ET.ParseError, OSError, KeyError, IndexError, InvalidOperation) as exc:
+        raise ValueError("Не удалось прочитать отчёт 1С") from exc
+    raise ValueError("В файле не найдены колонки отчёта 1С")
+
+
+def aggregate(rows):
+    products = {}
+    found = set()
+    region = None
+    for row in rows:
+        article, name = row.get("A", ""), row.get("D", "")
+        if not article:
+            continue
+        if not name:
+            if article == "<Без обособления>":
+                continue
+            region = LOCATIONS.get(article)
+            if region:
+                found.add(article)
+            continue
+        if not region:
+            continue
+        if len(article) > 250 or len(name) > 500:
+            raise ValueError("Слишком длинный артикул или название")
+        try:
+            quantity = Decimal(row.get("R", "") or "0")
+            if not quantity.is_finite() or quantity < 0 or quantity != quantity.to_integral_value():
+                raise ValueError("Некорректное количество в колонке «Излишек»")
+        except InvalidOperation as exc:
+            raise ValueError("Некорректное количество в колонке «Излишек»") from exc
+        product = products.setdefault(article, {"name": name, "regions": {}})
+        if product["name"] != name:
+            raise ValueError("Один артикул имеет разные названия")
+        product["regions"][region] = product["regions"].get(region, 0) + int(quantity)
+    if not found:
+        raise ValueError("В отчёте не найдены выбранные склады")
+    if not products:
+        raise ValueError("В отчёте нет товаров выбранных складов")
+    return products

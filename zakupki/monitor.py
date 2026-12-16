@@ -1014,15 +1014,15 @@ def poll_stock_mail():
     username = OPTIONS.get("stock_imap_user", "").strip()
     password = OPTIONS.get("stock_imap_password", "")
     sender = OPTIONS.get("stock_mail_sender", "").strip().casefold()
-    subject = OPTIONS.get("stock_mail_subject", "").strip().casefold()
-    if not all((host, username, password, sender, subject)):
+    subjects = [part.strip().casefold() for part in (OPTIONS.get("stock_mail_subject") or "").split(";") if part.strip()]
+    if not all((host, username, password, sender)):
         MAIL_CHECK.update(checked=int(time.time()), status="Не заполнены все параметры почты и правила отбора.", messages=[])
         return
     with database() as db:
         latest = state(db, "stock_checked")
     client = None
     messages = []
-    candidate = None
+    candidates = []
     try:
         client = imaplib.IMAP4_SSL(host, int(OPTIONS.get("stock_imap_port") or 993),
                                    ssl_context=ssl.create_default_context(), timeout=20)
@@ -1047,49 +1047,52 @@ def poll_stock_mail():
             header = BytesParser(policy=email_policy).parsebytes(record[1])
             address = parseaddr(str(header.get("From", "")))[1]
             title = str(header.get("Subject", ""))
-            matched = address.casefold() == sender and subject in title.casefold()
+            matched = address.casefold() == sender and (not subjects or any(part in title.casefold() for part in subjects))
             reason = ("Не совпадает отправитель" if address.casefold() != sender else
                       "Не совпадает тема" if not matched else
                       "Дата письма в будущем" if received > int(time.time()) else
                       "Старше загруженного отчёта" if received <= latest else "Подходит по правилам")
             entry = {"received": received, "sender": address[:200], "subject": title[:300],
                      "status": reason, "file": ""}
-            if candidate and reason == "Подходит по правилам":
-                entry["status"] = "Пропущено: есть более новое письмо"
             if len(messages) < 20:
                 messages.append(entry)
-            if not matched or received <= latest or received > int(time.time()) or candidate:
+            if not matched or received <= latest or received > int(time.time()):
                 continue
-            candidate = (uid, record, received, entry)
-        if candidate:
-            uid, record, received, entry = candidate
-            size_match = re.search(rb"RFC822\.SIZE\s+(\d+)", record[0])
-            if not size_match or int(size_match.group(1)) > 12 * 1024 * 1024:
-                raise FormError("Письмо с отчётом слишком большое.")
-            status, body = client.uid("fetch", uid, "(BODY.PEEK[])")
-            if status != "OK":
-                raise ValueError("Не удалось получить письмо")
-            content = next((part[1] for part in body if isinstance(part, tuple)), None)
-            if content is None:
-                raise ValueError("Письмо не содержит данных")
-            message = BytesParser(policy=email_policy).parsebytes(content)
-            attachments = [part for part in message.walk()
-                           if (part.get_filename() or "").lower().endswith(".xlsx")]
-            if len(attachments) != 1:
-                raise FormError("Письмо должно содержать один файл XLSX.")
-            entry["file"] = (attachments[0].get_filename() or "")[:200]
-            raw = attachments[0].get_payload(decode=True)
-            if not raw or len(raw) > IMPORT_LIMIT:
-                raise FormError("Некорректный размер вложения.")
-            count = import_stock(raw, received=received)
-            entry["status"] = f"Импортировано артикулов: {count}" if count is not None else "Старше загруженного отчёта"
+            candidates.append((uid, record, received, entry))
+        imported = None
+        for uid, record, received, entry in candidates:
+            if imported is not None:
+                entry["status"] = "Пропущено: есть более новый отчёт"
+                continue
+            try:
+                size_match = re.search(rb"RFC822\.SIZE\s+(\d+)", record[0])
+                if not size_match or int(size_match.group(1)) > 12 * 1024 * 1024:
+                    raise FormError("Письмо слишком большое")
+                status, body = client.uid("fetch", uid, "(BODY.PEEK[])")
+                if status != "OK":
+                    raise ValueError("Не удалось получить письмо")
+                content = next((part[1] for part in body if isinstance(part, tuple)), None)
+                if content is None:
+                    raise ValueError("Письмо не содержит данных")
+                message = BytesParser(policy=email_policy).parsebytes(content)
+                attachments = [part for part in message.walk()
+                               if (part.get_filename() or "").lower().endswith(".xlsx")]
+                if len(attachments) != 1:
+                    raise FormError("Нужен один файл XLSX")
+                entry["file"] = (attachments[0].get_filename() or "")[:200]
+                raw = attachments[0].get_payload(decode=True)
+                if not raw or len(raw) > IMPORT_LIMIT:
+                    raise FormError("Некорректный размер вложения")
+                count = import_stock(raw, received=received)
+                entry["status"] = f"Импортировано артикулов: {count}" if count is not None else "Старше загруженного отчёта"
+                imported = entry
+            except FormError as exc:
+                entry["status"] = f"Не распознано: {exc}"
         summary = "Подключение успешно. Проверены последние 100 писем."
-        if candidate:
-            summary += " " + candidate[3]["status"] + "."
+        if imported:
+            summary += " " + imported["status"] + "."
         MAIL_CHECK.update(checked=int(time.time()), status=summary, messages=messages)
     except Exception as exc:
-        if candidate:
-            candidate[3]["status"] = "Ошибка обработки вложения"
         if isinstance(exc, FormError):
             detail = str(exc)
         elif isinstance(exc, imaplib.IMAP4.error):
@@ -1603,8 +1606,8 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         upload_stock = render_form("import_stock",
             '<label>Полный отчёт 1С (.xlsx)<input type="file" name="workbook" accept=".xlsx" required></label>'
             '<button>Загрузить остатки</button>', "fields", multipart=True)
-        options = '<option value="">Выберите товар</option>' + "".join(
-            f'<option value="{esc(row["item"])}">{esc(row["name"])} · ID {esc(row["item"])}</option>'
+        options = "".join(
+            f'<option value="{esc(row["name"])} · ID {esc(row["item"])}"></option>'
             for row in rows)
         displayed = [entry for entry in unmatched if stock_search.casefold() in
                      (entry["article"] + " " + entry["name"]).casefold()]
@@ -1618,7 +1621,9 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
             f'<input type="hidden" name="stock_q" value="{esc(stock_search)}">'
             f'<input type="hidden" name="stock_page" value="{page_number}">'
             f'<label>{esc(entry["article"])} · {esc(entry["name"])}'
-            f'<select name="item" required>{options}</select></label><button>Сопоставить</button>', "source")
+            '<input name="item" list="stock-products" required autocomplete="off" '
+            'placeholder="Название или ID товара" aria-label="Найти товар для сопоставления"></label>'
+            '<button>Сопоставить</button>', "source")
             for entry in entries)
         search_stock = (f'<form method="get" class="search"><input type="hidden" name="stocks" value="1">'
                         f'<label>Поиск артикула<input name="stock_q" value="{esc(stock_search)}"></label>'
@@ -1656,7 +1661,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                       f'<h3>Несопоставленные артикулы · {len(displayed)} из {len(unmatched)}</h3>'
                       '<p>Выберите товар из списка наблюдения. При необходимости сначала '
                       '<a href="?add=1">добавьте товар</a>.</p>'
-                      f'{search_stock}{pages}{forms}{pages}</section>')
+                      f'{search_stock}<datalist id="stock-products">{options}</datalist>{pages}{forms}{pages}</section>')
     navigation = "" if on_dashboard else '<p><a href="?#watchlist">← К списку наблюдения</a></p>'
     if choosing and selected:
         card_url = esc("?" + urllib.parse.urlencode({"item": item}) + "#product-details")
@@ -1956,6 +1961,8 @@ class Handler(BaseHTTPRequestHandler):
                            (data["role"], data["source"]))
                 return
             item = data.get("item", "").strip()
+            if action == "stock_bind" and " · ID " in item:
+                item = item.rsplit(" · ID ", 1)[1].strip()
             if not 0 < len(item) <= 120:
                 raise FormError("Введите ID товара длиной до 120 символов.")
             if action == "stock_bind":

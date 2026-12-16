@@ -48,6 +48,7 @@ OPTIONS = {}
 TARGET_TYPES = {"buy": "Лимит закупки", "gap_amount": "Разница с конкурентом, BYN",
                 "gap_percent": "Разница с конкурентом, %"}
 LAST_ERROR = ""
+MAIL_CHECK = {"checked": 0, "status": "Проверка ещё не проводилась.", "messages": []}
 URL_KEYS = ("competitor_url", "catalog_url")
 MODEL_LETTERS = str.maketrans("авексмнортху", "abekcmhoptxy")
 
@@ -1015,12 +1016,16 @@ def poll_stock_mail():
     sender = OPTIONS.get("stock_mail_sender", "").strip().casefold()
     subject = OPTIONS.get("stock_mail_subject", "").strip().casefold()
     if not all((host, username, password, sender, subject)):
+        MAIL_CHECK.update(checked=int(time.time()), status="Не заполнены все параметры почты и правила отбора.", messages=[])
         return
     with database() as db:
         latest = state(db, "stock_checked")
-    client = imaplib.IMAP4_SSL(host, int(OPTIONS.get("stock_imap_port", 993)),
-                               ssl_context=ssl.create_default_context(), timeout=20)
+    client = None
+    messages = []
+    candidate = None
     try:
+        client = imaplib.IMAP4_SSL(host, int(OPTIONS.get("stock_imap_port") or 993),
+                                   ssl_context=ssl.create_default_context(), timeout=20)
         client.login(username, password)
         status, _ = client.select("INBOX", readonly=True)
         if status != "OK":
@@ -1039,18 +1044,28 @@ def poll_stock_mail():
             if timestamp is None:
                 raise ValueError("Не удалось проверить дату письма")
             received = int(time.mktime(timestamp))
-            if received > int(time.time()):
-                raise ValueError("Дата получения письма находится в будущем")
-            if received <= latest:
-                continue
             header = BytesParser(policy=email_policy).parsebytes(record[1])
-            if parseaddr(str(header.get("From", "")))[1].casefold() != sender:
+            address = parseaddr(str(header.get("From", "")))[1]
+            title = str(header.get("Subject", ""))
+            matched = address.casefold() == sender and subject in title.casefold()
+            reason = ("Не совпадает отправитель" if address.casefold() != sender else
+                      "Не совпадает тема" if not matched else
+                      "Дата письма в будущем" if received > int(time.time()) else
+                      "Старше загруженного отчёта" if received <= latest else "Подходит по правилам")
+            entry = {"received": received, "sender": address[:200], "subject": title[:300],
+                     "status": reason, "file": ""}
+            if candidate and reason == "Подходит по правилам":
+                entry["status"] = "Пропущено: есть более новое письмо"
+            if len(messages) < 20:
+                messages.append(entry)
+            if not matched or received <= latest or received > int(time.time()) or candidate:
                 continue
-            if subject not in str(header.get("Subject", "")).casefold():
-                continue
+            candidate = (uid, record, received, entry)
+        if candidate:
+            uid, record, received, entry = candidate
             size_match = re.search(rb"RFC822\.SIZE\s+(\d+)", record[0])
             if not size_match or int(size_match.group(1)) > 12 * 1024 * 1024:
-                raise ValueError("Письмо с отчётом слишком большое")
+                raise FormError("Письмо с отчётом слишком большое.")
             status, body = client.uid("fetch", uid, "(BODY.PEEK[])")
             if status != "OK":
                 raise ValueError("Не удалось получить письмо")
@@ -1061,17 +1076,36 @@ def poll_stock_mail():
             attachments = [part for part in message.walk()
                            if (part.get_filename() or "").lower().endswith(".xlsx")]
             if len(attachments) != 1:
-                raise ValueError("Письмо должно содержать один файл XLSX")
+                raise FormError("Письмо должно содержать один файл XLSX.")
+            entry["file"] = (attachments[0].get_filename() or "")[:200]
             raw = attachments[0].get_payload(decode=True)
             if not raw or len(raw) > IMPORT_LIMIT:
-                raise ValueError("Некорректный размер вложения")
-            import_stock(raw, received=received)
-            return
+                raise FormError("Некорректный размер вложения.")
+            count = import_stock(raw, received=received)
+            entry["status"] = f"Импортировано артикулов: {count}" if count is not None else "Старше загруженного отчёта"
+        summary = "Подключение успешно. Проверены последние 100 писем."
+        if candidate:
+            summary += " " + candidate[3]["status"] + "."
+        MAIL_CHECK.update(checked=int(time.time()), status=summary, messages=messages)
+    except Exception as exc:
+        if candidate:
+            candidate[3]["status"] = "Ошибка обработки вложения"
+        if isinstance(exc, FormError):
+            detail = str(exc)
+        elif isinstance(exc, imaplib.IMAP4.error):
+            detail = "Ошибка IMAP: проверьте логин, пароль и доступ к ящику."
+        elif isinstance(exc, (OSError, ssl.SSLError)):
+            detail = "Не удалось подключиться к почтовому серверу. Проверьте адрес, порт и SSL/TLS."
+        else:
+            detail = f"Не удалось проверить почту ({type(exc).__name__})."
+        MAIL_CHECK.update(checked=int(time.time()), status=detail, messages=messages)
+        raise
     finally:
-        try:
-            client.logout()
-        except (OSError, imaplib.IMAP4.error):
-            pass
+        if client:
+            try:
+                client.logout()
+            except (OSError, imaplib.IMAP4.error):
+                pass
 
 
 def stock_table(row, form):
@@ -1598,9 +1632,27 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         imported = query.get("stock_imported", [""])[0]
         feedback = (f'<p class="add-feedback" role="status">Загружено артикулов: {esc(imported)}.</p>'
                     if imported.isdigit() else "")
+        mail_panel = ""
+        if not editor:
+            checked_at = MAIL_CHECK["checked"]
+            checked_label = (datetime.fromtimestamp(checked_at + 3 * 3600, timezone.utc).strftime("%d.%m.%Y %H:%M:%S")
+                             if checked_at else "ещё не проверялась")
+            mail_rows = "".join(
+                f'<tr><td>{datetime.fromtimestamp(row["received"] + 3 * 3600, timezone.utc):%d.%m.%Y %H:%M}</td>'
+                f'<td>{esc(row["sender"])}</td><td>{esc(row["subject"])}</td>'
+                f'<td>{esc(row["file"] or "—")}</td><td>{esc(row["status"])}</td></tr>'
+                for row in MAIL_CHECK["messages"])
+            check_button = render_form("check_stock_mail", '<button class="quiet">Проверить почту сейчас</button>')
+            mail_panel = ('<h3>Почта: отчёты об остатках</h3>'
+                          f'<p>Последняя проверка: {checked_label}. {esc(MAIL_CHECK["status"])}</p>'
+                          '<p class="sub">Проверка может загрузить новый подходящий отчёт. '
+                          'Показаны до 20 последних писем; журнал хранится до перезапуска приложения.</p>'
+                          f'{check_button}<div class="table"><table><thead><tr><th>Получено (Минск)</th>'
+                          '<th>Отправитель</th><th>Тема</th><th>Файл отчёта</th><th>Результат</th></tr></thead>'
+                          f'<tbody>{mail_rows}</tbody></table></div>')
         stock_page = (f'<section><h2>Остатки 1С</h2>{feedback}'
                       '<p>Загрузите полный отчёт. Для сопоставленных товаров, отсутствующих в нём, остаток считается нулевым.</p>'
-                      f'{upload_stock}'
+                      f'{upload_stock}{mail_panel}'
                       f'<h3>Несопоставленные артикулы · {len(displayed)} из {len(unmatched)}</h3>'
                       '<p>Выберите товар из списка наблюдения. При необходимости сначала '
                       '<a href="?add=1">добавьте товар</a>.</p>'
@@ -1786,6 +1838,19 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     LOCK.release()
                 self.render(query)
+                return
+            if action == "check_stock_mail":
+                if not LOCK.acquire(blocking=False):
+                    self.render({"stocks": ["1"]}, "Уже выполняется фоновая задача.", 409)
+                    return
+                try:
+                    try:
+                        poll_stock_mail()
+                    except Exception:
+                        pass  # The safe explanation is shown in MAIL_CHECK.
+                finally:
+                    LOCK.release()
+                self.render({"stocks": ["1"]})
                 return
             else:
                 created = self.change(data, action)

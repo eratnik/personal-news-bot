@@ -697,5 +697,36 @@ class IntegrationTests(unittest.TestCase):
         self.assertAlmostEqual(sum(row[4] for row in rows),0.04)
         self.assertEqual(book['Итоги']['B2'].value,0.04)
 
+    def test_delivery_ttn_amount_preview_edit_debt_and_export(self):
+        day='2026-01-05'
+        package=self.package_and_product()
+        order=self.client.post('/api/orders',headers=self.admin,json={'packaging_id':package,'quantity':3,'day':day}).json()['id']
+        body={'day':day,'items':[{'order_id':order,'quantity':3,'price':'0.19'}],'total_override':'0.67'}
+        preview=self.client.post('/api/deliveries/calculate-total',headers=self.worker,json=body)
+        self.assertEqual(preview.status_code,200)
+        self.assertEqual(preview.json(),{'calculated_total':'0.68','total':'0.67','difference':'-0.01'})
+        delivery=self.client.post('/api/deliveries',headers=self.worker,json=body)
+        self.assertEqual(delivery.status_code,201)
+        delivery_id=delivery.json()['id']
+        finance=self.client.get('/api/finance',headers=self.admin).json()
+        self.assertEqual(finance['debt'],'0.67')
+        self.assertEqual(finance['deliveries'][0]['calculated_total'],'0.68')
+        history_before=self.client.get('/api/prices',headers=self.admin).json()
+        self.assertEqual(self.client.patch(f'/api/deliveries/{delivery_id}/total',headers=self.market,json={'total_override':'0.69'}).status_code,403)
+        self.assertEqual(self.client.patch(f'/api/deliveries/{delivery_id}/total',headers=self.worker,json={'total_override':'0.691'}).status_code,422)
+        self.assertEqual(self.client.patch(f'/api/deliveries/{delivery_id}/total',headers=self.worker,json={'total_override':'0.69'}).status_code,200)
+        self.assertEqual(self.client.get('/api/finance',headers=self.admin).json()['debt'],'0.69')
+        self.assertEqual(self.client.get('/api/prices',headers=self.admin).json(),history_before)
+        book=load_workbook(BytesIO(self.client.get('/api/export/deliveries.xlsx',headers=self.admin).content),data_only=True)
+        rows=list(book['История приходов'].iter_rows(min_row=2,values_only=True))
+        self.assertAlmostEqual(sum(row[4] for row in rows),0.69)
+        self.assertEqual(rows[-1][1],'Корректировка суммы по ТТН')
+        self.assertEqual(book['Итоги']['B2'].value,0.69)
+        # Older clients omit the new field; they must not erase a saved amount.
+        self.assertEqual(self.client.put(f'/api/deliveries/{delivery_id}',headers=self.worker,json={k:v for k,v in body.items() if k!='total_override'}).status_code,200)
+        self.assertEqual(self.client.get('/api/finance',headers=self.admin).json()['debt'],'0.69')
+        self.assertEqual(self.client.patch(f'/api/deliveries/{delivery_id}/total',headers=self.worker,json={'total_override':None}).status_code,200)
+        self.assertEqual(self.client.get('/api/finance',headers=self.admin).json()['debt'],'0.68')
+
 
 if __name__ == '__main__': unittest.main()

@@ -314,6 +314,66 @@ class StockFoundationTests(unittest.TestCase):
             self.assertTrue(all(place['stock'] is None for region in product['regions'] for place in region['places']))
             self.assertIsNone(monitor.results(db)[0]['stock_total'])
 
+    def test_attach_manual_stock_to_monitor_merges_placeholder_and_preserves_norm(self):
+        monitor.Handler.change(object(), {'item': 'sku', 'name': 'Модель ABC123'}, 'add')
+        with monitor.database() as db:
+            product = inventory.add_product(db, 'Модель ABC123', 'appliances', article='ABC123')
+            region = db.execute("SELECT id FROM stock_regions WHERE name='Минск'").fetchone()[0]
+            stock_norms.save_region(db, product, region, 'region', '7', {})
+            inventory.attach_watch(db, product, 'sku')
+            stock_norms.sync_legacy(db, product)
+            self.assertEqual(db.execute('SELECT count(*) FROM inventory_products').fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT item FROM stock_bindings WHERE article='ABC123'").fetchone()[0], 'sku')
+            self.assertEqual(db.execute("SELECT minsk FROM stock_norms WHERE item='sku'").fetchone()[0], 7)
+
+    def test_attach_preserves_location_mode_against_empty_legacy_norm(self):
+        monitor.Handler.change(object(), {'item': 'sku', 'name': 'Модель ABC123'}, 'add')
+        with monitor.database() as db:
+            db.execute("INSERT INTO stock_norms VALUES('sku',NULL,NULL,NULL)")
+            stock_norms.migrate_legacy(db)
+            product = inventory.add_product(db, 'Модель ABC123', 'appliances', article='ABC123')
+            region = db.execute("SELECT id FROM stock_regions WHERE name='Минск'").fetchone()[0]
+            places = [r[0] for r in db.execute('SELECT id FROM stock_locations WHERE region_id=?', (region,))]
+            stock_norms.save_region(db, product, region, 'locations', '', {p: '1' for p in places})
+            inventory.attach_watch(db, product, 'sku')
+            stock_norms.sync_legacy(db, product)
+            self.assertEqual(db.execute('SELECT mode FROM inventory_region_norms WHERE product_id=? AND region_id=?',
+                                        (product, region)).fetchone()[0], 'locations')
+            self.assertEqual(db.execute("SELECT minsk FROM stock_norms WHERE item='sku'").fetchone()[0], len(places))
+
+    def test_manual_add_can_link_existing_monitor_via_http(self):
+        monitor.Handler.change(object(), {'item': 'sku', 'name': 'Модель ABC123'}, 'add')
+        with ThreadingHTTPServer(('127.0.0.1', 0), monitor.Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                payload = urllib.parse.urlencode({'token': monitor.TOKEN, 'action': 'inventory_add',
+                    'category': 'appliances', 'name': 'Модель ABC123', 'article': 'ABC123',
+                    'watch_item': 'sku'}).encode()
+                with urllib.request.urlopen(f'http://127.0.0.1:{server.server_port}/', data=payload, timeout=5) as response:
+                    self.assertEqual(response.status, 200)
+                with monitor.database() as db:
+                    self.assertEqual(db.execute('SELECT count(*) FROM inventory_products').fetchone()[0], 1)
+                    self.assertEqual(db.execute("SELECT item FROM stock_bindings WHERE article='ABC123'").fetchone()[0], 'sku')
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_attach_monitor_with_conflicting_norms_is_rolled_back(self):
+        monitor.Handler.change(object(), {'item': 'sku', 'name': 'Модель ABC123'}, 'add')
+        with monitor.database() as db:
+            other = db.execute("SELECT id FROM inventory_products WHERE watch_item='sku'").fetchone()[0]
+            product = inventory.add_product(db, 'Модель ABC123', 'appliances', article='ABC123')
+            region = db.execute("SELECT id FROM stock_regions WHERE name='Минск'").fetchone()[0]
+            stock_norms.save_region(db, product, region, 'region', '7', {})
+            stock_norms.save_region(db, other, region, 'region', '8', {})
+        with self.assertRaises(inventory.InventoryError):
+            with monitor.database() as db:
+                inventory.attach_watch(db, product, 'sku')
+        with monitor.database() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM inventory_products').fetchone()[0], 2)
+            self.assertEqual(db.execute("SELECT watch_item FROM inventory_products WHERE id=?", (other,)).fetchone()[0], 'sku')
+
     def test_summary_filters_region_expansion_and_norm_save_through_http(self):
         rows = []
         for name in LOCATIONS:

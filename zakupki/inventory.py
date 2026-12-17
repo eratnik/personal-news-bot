@@ -121,6 +121,66 @@ def update_product(db, product_id, name, category):
     db.execute('UPDATE inventory_products SET name=?,category=? WHERE id=?', (name, category, product_id))
 
 
+def attach_watch(db, product_id, watch_item):
+    """Merge a monitor placeholder into a stock product without dropping norms or bindings."""
+    watch_item = (watch_item or '').strip()
+    product = db.execute('SELECT id,category,watch_item FROM inventory_products WHERE id=?', (product_id,)).fetchone()
+    if not product or product['category'] != 'appliances':
+        raise InventoryError('Связь с мониторингом доступна только для бытовой техники.')
+    if not watch_item or not db.execute('SELECT 1 FROM watch WHERE item=?', (watch_item,)).fetchone():
+        raise InventoryError('Товар мониторинга с таким ID не найден.')
+    if product['watch_item'] and product['watch_item'] != watch_item:
+        raise InventoryError('У товара уже есть другая связь с мониторингом.')
+    other = db.execute('SELECT id FROM inventory_products WHERE watch_item=? AND id<>?',
+                       (watch_item, product_id)).fetchone()
+    if other:
+        other_id = other['id']
+        new_article = db.execute('SELECT article FROM inventory_links WHERE product_id=?', (product_id,)).fetchone()
+        old_article = db.execute('SELECT article FROM inventory_links WHERE product_id=?', (other_id,)).fetchone()
+        if new_article and old_article and new_article['article'] != old_article['article']:
+            raise InventoryError('У товаров разные артикулы 1С. Сначала снимите лишнюю связь.')
+        for row in db.execute('SELECT region_id,mode,value FROM inventory_region_norms WHERE product_id=?', (other_id,)):
+            current = db.execute('SELECT mode,value FROM inventory_region_norms WHERE product_id=? AND region_id=?',
+                                 (product_id, row['region_id'])).fetchone()
+            if current and (current['mode'], current['value']) != (row['mode'], row['value']):
+                if row['mode'] == 'region' and row['value'] is None:
+                    pass  # An unset placeholder does not override the chosen product.
+                elif current['mode'] == 'region' and current['value'] is None:
+                    db.execute('UPDATE inventory_region_norms SET mode=?,value=? WHERE product_id=? AND region_id=?',
+                               (row['mode'], row['value'], product_id, row['region_id']))
+                else:
+                    raise InventoryError('У товаров разные региональные нормативы. Сначала согласуйте их.')
+        for row in db.execute('SELECT location_id,value FROM inventory_location_norms WHERE product_id=?', (other_id,)):
+            current = db.execute('SELECT value FROM inventory_location_norms WHERE product_id=? AND location_id=?',
+                                 (product_id, row['location_id'])).fetchone()
+            if current and current['value'] != row['value']:
+                if current['value'] is None:
+                    db.execute('UPDATE inventory_location_norms SET value=? WHERE product_id=? AND location_id=?',
+                               (row['value'], product_id, row['location_id']))
+                elif row['value'] is not None:
+                    raise InventoryError('У товаров разные нормативы мест хранения. Сначала согласуйте их.')
+        db.execute('''INSERT OR IGNORE INTO inventory_region_norms(product_id,region_id,mode,value)
+            SELECT ?,region_id,mode,value FROM inventory_region_norms WHERE product_id=?''', (product_id, other_id))
+        db.execute('''INSERT OR IGNORE INTO inventory_location_norms(product_id,location_id,value)
+            SELECT ?,location_id,value FROM inventory_location_norms WHERE product_id=?''', (product_id, other_id))
+        db.execute('''INSERT OR IGNORE INTO stock_deficit_alerts(destination,product_id)
+            SELECT destination,? FROM stock_deficit_alerts WHERE product_id=?''', (product_id, other_id))
+        db.execute('DELETE FROM stock_deficit_alerts WHERE product_id=?', (other_id,))
+        if old_article:
+            db.execute('UPDATE inventory_links SET product_id=? WHERE product_id=?', (product_id, other_id))
+        db.execute('DELETE FROM inventory_region_norms WHERE product_id=?', (other_id,))
+        db.execute('DELETE FROM inventory_location_norms WHERE product_id=?', (other_id,))
+        db.execute('DELETE FROM inventory_watch_history WHERE product_id=?', (other_id,))
+        db.execute('DELETE FROM inventory_products WHERE id=?', (other_id,))
+    db.execute('UPDATE inventory_products SET watch_item=? WHERE id=?', (watch_item, product_id))
+    db.execute('INSERT OR REPLACE INTO inventory_watch_history(watch_item,product_id) VALUES(?,?)',
+               (watch_item, product_id))
+    db.execute('DELETE FROM stock_bindings WHERE item=?', (watch_item,))
+    linked = db.execute('SELECT article FROM inventory_links WHERE product_id=?', (product_id,)).fetchone()
+    if linked:
+        db.execute('INSERT INTO stock_bindings(article,item) VALUES(?,?)', (linked['article'], watch_item))
+
+
 def unbind_article(db, article):
     db.execute('DELETE FROM stock_bindings WHERE article=?', (article,))
     db.execute('DELETE FROM inventory_links WHERE article=?', (article,))

@@ -2041,6 +2041,8 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
             f'<label>Раздел<select name="category"><option value="appliances"'
             f'{" selected" if p["category"] == "appliances" else ""}>Бытовая техника</option>'
             f'<option value="parts"{" selected" if p["category"] == "parts" else ""}>Запчасти</option></select></label>'
+            f'<label>ID в мониторинге цен<input name="watch_item" maxlength="120" value="{esc(p["watch_item"] or "")}" '
+            f'{"readonly " if p["watch_item"] else ""}placeholder="Для связи с техникой"></label>'
             f'<span class="sub">{esc(p["article"] or "Без артикула")}</span>'
             '<button class="quiet">Сохранить</button>', "source") for p in inventory_products
             if stock_search.casefold() in (p["name"] + " " + (p["article"] or "")).casefold())
@@ -2430,13 +2432,22 @@ class Handler(BaseHTTPRequestHandler):
                     with database() as db:
                         db.execute("BEGIN IMMEDIATE")
                         if action == "inventory_add":
-                            inventory.add_product(db, data.get("name"), data.get("category"),
-                                                  data.get("watch_item"), data.get("article"))
+                            requested = data.get('watch_item', '').strip()
+                            product = inventory.add_product(db, data.get("name"), data.get("category"),
+                                                            None, data.get("article"))
+                            if requested:
+                                inventory.attach_watch(db, product, requested)
+                                inventory_norms.sync_legacy(db, product)
                         elif action == "inventory_update":
                             product = data.get("product_id", "")
                             if not product.isascii() or not product.isdigit() or len(product) > 10:
                                 raise inventory.InventoryError("Выберите товар из списка.")
                             inventory.update_product(db, int(product), data.get("name"), data.get("category"))
+                            requested = data.get('watch_item', '').strip()
+                            current = db.execute('SELECT watch_item FROM inventory_products WHERE id=?', (int(product),)).fetchone()
+                            if requested and requested != (current['watch_item'] or ''):
+                                inventory.attach_watch(db, int(product), requested)
+                                inventory_norms.sync_legacy(db, int(product))
                         elif action == "inventory_bind":
                             product = data.get("product", "").rsplit(" · #", 1)[-1].strip()
                             if not product.isascii() or not product.isdigit() or len(product) > 10:

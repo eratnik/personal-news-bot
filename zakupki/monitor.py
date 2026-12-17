@@ -30,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
-from stock_import import parse_stock_workbook
+from stock_import import LOCATIONS, parse_stock_workbook
 
 LIMIT = 32 * 1024 * 1024
 DATA = Path(os.getenv("DATA_DIR", "/data"))
@@ -96,6 +96,26 @@ def initialize():
                 article TEXT PRIMARY KEY, name TEXT NOT NULL, minsk INTEGER NOT NULL,
                 gomel INTEGER NOT NULL, mogilev INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS stock_regions (
+                id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, active INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE TABLE IF NOT EXISTS stock_legacy_regions (
+                region_id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE,
+                FOREIGN KEY(region_id) REFERENCES stock_regions(id)
+            );
+            CREATE TABLE IF NOT EXISTS stock_locations (
+                id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, region_id INTEGER NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1, FOREIGN KEY(region_id) REFERENCES stock_regions(id)
+            );
+            CREATE TABLE IF NOT EXISTS stock_location_aliases (
+                source_name TEXT PRIMARY KEY, location_id INTEGER NOT NULL,
+                FOREIGN KEY(location_id) REFERENCES stock_locations(id)
+            );
+            CREATE TABLE IF NOT EXISTS stock_unknown_locations (source_name TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS stock_location_values (
+                article TEXT NOT NULL, location_id INTEGER NOT NULL, quantity INTEGER NOT NULL,
+                PRIMARY KEY(article, location_id), FOREIGN KEY(location_id) REFERENCES stock_locations(id)
+            );
             CREATE TABLE IF NOT EXISTS stock_bindings (
                 article TEXT PRIMARY KEY, item TEXT NOT NULL UNIQUE
             );
@@ -140,6 +160,18 @@ def initialize():
         """)
         if not any(row["name"] == "target_type" for row in db.execute("PRAGMA table_info(watch)")):
             db.execute("ALTER TABLE watch ADD COLUMN target_type TEXT NOT NULL DEFAULT 'buy'")
+        if not state(db, "stock_locations_seeded"):
+            for name in ("Минск", "Гомель", "Могилёв"):
+                db.execute("INSERT OR IGNORE INTO stock_regions(name) VALUES (?)", (name,))
+            for name, region in LOCATIONS.items():
+                db.execute("INSERT OR IGNORE INTO stock_locations(name,region_id) "
+                           "SELECT ?,id FROM stock_regions WHERE name=?", (name, region))
+            db.execute("INSERT OR REPLACE INTO state VALUES ('stock_locations_seeded',1)")
+        db.execute("INSERT OR IGNORE INTO stock_location_aliases(source_name,location_id) "
+                   "SELECT name,id FROM stock_locations")
+        for name, code in (("Минск", "minsk"), ("Гомель", "gomel"), ("Могилёв", "mogilev")):
+            db.execute("INSERT OR IGNORE INTO stock_legacy_regions(region_id,code) "
+                       "SELECT id,? FROM stock_regions WHERE name=?", (code, name))
 
 
 def money(value):
@@ -415,6 +447,28 @@ def results(db):
     """)}
     norms = {row["item"]: dict(row) for row in db.execute("SELECT * FROM stock_norms")}
     stock_checked = state(db, "stock_checked")
+    location_checked = state(db, "stock_locations_checked")
+    location_stale = state(db, "stock_locations_stale")
+    location_stock = {}
+    extra_regions = False
+    region_names = {row["code"]: row["name"] for row in db.execute("""
+        SELECT g.code,r.name FROM stock_legacy_regions g JOIN stock_regions r ON r.id=g.region_id""")}
+    if location_checked and not location_stale:
+        extra_regions = bool(db.execute("""SELECT 1 FROM stock_regions r
+            LEFT JOIN stock_legacy_regions g ON g.region_id=r.id
+            WHERE r.active=1 AND g.region_id IS NULL LIMIT 1""").fetchone())
+        for value in db.execute("""SELECT b.item,g.code,r.name,coalesce(sum(v.quantity),0) AS quantity
+            FROM stock_bindings b CROSS JOIN stock_regions r
+            LEFT JOIN stock_legacy_regions g ON g.region_id=r.id
+            LEFT JOIN stock_locations l ON l.region_id=r.id AND l.active=1
+            LEFT JOIN stock_location_values v ON v.location_id=l.id AND v.article=b.article
+            WHERE r.active=1 GROUP BY b.item,r.id,g.code,r.name"""):
+            item_stock = location_stock.setdefault(value["item"], {"total": 0})
+            item_stock["total"] += value["quantity"]
+            if value["code"]:
+                item_stock[value["code"]] = value["quantity"]
+            else:
+                item_stock.setdefault("extra", []).append((value["name"], value["quantity"]))
     results = []
     for row in rows:
         entry = dict(row)
@@ -425,17 +479,26 @@ def results(db):
         region = stock.get(row["item"])
         norm = norms.get(row["item"], {})
         entry["stock_article"] = region["article"] if region else None
-        entry["stock_regions"] = ([region["minsk"], region["gomel"], region["mogilev"]]
-                                  if region and stock_checked else [None, None, None])
+        if region and stock_checked and not location_stale:
+            values = location_stock.get(row["item"], {}) if location_checked else region
+            entry["stock_regions"] = [values.get(key, 0) for key in ("minsk", "gomel", "mogilev")]
+        else:
+            entry["stock_regions"] = [None, None, None]
         entry["stock_norms"] = [norm.get("minsk"), norm.get("gomel"), norm.get("mogilev")]
         entry["stock_total"] = (sum(entry["stock_regions"])
                                 if all(value is not None for value in entry["stock_regions"]) else None)
+        if entry["stock_total"] is not None and location_checked:
+            entry["stock_total"] = location_stock.get(row["item"], {}).get("total", 0)
         entry["stock_norm_total"] = (sum(entry["stock_norms"])
-                                     if all(value is not None for value in entry["stock_norms"]) else None)
+                                     if not extra_regions and all(value is not None for value in entry["stock_norms"]) else None)
         entry["stock_deviation"] = (entry["stock_total"] - entry["stock_norm_total"]
                                     if entry["stock_total"] is not None and entry["stock_norm_total"] is not None
                                     else None)
         entry["stock_checked"] = stock_checked
+        entry["stock_stale"] = bool(location_stale)
+        entry["stock_region_names"] = [region_names.get(key, label) for key, label in
+                                       (("minsk", "Минск"), ("gomel", "Гомель"), ("mogilev", "Могилёв"))]
+        entry["stock_extra_regions"] = location_stock.get(row["item"], {}).get("extra", []) if not location_stale else []
         results.append(entry)
     return results
 
@@ -973,19 +1036,52 @@ def import_xlsx(raw):
 
 
 def import_stock(raw, received=None):
-    try:
-        products = parse_stock_workbook(raw)
-    except ValueError as exc:
-        raise FormError(str(exc)) from None
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         if received is not None and received <= state(db, "stock_checked"):
             return None
+        locations = db.execute("""SELECT l.id, l.name, r.name AS region FROM stock_locations l
+            JOIN stock_regions r ON r.id=l.region_id WHERE l.active=1 AND r.active=1""").fetchall()
+        aliases = {row["source_name"]: row["name"] for row in db.execute("""
+            SELECT a.source_name,l.name FROM stock_location_aliases a JOIN stock_locations l ON l.id=a.location_id
+            JOIN stock_regions r ON r.id=l.region_id WHERE l.active=1 AND r.active=1""")}
+        excluded = {row["source_name"] for row in db.execute("""
+            SELECT a.source_name FROM stock_location_aliases a JOIN stock_locations l ON l.id=a.location_id
+            JOIN stock_regions r ON r.id=l.region_id WHERE l.active=0 OR r.active=0""")}
+        unknown = set()
+        try:
+            products = parse_stock_workbook(raw, {row["name"]: row["region"] for row in locations},
+                                            require_all=True, aliases=aliases, unknown=unknown, excluded=excluded)
+        except ValueError as exc:
+            extra = (" Неизвестные названия в файле: " + "; ".join(sorted(unknown))
+                     if unknown and "отсутствуют включённые" in str(exc) else "")
+            raise FormError(str(exc) + extra) from None
+        location_ids = {row["name"]: row["id"] for row in locations}
+        legacy_regions = {row["region_id"]: row["code"] for row in db.execute(
+            "SELECT region_id,code FROM stock_legacy_regions")}
+        location_regions = {row["id"]: row["region_id"] for row in db.execute(
+            "SELECT id,region_id FROM stock_locations")}
+        def legacy_totals(product):
+            totals = {"minsk": 0, "gomel": 0, "mogilev": 0}
+            for location, quantity in product["locations"].items():
+                code = legacy_regions.get(location_regions[location_ids[location]])
+                if code:
+                    totals[code] += quantity
+            return totals
         db.execute("DELETE FROM stock_articles")
+        db.execute("DELETE FROM stock_location_values WHERE location_id IN "
+                   "(SELECT id FROM stock_locations WHERE active=1)")
         db.executemany("INSERT INTO stock_articles VALUES(?,?,?,?,?)", (
-            (article, product["name"], product["regions"].get("Минск", 0),
-             product["regions"].get("Гомель", 0), product["regions"].get("Могилёв", 0))
+            (article, product["name"], legacy_totals(product)["minsk"],
+             legacy_totals(product)["gomel"], legacy_totals(product)["mogilev"])
             for article, product in products.items()))
+        db.executemany("INSERT INTO stock_location_values(article,location_id,quantity) VALUES(?,?,?)", (
+            (article, location_ids[location], quantity)
+            for article, product in products.items() for location, quantity in product["locations"].items()))
+        db.execute("DELETE FROM stock_unknown_locations")
+        db.executemany("INSERT INTO stock_unknown_locations(source_name) VALUES(?)", ((name,) for name in sorted(unknown)))
+        db.execute("INSERT OR REPLACE INTO state VALUES ('stock_locations_checked',?)", (int(time.time()),))
+        db.execute("DELETE FROM state WHERE key='stock_locations_stale'")
         existing_articles = {row["article"] for row in db.execute("SELECT article FROM stock_bindings")}
         existing_items = {row["item"] for row in db.execute("SELECT item FROM stock_bindings")}
         watched = results(db)
@@ -1007,6 +1103,73 @@ def import_stock(raw, received=None):
                 db.execute("INSERT INTO stock_bindings VALUES (?,?)", (article, item))
         db.execute("REPLACE INTO state VALUES('stock_checked',?)", (int(time.time()),))
     return len(products)
+
+
+def stock_structure_change(data, action):
+    """Change the location directory without deleting historical measurements."""
+    name = data.get("name", "").strip()
+    if not name or len(name) > 250:
+        raise FormError("Введите название длиной до 250 символов.")
+    def number(value):
+        if not value.isascii() or not value.isdigit() or len(value) > 10:
+            raise FormError("Выберите существующую запись.")
+        return int(value)
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        changed = False
+        try:
+            if action == "stock_region_save":
+                ident = data.get("id", "")
+                if ident:
+                    ident = number(ident)
+                    row = db.execute("SELECT name FROM stock_regions WHERE id=?", (ident,)).fetchone()
+                    if not row:
+                        raise FormError("Регион не найден.")
+                    changed = row["name"] != name
+                    db.execute("UPDATE stock_regions SET name=? WHERE id=?", (name, ident))
+                else:
+                    db.execute("INSERT INTO stock_regions(name) VALUES(?)", (name,))
+                    changed = True
+            elif action == "stock_location_save":
+                region = number(data.get("region", ""))
+                if not db.execute("SELECT 1 FROM stock_regions WHERE id=? AND active=1", (region,)).fetchone():
+                    raise FormError("Выберите действующий регион.")
+                active = data.get("active")
+                if active not in {"0", "1"}:
+                    raise FormError("Выберите состояние места хранения.")
+                ident = data.get("id", "")
+                if ident:
+                    ident = number(ident)
+                    row = db.execute("SELECT name,region_id,active FROM stock_locations WHERE id=?", (ident,)).fetchone()
+                    if not row:
+                        raise FormError("Место хранения не найдено.")
+                    changed = (row["name"], row["region_id"], row["active"]) != (name, region, int(active))
+                    db.execute("UPDATE stock_locations SET name=?,region_id=?,active=? WHERE id=?",
+                               (name, region, int(active), ident))
+                else:
+                    ident = db.execute("INSERT INTO stock_locations(name,region_id,active) VALUES(?,?,?)",
+                                       (name, region, int(active))).lastrowid
+                    changed = True
+                alias = db.execute("SELECT location_id FROM stock_location_aliases WHERE source_name=?", (name,)).fetchone()
+                if alias and alias["location_id"] != ident:
+                    raise FormError("Это название уже связано с другим местом хранения.")
+                db.execute("INSERT OR IGNORE INTO stock_location_aliases VALUES (?,?)", (name, ident))
+            elif action == "stock_location_alias":
+                ident = number(data.get("location", ""))
+                if not db.execute("SELECT 1 FROM stock_locations WHERE id=?", (ident,)).fetchone():
+                    raise FormError("Выберите место хранения.")
+                old = db.execute("SELECT location_id FROM stock_location_aliases WHERE source_name=?", (name,)).fetchone()
+                if old and old["location_id"] != ident:
+                    raise FormError("Название уже связано с другим местом хранения.")
+                changed = not old
+                db.execute("INSERT OR IGNORE INTO stock_location_aliases VALUES (?,?)", (name, ident))
+                db.execute("DELETE FROM stock_unknown_locations WHERE source_name=?", (name,))
+            else:
+                raise FormError("Неизвестное действие.")
+        except sqlite3.IntegrityError:
+            raise FormError("Название уже используется.") from None
+        if changed and state(db, "stock_checked"):
+            db.execute("INSERT OR REPLACE INTO state VALUES ('stock_locations_stale',1)")
 
 
 def poll_stock_mail():
@@ -1113,17 +1276,20 @@ def poll_stock_mail():
 
 def stock_table(row, form):
     cells = []
-    for label, amount_stock, norm in zip(("Минск", "Гомель", "Могилёв"),
+    region_names = row.get("stock_region_names", ["Минск", "Гомель", "Могилёв"])
+    for label, amount_stock, norm in zip(region_names,
                                          row["stock_regions"], row["stock_norms"]):
         diff = amount_stock - norm if amount_stock is not None and norm is not None else None
         cells.append(f'<tr><th scope="row">{esc(label)}</th>'
                      f'<td>{esc(amount_stock if amount_stock is not None else "—")}</td>'
                      f'<td>{esc(norm if norm is not None else "—")}</td>'
                      f'<td>{f"{diff:+d}" if diff is not None else "—"}</td></tr>')
-    fields = "".join(f'<label>{region}<input name="{key}" type="number" min="0" step="1" '
+    for label, quantity in row.get("stock_extra_regions", []):
+        cells.append(f'<tr><th scope="row">{esc(label)}</th><td>{quantity}</td><td>Не задан</td><td>—</td></tr>')
+    fields = "".join(f'<label>{esc(region)}<input name="{key}" type="number" min="0" step="1" '
                      f'value="{norm if norm is not None else ""}"></label>'
                      for key, region, norm in zip(("minsk", "gomel", "mogilev"),
-                                                  ("Минск", "Гомель", "Могилёв"), row["stock_norms"]))
+                                                  region_names, row["stock_norms"]))
     edit = form("stock_norms", f'<input type="hidden" name="item" value="{esc(row["item"])}">'
                 f'{fields}<button>Сохранить нормативы</button>', "fields")
     binding = (form("stock_unbind", f'<input type="hidden" name="item" value="{esc(row["item"])}">'
@@ -1131,6 +1297,8 @@ def stock_table(row, form):
                '<p><a href="?stocks=1">Сопоставить артикул 1С</a></p>')
     stamp = (datetime.fromtimestamp(row["stock_checked"] + 3 * 3600, timezone.utc).strftime("%d.%m.%Y %H:%M")
              if row["stock_checked"] else "файл ещё не загружен")
+    if row.get("stock_stale"):
+        stamp += " · места хранения изменены, загрузите полный отчёт заново"
     article = f'Артикул 1С · {esc(row["stock_article"])}' if row["stock_article"] else "Артикул 1С не сопоставлен"
     return (f'<h3>Остатки и нормативы</h3><p class="sub">Загрузка 1С · {stamp}</p>'
             f'<p class="sub">{article}. Незаполненный норматив не участвует в общем отклонении.</p>'
@@ -1398,8 +1566,9 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     choosing = query.get("choose") == ["1"]
     managing_shops = not editor and not item and query.get("shops") == ["1"]
     managing_stock = not item and query.get("stocks") == ["1"]
+    managing_locations = not editor and not item and query.get("locations") == ["1"]
     stock_search = query.get("stock_q", [""])[0].strip()[:120]
-    adding_product = not (item or managing_shops or managing_stock) and (
+    adding_product = not (item or managing_shops or managing_stock or managing_locations) and (
         query.get("add") == ["1"] or "q" in query or addition is not None
         or "import_result" in query or "add_error" in query
     )
@@ -1413,6 +1582,10 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         unmatched = db.execute("""SELECT a.article,a.name FROM stock_articles a
             LEFT JOIN stock_bindings b ON b.article=a.article
             WHERE b.article IS NULL ORDER BY a.name COLLATE NOCASE""").fetchall() if managing_stock else []
+        regions = db.execute("SELECT id,name,active FROM stock_regions ORDER BY id").fetchall() if managing_locations else []
+        locations = db.execute("SELECT id,name,region_id,active FROM stock_locations ORDER BY region_id,name").fetchall() if managing_locations else []
+        unknown_locations = db.execute("SELECT source_name FROM stock_unknown_locations ORDER BY source_name").fetchall() if managing_locations else []
+        location_stale = state(db, "stock_locations_stale") if managing_stock or managing_locations else 0
         selected = next((row for row in rows if row["item"] == item), None)
         market_models = db.execute("SELECT title, price FROM market_models ORDER BY title").fetchall() if selected and choosing else []
         market_rows = db.execute("""SELECT datetime(observed,'unixepoch','+3 hours') AS stamp,
@@ -1459,7 +1632,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
             add_feedback = (f'<p class="add-feedback" role="status"><strong>{label}.</strong> '
                             f'<a href="{esc(link)}">{esc(added["name"])} · ID {esc(added_item)}</a></p>')
     cards = []
-    on_dashboard = not (item or managing_shops or adding_product or managing_stock)
+    on_dashboard = not (item or managing_shops or adding_product or managing_stock or managing_locations)
     visible_rows, watch_filters = watch_view(rows, query) if on_dashboard else ([], {})
     controls = watch_controls(rows, watch_filters) if rows and watch_filters else ""
     for row in visible_rows:
@@ -1601,6 +1774,50 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     <button class="quiet">Найти</button></form>
     {"<ul class='matches'>" + "".join(search_results) + "</ul>" if search_results else ("<p>Совпадений нет</p>" if search else "")}
     {upload}</section>"""
+    location_page = ""
+    if managing_locations:
+        region_forms = "".join(render_form("stock_region_save",
+            f'<input type="hidden" name="id" value="{region["id"]}">'
+            f'<label>Регион<input name="name" required maxlength="250" value="{esc(region["name"])}"></label>'
+            '<button class="quiet">Сохранить</button>', "source") for region in regions)
+        region_add = render_form("stock_region_save",
+            '<label>Новый регион<input name="name" required maxlength="250"></label>'
+            '<button>Добавить регион</button>', "fields")
+        def region_options(selected=None):
+            return "".join(f'<option value="{region["id"]}"'
+                           f'{" selected" if selected == region["id"] else ""}>{esc(region["name"])}</option>'
+                           for region in regions if region["active"])
+        def location_options():
+            return '<option value="">Выберите место хранения</option>' + "".join(
+                f'<option value="{loc["id"]}">{esc(loc["name"])}</option>' for loc in locations)
+        location_forms = "".join(render_form("stock_location_save",
+            f'<input type="hidden" name="id" value="{loc["id"]}">'
+            f'<label>Место хранения<input name="name" required maxlength="250" value="{esc(loc["name"])}"></label>'
+            f'<label>Регион<select name="region">{region_options(loc["region_id"])}</select></label>'
+            f'<label>Состояние<select name="active"><option value="1"{" selected" if loc["active"] else ""}>'
+            f'Учитывается</option><option value="0"{" selected" if not loc["active"] else ""}>'
+            'Не учитывается</option></select></label><button class="quiet">Сохранить</button>', "source")
+            for loc in locations)
+        location_add = render_form("stock_location_save",
+            '<label>Новое место хранения<input name="name" required maxlength="250"></label>'
+            f'<label>Регион<select name="region">{region_options()}</select></label>'
+            '<input type="hidden" name="active" value="1"><button>Добавить место</button>', "fields")
+        aliases = "".join(render_form("stock_location_alias",
+            f'<input type="hidden" name="name" value="{esc(entry["source_name"])}">'
+            f'<label>{esc(entry["source_name"])}<select name="location" required>{location_options()}</select></label>'
+            '<button class="quiet">Связать</button>', "source") for entry in unknown_locations)
+        alias_add = render_form("stock_location_alias",
+            '<label>Название из файла 1С<input name="name" required maxlength="250"></label>'
+            f'<label>Место хранения<select name="location" required>{location_options()}</select></label>'
+            '<button>Связать название</button>', "fields")
+        location_page = ('<section><h2>Регионы и места хранения</h2>'
+            '<p>После изменения справочника загрузите новый полный отчёт, чтобы пересчитать остатки.</p>'
+            f'{"<p class=error>Состав мест изменён. Требуется новый полный отчёт.</p>" if location_stale else ""}'
+            f'<h3>Регионы</h3>{region_forms}{region_add}<h3>Магазины и склады</h3>{location_forms}{location_add}'
+            '<h3>Неизвестные названия в отчёте</h3>'
+            '<p>Свяжите название из 1С с существующим местом или добавьте новое выше. '
+            'Неиспользуемые склады можно оставить без связи.</p>'
+            f'{aliases or "<p>Новых названий нет.</p>"}{alias_add}</section>')
     stock_page = ""
     if managing_stock:
         upload_stock = render_form("import_stock",
@@ -1655,7 +1872,10 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                           f'{check_button}<div class="table"><table><thead><tr><th>Получено (Минск)</th>'
                           '<th>Отправитель</th><th>Тема</th><th>Файл отчёта</th><th>Результат</th></tr></thead>'
                           f'<tbody>{mail_rows}</tbody></table></div>')
-        stock_page = (f'<section><h2>Остатки 1С</h2>{feedback}'
+        structure_link = '<p><a href="?locations=1">Регионы и места хранения</a></p>' if not editor else ""
+        stale_notice = ('<p class="error">Состав мест хранения изменён. Загрузите полный отчёт заново.</p>'
+                        if location_stale else "")
+        stock_page = (f'<section><h2>Остатки 1С</h2>{feedback}{structure_link}{stale_notice}'
                       '<p>Загрузите полный отчёт. Для сопоставленных товаров, отсутствующих в нём, остаток считается нулевым.</p>'
                       f'{upload_stock}{mail_panel}'
                       f'<h3>Несопоставленные артикулы · {len(displayed)} из {len(unmatched)}</h3>'
@@ -1678,6 +1898,8 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         content = add_page
     elif managing_stock:
         content = stock_page
+    elif managing_locations:
+        content = location_page
     return f"""<!doctype html><html lang="ru"><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <title>Монитор закупок</title><style>
@@ -1857,6 +2079,10 @@ class Handler(BaseHTTPRequestHandler):
                     LOCK.release()
                 self.render({"stocks": ["1"]})
                 return
+            if action in {"stock_region_save", "stock_location_save", "stock_location_alias"}:
+                stock_structure_change(data, action)
+                self.render({"locations": ["1"]})
+                return
             else:
                 created = self.change(data, action)
             if action == "add":
@@ -1882,6 +2108,8 @@ class Handler(BaseHTTPRequestHandler):
             query = {}
             if data.get("action") == "market_shop":
                 query["shops"] = ["1"]
+            if data.get("action") in {"stock_region_save", "stock_location_save", "stock_location_alias"}:
+                query["locations"] = ["1"]
             if data.get("action") == "stock_bind":
                 query["stocks"] = ["1"]
                 query["stock_q"] = [data.get("stock_q", "")]

@@ -20,7 +20,7 @@ LOCATIONS = {
 }
 
 
-def parse_stock_workbook(raw):
+def parse_stock_workbook(raw, locations=None, require_all=False, aliases=None, unknown=None, excluded=None):
     """Return product names and regional excess, or reject an unsuitable report."""
     def read_xml(archive, name):
         if archive.getinfo(name).file_size > 24 * 1024 * 1024:
@@ -61,16 +61,18 @@ def parse_stock_workbook(raw):
                                and row.get("D") == "Номенклатура, Характеристика"
                                and row.get("R") == "Излишек"), None)
                 if header is not None:
-                    return aggregate(values[header + 1:])
+                    return aggregate(values[header + 1:], locations, require_all, aliases, unknown, excluded)
     except (BadZipFile, ET.ParseError, OSError, KeyError, IndexError, InvalidOperation) as exc:
         raise ValueError("Не удалось прочитать отчёт 1С") from exc
     raise ValueError("В файле не найдены колонки отчёта 1С")
 
 
-def aggregate(rows):
+def aggregate(rows, locations=None, require_all=False, aliases=None, unknown=None, excluded=None):
+    locations = LOCATIONS if locations is None else locations
+    aliases = {} if aliases is None else aliases
     products = {}
     found = set()
-    region = None
+    location = None
     for row in rows:
         article, name = row.get("A", ""), row.get("D", "")
         if not article:
@@ -78,11 +80,16 @@ def aggregate(rows):
         if not name:
             if article == "<Без обособления>":
                 continue
-            region = LOCATIONS.get(article)
-            if region:
-                found.add(article)
+            canonical = aliases.get(article, article)
+            location = canonical if canonical in locations else None
+            if location:
+                if location in found:
+                    raise ValueError("Одно место хранения встречается в отчёте несколько раз: " + location)
+                found.add(location)
+            elif unknown is not None and article not in (excluded or ()) and 'брак' not in article.casefold():
+                unknown.add(article)
             continue
-        if not region:
+        if not location:
             continue
         if len(article) > 250 or len(name) > 500:
             raise ValueError("Слишком длинный артикул или название")
@@ -92,10 +99,15 @@ def aggregate(rows):
                 raise ValueError("Некорректное количество в колонке «Излишек»")
         except InvalidOperation as exc:
             raise ValueError("Некорректное количество в колонке «Излишек»") from exc
-        product = products.setdefault(article, {"name": name, "regions": {}})
+        product = products.setdefault(article, {"name": name, "regions": {}, "locations": {}})
         if product["name"] != name:
             raise ValueError("Один артикул имеет разные названия")
+        region = locations[location]
         product["regions"][region] = product["regions"].get(region, 0) + int(quantity)
+        product["locations"][location] = product["locations"].get(location, 0) + int(quantity)
+    missing = set(locations) - found
+    if require_all and missing:
+        raise ValueError("В отчёте отсутствуют включённые места хранения: " + "; ".join(sorted(missing)))
     if not found:
         raise ValueError("В отчёте не найдены выбранные склады")
     if not products:

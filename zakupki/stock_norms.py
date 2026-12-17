@@ -1,0 +1,142 @@
+"""Per-product regional and location stock targets."""
+
+import time
+
+
+def initialize(db):
+    db.executescript('''
+        CREATE TABLE IF NOT EXISTS inventory_region_norms (
+            product_id INTEGER NOT NULL, region_id INTEGER NOT NULL,
+            mode TEXT NOT NULL DEFAULT 'region' CHECK(mode IN ('region','locations')),
+            value INTEGER CHECK(value IS NULL OR value >= 0),
+            PRIMARY KEY(product_id,region_id)
+        );
+        CREATE TABLE IF NOT EXISTS inventory_location_norms (
+            product_id INTEGER NOT NULL, location_id INTEGER NOT NULL,
+            value INTEGER CHECK(value IS NULL OR value >= 0),
+            PRIMARY KEY(product_id,location_id)
+        );
+    ''')
+    migrate_legacy(db)
+
+
+def migrate_legacy(db):
+    db.execute('''INSERT OR IGNORE INTO inventory_region_norms(product_id,region_id,mode,value)
+        SELECT h.product_id,g.region_id,'region',CASE g.code
+            WHEN 'minsk' THEN n.minsk WHEN 'gomel' THEN n.gomel WHEN 'mogilev' THEN n.mogilev END
+        FROM inventory_watch_history h JOIN stock_norms n ON n.item=h.watch_item
+        CROSS JOIN stock_legacy_regions g''')
+
+
+def parse_value(raw):
+    raw = (raw or '').strip()
+    if not raw:
+        return None
+    if not raw.isascii() or not raw.isdigit() or len(raw) > 9 or int(raw) > 100000000:
+        raise ValueError('Норматив должен быть целым неотрицательным числом.')
+    return int(raw)
+
+
+def save_region(db, product_id, region_id, mode, region_value, values):
+    if mode not in {'region', 'locations'}:
+        raise ValueError('Выберите режим норматива.')
+    if not db.execute('SELECT 1 FROM inventory_products WHERE id=?', (product_id,)).fetchone():
+        raise ValueError('Товар не найден.')
+    if not db.execute('SELECT 1 FROM stock_regions WHERE id=? AND active=1', (region_id,)).fetchone():
+        raise ValueError('Регион не найден.')
+    value = parse_value(region_value)
+    allowed = {r['id'] for r in db.execute('SELECT id FROM stock_locations WHERE region_id=? AND active=1', (region_id,))}
+    if not set(values).issubset(allowed):
+        raise ValueError('Место хранения не относится к региону.')
+    parsed = {key: parse_value(raw) for key, raw in values.items()}
+    db.execute('''INSERT INTO inventory_region_norms(product_id,region_id,mode,value) VALUES(?,?,?,?)
+        ON CONFLICT(product_id,region_id) DO UPDATE SET mode=excluded.mode,value=excluded.value''',
+        (product_id, region_id, mode, value))
+    db.executemany('''INSERT INTO inventory_location_norms(product_id,location_id,value) VALUES(?,?,?)
+        ON CONFLICT(product_id,location_id) DO UPDATE SET value=excluded.value''',
+        ((product_id, key, val) for key, val in parsed.items()))
+    sync_legacy(db, product_id)
+
+
+def sync_legacy(db, product_id):
+    history = db.execute('SELECT watch_item FROM inventory_watch_history WHERE product_id=?', (product_id,)).fetchone()
+    if not history:
+        return
+    values = {}
+    for r in db.execute('''SELECT g.code,n.mode,n.value,n.region_id FROM stock_legacy_regions g
+        LEFT JOIN inventory_region_norms n ON n.region_id=g.region_id AND n.product_id=?''', (product_id,)):
+        value = r['value']
+        if r['mode'] == 'locations':
+            locations = db.execute('''SELECT n.value FROM stock_locations l LEFT JOIN inventory_location_norms n
+                ON n.location_id=l.id AND n.product_id=? WHERE l.region_id=? AND l.active=1''',
+                (product_id, r['region_id'])).fetchall()
+            value = sum(v['value'] for v in locations) if all(v['value'] is not None for v in locations) else None
+        values[r['code']] = value
+    db.execute('''INSERT INTO stock_norms(item,minsk,gomel,mogilev) VALUES(?,?,?,?)
+        ON CONFLICT(item) DO UPDATE SET minsk=excluded.minsk,gomel=excluded.gomel,mogilev=excluded.mogilev''',
+        (history['watch_item'], values.get('minsk'), values.get('gomel'), values.get('mogilev')))
+
+
+def stock_snapshot(db, category, max_age_hours=72, now=None):
+    """Return stock and norm calculations using a bounded number of queries."""
+    if category not in {'appliances', 'parts'}:
+        raise ValueError('Неизвестный раздел товаров.')
+    states = {row['key']: row['value'] for row in db.execute(
+        "SELECT key,value FROM state WHERE key IN ('stock_checked','stock_locations_checked','stock_locations_stale')")}
+    checked = states.get('stock_checked', 0)
+    now = time.time() if now is None else now
+    expired = bool(checked) and (checked > now or now - checked > max_age_hours * 3600)
+    fresh = bool(checked) and not states.get('stock_locations_stale') and not expired
+    detailed = bool(states.get('stock_locations_checked')) and fresh
+    regions = [dict(r) for r in db.execute('''SELECT r.id,r.name,g.code FROM stock_regions r
+        LEFT JOIN stock_legacy_regions g ON g.region_id=r.id WHERE r.active=1 ORDER BY r.id''')]
+    locations = {}
+    for row in db.execute('SELECT id,name,region_id FROM stock_locations WHERE active=1 ORDER BY region_id,id'):
+        locations.setdefault(row['region_id'], []).append(dict(row))
+    norms = {(r['product_id'], r['region_id']): dict(r) for r in db.execute('SELECT * FROM inventory_region_norms')}
+    location_norms = {(r['product_id'], r['location_id']): r['value'] for r in db.execute('SELECT * FROM inventory_location_norms')}
+    quantities = {(r['article'], r['location_id']): r['quantity'] for r in db.execute('SELECT * FROM stock_location_values')}
+    legacy = {r['article']: dict(r) for r in db.execute('SELECT * FROM stock_articles')} if fresh and not detailed else {}
+    products = db.execute('''SELECT p.id,p.name,p.category,p.watch_item,l.article FROM inventory_products p
+        LEFT JOIN inventory_links l ON l.product_id=p.id
+        LEFT JOIN inventory_ignored i ON i.article=l.article
+        WHERE p.category=? AND i.article IS NULL ORDER BY p.name COLLATE NOCASE,p.id''', (category,)).fetchall()
+    result = []
+    for row in products:
+        product = dict(row)
+        product_regions = []
+        for region in regions:
+            settings = norms.get((row['id'], region['id']), {})
+            mode = settings.get('mode', 'region')
+            region_value = settings.get('value')
+            places = []
+            for loc in locations.get(region['id'], []):
+                quantity = quantities.get((row['article'], loc['id']), 0) if detailed else None
+                target = location_norms.get((row['id'], loc['id']))
+                places.append({**loc, 'stock': quantity, 'norm': target if mode == 'locations' else None,
+                               'stored_norm': target,
+                               'deviation': quantity - target if quantity is not None and target is not None and mode == 'locations' else None})
+            if not fresh:
+                stock = None
+            elif detailed:
+                stock = sum(place['stock'] for place in places)
+            elif row['article'] and region['code']:
+                stock = legacy.get(row['article'], {}).get(region['code'], 0)
+            elif not row['article']:
+                stock = 0
+            else:
+                stock = None
+            target = region_value if mode == 'region' else (
+                sum(place['norm'] for place in places) if all(place['norm'] is not None for place in places) else None)
+            product_regions.append({**region, 'stock': stock, 'norm': target, 'mode': mode,
+                'region_value': region_value, 'places': places,
+                'deviation': stock - target if stock is not None and target is not None else None})
+        product['regions'] = product_regions
+        product['stock'] = sum(r['stock'] for r in product_regions) if fresh and all(r['stock'] is not None for r in product_regions) else None
+        product['norm'] = sum(r['norm'] for r in product_regions) if all(r['norm'] is not None for r in product_regions) else None
+        product['deviation'] = product['stock'] - product['norm'] if product['stock'] is not None and product['norm'] is not None else None
+        result.append(product)
+    return {'products': result, 'regions': regions, 'checked': checked,
+            'stale': bool(states.get('stock_locations_stale')) or expired,
+            'structure_stale': bool(states.get('stock_locations_stale')), 'expired': expired,
+            'max_age_hours': max_age_hours, 'detailed': detailed}

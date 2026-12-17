@@ -1,0 +1,131 @@
+"""Server-rendered stock summaries and norm editing, without client scripts."""
+
+import html
+import urllib.parse
+from datetime import datetime, timezone
+
+
+def esc(value):
+    return html.escape(str(value), quote=True)
+
+
+def display(value, signed=False):
+    if value is None:
+        return '—'
+    return f'{value:+d}' if signed else str(value)
+
+
+def stock_url(category, **params):
+    return '?' + urllib.parse.urlencode({'stock_view': category, **params})
+
+
+def summary(snapshot, category, query):
+    term = query.get('stock_search', [''])[0].strip()[:120]
+    state = query.get('stock_status', [''])[0]
+    region_filter = query.get('stock_region', [''])[0]
+    valid_regions = {r['id'] for r in snapshot['regions']}
+    expanded = {int(x) for x in query.get('open_regions', [''])[0].split(',')
+                if x.isascii() and x.isdigit() and len(x) <= 10 and int(x) in valid_regions}
+    try:
+        region_id = int(region_filter) if region_filter else None
+    except ValueError:
+        region_id = None
+    if region_id not in valid_regions:
+        region_id = None
+    if state not in {'', 'deficit', 'incomplete'}:
+        state = ''
+    def filter_product(p):
+        if term.casefold() not in (p['name'] + ' ' + (p['article'] or '') + ' ' + (p['watch_item'] or '')).casefold():
+            return False
+        values = next((r for r in p['regions'] if r['id'] == region_id), p) if region_id else p
+        return state == '' or (state == 'deficit' and values['deviation'] is not None and values['deviation'] < 0) or (state == 'incomplete' and values['norm'] is None)
+    products = [p for p in snapshot['products'] if filter_product(p)]
+    page_raw = query.get('stock_page', ['1'])[0]
+    page = int(page_raw) if page_raw.isascii() and page_raw.isdigit() and len(page_raw) <= 6 else 1
+    pages = max(1, (len(products) + 49) // 50)
+    page = min(max(page, 1), pages)
+    common = {'stock_search': term, 'stock_status': state, 'stock_region': region_filter,
+              'stock_page': str(page), 'open_regions': ','.join(map(str, sorted(expanded)))}
+    regions = ''.join(f'<option value="{r["id"]}"{" selected" if region_id == r["id"] else ""}>{esc(r["name"])}</option>' for r in snapshot['regions'])
+    filters = (f'<form method="get" class="fields stock-filters"><input type="hidden" name="stock_view" value="{category}">'
+               f'<input type="hidden" name="open_regions" value="{esc(common["open_regions"])}">'
+               f'<label>Поиск товара<input name="stock_search" value="{esc(term)}" placeholder="Название, артикул или ID"></label>'
+               f'<label>Регион<select name="stock_region"><option value="">Все</option>{regions}</select></label>'
+               f'<label>Состояние<select name="stock_status"><option value="">Все</option>'
+               f'<option value="deficit"{" selected" if state == "deficit" else ""}>Ниже норматива</option>'
+               f'<option value="incomplete"{" selected" if state == "incomplete" else ""}>Норматив не заполнен</option>'
+               '</select></label><button>Применить</button></form>')
+    headings = ['<th class="fixed-product">Товар</th>', '<th>Остаток</th>', '<th>Норматив</th>', '<th>Отклонение</th>']
+    region_places = {r['id']: [] for r in snapshot['regions']}
+    if snapshot['products']:
+        region_places = {r['id']: r['places'] for r in snapshot['products'][0]['regions']}
+    for r in snapshot['regions']:
+        selected = set(expanded)
+        selected.symmetric_difference_update({r['id']})
+        href = stock_url(category, **{**common, 'open_regions': ','.join(map(str, sorted(selected)))})
+        expanded_now = r['id'] in expanded
+        action = 'Свернуть' if expanded_now else 'Раскрыть'
+        headings.append(f'<th><a href="{esc(href)}" aria-label="{action} {esc(r["name"])}">'
+                        f'{"−" if expanded_now else "+"} {esc(r["name"])}</a><span class="sub">Отклонение</span></th>')
+        if expanded_now:
+            for loc in region_places[r['id']]:
+                for label in ('Остаток', 'Норматив', 'Отклонение'):
+                    headings.append(f'<th>{esc(loc["name"])}<span class="sub">{label}</span></th>')
+    rows = []
+    for p in products[(page - 1) * 50:page * 50]:
+        detail = stock_url(category, stock_item=p['id'])
+        cells = [f'<td class="fixed-product"><a href="{esc(detail)}">{esc(p["name"])}</a>'
+                 f'<span class="sub">{esc(p["article"] or "Артикул не указан")}</span></td>',
+                 f'<td>{display(p["stock"])}</td>', f'<td>{display(p["norm"])}</td>',
+                 f'<td class="{"deficit" if p["deviation"] is not None and p["deviation"] < 0 else ""}">{display(p["deviation"], True)}</td>']
+        for r in p['regions']:
+            cells.append(f'<td class="{"deficit" if r["deviation"] is not None and r["deviation"] < 0 else ""}">{display(r["deviation"], True)}</td>')
+            if r['id'] in expanded:
+                for loc in r['places']:
+                    cells.extend(f'<td>{display(loc[key], key == "deviation")}</td>' for key in ('stock', 'norm', 'deviation'))
+        rows.append('<tr>' + ''.join(cells) + '</tr>')
+    page_links = []
+    for num, label in ((page-1, '← Назад'), (page+1, 'Далее →')):
+        if 1 <= num <= pages:
+            page_links.append(f'<a href="{esc(stock_url(category, **{**common, "stock_page": str(num)}))}">{label}</a>')
+    pagination = f'<p>Страница {page} из {pages} · {" · ".join(page_links)}</p>'
+    title = 'Запас бытовой техники' if category == 'appliances' else 'Запас запчастей'
+    warning = '<p class="error">Состав мест хранения изменён; требуется новый полный отчёт.</p>' if snapshot['structure_stale'] else ''
+    if snapshot['expired']:
+        warning += f'<p class="error">Остатки не обновлялись более {snapshot["max_age_hours"]} ч или дата отчёта указана в будущем. Требуется новый отчёт.</p>'
+    if not snapshot['checked']:
+        warning += '<p class="sub">Остатки ещё не загружены.</p>'
+    else:
+        date = datetime.fromtimestamp(snapshot['checked'] + 3 * 3600, timezone.utc).strftime('%d.%m.%Y %H:%M')
+        warning += f'<p class="sub">Последний успешный импорт: {date} (Минск).</p>'
+    return (f'<section><h2>{title} · {len(products)}</h2>{warning}{filters}{pagination}'
+            f'<div class="table watch-scroll" role="region" aria-label="Сводный запас" tabindex="0">'
+            f'<table class="stock-summary"><thead><tr>{"".join(headings)}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
+            f'{"" if rows else "<p>По выбранным условиям товаров нет.</p>"}{pagination}</section>')
+
+
+def detail(product, category, render_form):
+    def text(value):
+        return '' if value is None else str(value)
+    forms = []
+    for r in product['regions']:
+        mode = r['mode']
+        locations = ''.join(f'<label>{esc(loc["name"])} · остаток {display(loc["stock"])}'
+            f'<input type="number" min="0" max="100000000" name="loc_{loc["id"]}" value="{text(loc["stored_norm"])}"></label>'
+            for loc in r['places'])
+        fields = (f'<input type="hidden" name="product_id" value="{product["id"]}">'
+            f'<input type="hidden" name="region_id" value="{r["id"]}">'
+            f'<input type="hidden" name="category" value="{category}">'
+            f'<label>Режим<select name="mode"><option value="region"{" selected" if mode == "region" else ""}>Норматив региона</option>'
+            f'<option value="locations"{" selected" if mode == "locations" else ""}>Нормативы мест хранения</option></select></label>'
+            f'<label>Норматив региона<input type="number" min="0" max="100000000" name="region_value" value="{text(r["region_value"])}"></label>'
+            f'{locations}<button>Сохранить</button>')
+        forms.append(f'<details><summary>{esc(r["name"])} · остаток {display(r["stock"])} · '
+                     f'норматив {display(r["norm"])} · отклонение {display(r["deviation"], True)}</summary>'
+                     f'{render_form("inventory_norm_save", fields, "fields")}</details>')
+    return (f'<section><p><a href="{esc(stock_url(category))}">← К сводному запасу</a></p>'
+            f'<h2>{esc(product["name"])}</h2><p>Артикул: {esc(product["article"] or "не указан")}</p>'
+            f'<p>Остаток: {display(product["stock"])} · Норматив: {display(product["norm"])} · '
+            f'Отклонение: {display(product["deviation"], True)}</p>'
+            '<p class="sub">Пустое поле означает, что норматив не задан. Значения другого режима сохраняются.</p>'
+            f'{"".join(forms)}</section>')

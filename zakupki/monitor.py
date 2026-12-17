@@ -32,6 +32,8 @@ from pathlib import Path
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 from stock_import import LOCATIONS, parse_stock_workbook
 import inventory
+import stock_norms as inventory_norms
+import inventory_views
 
 LIMIT = 32 * 1024 * 1024
 DATA = Path(os.getenv("DATA_DIR", "/data"))
@@ -42,7 +44,8 @@ EDITOR_LOGIN = "__Host-purchase_login"
 EDITOR_SESSION_SECONDS = 7 * 86400
 EDITOR_ACTIONS = frozenset({"add", "watch", "remove", "model_bind", "model_clear", "model_missing",
                             "stock_bind", "stock_unbind", "stock_norms", "inventory_add", "inventory_bind",
-                            "inventory_ignore", "inventory_restore", "inventory_unbind", "inventory_update"})
+                            "inventory_ignore", "inventory_restore", "inventory_unbind", "inventory_update",
+                            "inventory_norm_save"})
 IMPORT_LIMIT = 5 * 1024 * 1024
 XLSX_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 LOCK = threading.Lock()
@@ -175,6 +178,7 @@ def initialize():
             db.execute("INSERT OR IGNORE INTO stock_legacy_regions(region_id,code) "
                        "SELECT id,? FROM stock_regions WHERE name=?", (code, name))
         inventory.initialize(db)
+        inventory_norms.initialize(db)
 
 
 def money(value):
@@ -454,6 +458,11 @@ def results(db):
     location_stale = state(db, "stock_locations_stale")
     location_stock = {}
     extra_regions = False
+    inventory_snapshot = inventory_norms.stock_snapshot(db, 'appliances', int(OPTIONS.get('stock_max_age_hours') or 72))
+    inventory_stock = {p['watch_item']: p for p in inventory_snapshot['products']
+                       if p['watch_item']}
+    inventory_watch_items = {r['watch_item'] for r in db.execute(
+        'SELECT watch_item FROM inventory_products WHERE watch_item IS NOT NULL')}
     region_names = {row["code"]: row["name"] for row in db.execute("""
         SELECT g.code,r.name FROM stock_legacy_regions g JOIN stock_regions r ON r.id=g.region_id""")}
     if location_checked and not location_stale:
@@ -498,7 +507,19 @@ def results(db):
                                     if entry["stock_total"] is not None and entry["stock_norm_total"] is not None
                                     else None)
         entry["stock_checked"] = stock_checked
-        entry["stock_stale"] = bool(location_stale)
+        entry["stock_stale"] = inventory_snapshot['stale']
+        summary = inventory_stock.get(row["item"])
+        entry["inventory_product_id"] = summary["id"] if summary else None
+        if summary:
+            entry['stock_summary_regions'] = summary['regions']
+            entry["stock_total"] = summary["stock"]
+            entry["stock_norm_total"] = summary["norm"]
+            entry["stock_deviation"] = summary["deviation"]
+            summary_by_code = {r['code']: r for r in summary['regions'] if r['code']}
+            entry['stock_norms'] = [summary_by_code.get(code, {}).get('norm')
+                                    for code in ('minsk', 'gomel', 'mogilev')]
+        elif row["item"] in inventory_watch_items:
+            entry["stock_total"] = entry["stock_norm_total"] = entry["stock_deviation"] = None
         entry["stock_region_names"] = [region_names.get(key, label) for key, label in
                                        (("minsk", "Минск"), ("gomel", "Гомель"), ("mogilev", "Могилёв"))]
         entry["stock_extra_regions"] = location_stock.get(row["item"], {}).get("extra", []) if not location_stale else []
@@ -815,6 +836,8 @@ def send_goal_alerts():
     for row in rows:
         item = row["item"]
         target_type, target = row["target_type"], row["target"]
+        if not row['stock_article']:
+            continue
         if target is not None and (row["buy"] is None or (target_type != "buy" and row["market"] is None)
                                    or row["stock_deviation"] is None):
             continue
@@ -1036,6 +1059,7 @@ def import_xlsx(raw):
             category=coalesce(nullif(excluded.category,''),watch_metadata.category)""",
             ((item, brand, category) for item, (_, brand, category) in products.items() if brand or category))
         inventory.synchronize_legacy(db)
+        inventory_norms.migrate_legacy(db)
     return inserted, len(products) - inserted, invalid, duplicates
 
 
@@ -1087,6 +1111,7 @@ def import_stock(raw, received=None):
         db.execute("INSERT OR REPLACE INTO state VALUES ('stock_locations_checked',?)", (int(time.time()),))
         db.execute("DELETE FROM state WHERE key='stock_locations_stale'")
         inventory.synchronize_legacy(db)
+        inventory_norms.migrate_legacy(db)
         existing_articles = {row["article"] for row in db.execute("SELECT article FROM stock_bindings")}
         existing_articles.update(row["article"] for row in db.execute("SELECT article FROM inventory_links"))
         existing_articles.update(row["article"] for row in db.execute("SELECT article FROM inventory_ignored"))
@@ -1109,6 +1134,7 @@ def import_stock(raw, received=None):
             if list(candidates.values()).count(item) == 1:
                 db.execute("INSERT INTO stock_bindings VALUES (?,?)", (article, item))
         inventory.synchronize_legacy(db)
+        inventory_norms.migrate_legacy(db)
         db.execute("REPLACE INTO state VALUES('stock_checked',?)", (int(time.time()),))
     return len(products)
 
@@ -1285,15 +1311,15 @@ def poll_stock_mail():
 def stock_table(row, form):
     cells = []
     region_names = row.get("stock_region_names", ["Минск", "Гомель", "Могилёв"])
-    for label, amount_stock, norm in zip(region_names,
-                                         row["stock_regions"], row["stock_norms"]):
+    region_values = ([(r['name'], r['stock'], r['norm']) for r in row['stock_summary_regions']]
+                     if 'stock_summary_regions' in row else
+                     list(zip(region_names, row['stock_regions'], row['stock_norms'])))
+    for label, amount_stock, norm in region_values:
         diff = amount_stock - norm if amount_stock is not None and norm is not None else None
         cells.append(f'<tr><th scope="row">{esc(label)}</th>'
                      f'<td>{esc(amount_stock if amount_stock is not None else "—")}</td>'
                      f'<td>{esc(norm if norm is not None else "—")}</td>'
                      f'<td>{f"{diff:+d}" if diff is not None else "—"}</td></tr>')
-    for label, quantity in row.get("stock_extra_regions", []):
-        cells.append(f'<tr><th scope="row">{esc(label)}</th><td>{quantity}</td><td>Не задан</td><td>—</td></tr>')
     fields = "".join(f'<label>{esc(region)}<input name="{key}" type="number" min="0" step="1" '
                      f'value="{norm if norm is not None else ""}"></label>'
                      for key, region, norm in zip(("minsk", "gomel", "mogilev"),
@@ -1306,13 +1332,15 @@ def stock_table(row, form):
     stamp = (datetime.fromtimestamp(row["stock_checked"] + 3 * 3600, timezone.utc).strftime("%d.%m.%Y %H:%M")
              if row["stock_checked"] else "файл ещё не загружен")
     if row.get("stock_stale"):
-        stamp += " · места хранения изменены, загрузите полный отчёт заново"
+        stamp += " · данные неактуальны, загрузите полный отчёт заново"
     article = f'Артикул 1С · {esc(row["stock_article"])}' if row["stock_article"] else "Артикул 1С не сопоставлен"
+    all_norms = (f'<p><a href="{esc(inventory_views.stock_url("appliances", stock_item=row["inventory_product_id"]))}">'
+                 'Нормативы по всем регионам и местам хранения</a></p>' if row.get('inventory_product_id') else '')
     return (f'<h3>Остатки и нормативы</h3><p class="sub">Загрузка 1С · {stamp}</p>'
             f'<p class="sub">{article}. Незаполненный норматив не участвует в общем отклонении.</p>'
             '<div class="table"><table><thead><tr><th>Город</th><th>Остаток</th>'
             '<th>Норматив</th><th>Отклонение</th></tr></thead>'
-            f'<tbody>{"".join(cells)}</tbody></table></div>{edit}{binding}')
+            f'<tbody>{"".join(cells)}</tbody></table></div>{edit}{all_norms}{binding}')
 
 
 def model_chooser(selected, models, term, checked, form):
@@ -1576,8 +1604,12 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     managing_stock = not item and query.get("stocks") == ["1"]
     managing_locations = not editor and not item and query.get("locations") == ["1"]
     managing_inventory = not item and query.get("manage_inventory") == ["1"]
+    stock_category = query.get("stock_view", [""])[0] if not item else ""
+    if stock_category not in {"appliances", "parts"}:
+        stock_category = ""
+    stock_product = query.get("stock_item", [""])[0]
     stock_search = query.get("stock_q", [""])[0].strip()[:120]
-    adding_product = not (item or managing_shops or managing_stock or managing_locations or managing_inventory) and (
+    adding_product = not (item or managing_shops or managing_stock or managing_locations or managing_inventory or stock_category) and (
         query.get("add") == ["1"] or "q" in query or addition is not None
         or "import_result" in query or "add_error" in query
     )
@@ -1598,6 +1630,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         locations = db.execute("SELECT id,name,region_id,active FROM stock_locations ORDER BY region_id,name").fetchall() if managing_locations else []
         unknown_locations = db.execute("SELECT source_name FROM stock_unknown_locations ORDER BY source_name").fetchall() if managing_locations else []
         location_stale = state(db, "stock_locations_stale") if managing_stock or managing_locations else 0
+        stock_snapshot = inventory_norms.stock_snapshot(db, stock_category, int(OPTIONS.get('stock_max_age_hours') or 72)) if stock_category else None
         inventory_products = db.execute("""SELECT p.id,p.name,p.category,p.watch_item,l.article
             FROM inventory_products p LEFT JOIN inventory_links l ON l.product_id=p.id
             ORDER BY p.name COLLATE NOCASE,p.id""").fetchall() if managing_inventory else []
@@ -1661,7 +1694,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
             add_feedback = (f'<p class="add-feedback" role="status"><strong>{label}.</strong> '
                             f'<a href="{esc(link)}">{esc(added["name"])} · ID {esc(added_item)}</a></p>')
     cards = []
-    on_dashboard = not (item or managing_shops or adding_product or managing_stock or managing_locations or managing_inventory)
+    on_dashboard = not (item or managing_shops or adding_product or managing_stock or managing_locations or managing_inventory or stock_category)
     visible_rows, watch_filters = watch_view(rows, query) if on_dashboard else ([], {})
     controls = watch_controls(rows, watch_filters) if rows and watch_filters else ""
     for row in visible_rows:
@@ -1672,12 +1705,20 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         subtitle = f'<span class="sub">{esc(identifier)}</span>'
         buy, low, market, target, status = watch_metrics(row)
         note = f'<a href="{esc(detail)}#product-details">{esc(row["note"] or "Добавить комментарий")}</a>'
+        stock_link = (inventory_views.stock_url('appliances', stock_item=row['inventory_product_id'])
+                      if row['inventory_product_id'] else '')
+        stock_value = esc(row["stock_total"] if row["stock_total"] is not None else
+                          "Нет сопоставления" if row["stock_checked"] and not row["stock_article"] else "Нет данных")
+        deviation = f'{row["stock_deviation"]:+d}' if row["stock_deviation"] is not None else "—"
+        if stock_link:
+            stock_value = f'<a href="{esc(stock_link)}">{stock_value}</a>'
+            deviation = f'<a href="{esc(stock_link)}">{deviation}</a>'
         cards.append(f'<tr><td><a href="{esc(detail)}#product-details">{esc(row["name"])}</a>'
                      f'{subtitle}</td>'
                      f'<td>{buy}</td><td>{low}</td><td>{market}</td>'
-                     f'<td>{esc(row["stock_total"] if row["stock_total"] is not None else "Нет сопоставления" if row["stock_checked"] and not row["stock_article"] else "Нет данных")}</td>'
+                     f'<td>{stock_value}</td>'
                      f'<td>{esc(row["stock_norm_total"] if row["stock_norm_total"] is not None else "Не заполнен")}</td>'
-                     f'<td>{f"{row["stock_deviation"]:+d}" if row["stock_deviation"] is not None else "—"}</td>'
+                     f'<td>{deviation}</td>'
                      f'<td>{target}</td><td>{status}</td><td class="note">{note}</td><td>{action}</td></tr>')
     roles = {"unassigned": "Автоматически", "supplier": "Поставщик", "ignored": "Не учитывать"}
     source_forms = []
@@ -2036,6 +2077,10 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         content = location_page
     elif managing_inventory:
         content = inventory_page
+    elif stock_category:
+        selected_product = next((p for p in stock_snapshot['products'] if str(p['id']) == stock_product), None)
+        content = (inventory_views.detail(selected_product, stock_category, render_form) if selected_product else
+                   inventory_views.summary(stock_snapshot, stock_category, query))
     return f"""<!doctype html><html lang="ru"><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <title>Монитор закупок</title><style>
@@ -2071,6 +2116,12 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     .signal-2{{background:#fff0cf;color:#704600}} .signal-3{{background:#e8eff9;color:#234566}}
     .watch-table{{min-width:1300px;table-layout:auto;font-variant-numeric:tabular-nums}}
     .watch-scroll{{max-height:70vh;max-height:70dvh}}
+    .stock-summary{{width:max-content;min-width:100%;font-variant-numeric:tabular-nums}}
+    .stock-summary th,.stock-summary td{{white-space:normal;min-width:110px;max-width:210px;vertical-align:top}}
+    .stock-summary thead th{{position:sticky;top:0;z-index:2;background:#f7faf9}}
+    .stock-summary .fixed-product{{position:sticky;left:0;z-index:1;min-width:200px;background:white}}
+    .stock-summary thead .fixed-product{{z-index:3;background:#f7faf9}}
+    .stock-summary .deficit{{color:#9b2828;font-weight:700}}
     .watch-table thead th{{position:sticky;top:0;z-index:1;background:#f7faf9;
       box-shadow:inset 0 -1px #dce6e3}}
     .watch-table th,.watch-table td{{padding:10px 8px;white-space:normal;overflow-wrap:anywhere;vertical-align:middle}}
@@ -2115,7 +2166,8 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     .history-period{{margin-top:8px;padding:10px 14px}}
     </style><main><header><div><h1><a href="?">Монитор закупок</a></h1><p>ShopManager · {refreshed}<br>
     Конкуренты · {market_time} · {currency}{shops_link}</p></div>
-    <div class="header-actions">{add_link}{sync_button}</div></header>
+    <div class="header-actions"><a class="quiet primary-link" href="?stock_view=appliances">Запас техники</a>
+    <a class="quiet primary-link" href="?stock_view=parts">Запас запчастей</a>{add_link}{sync_button}</div></header>
     {navigation}{problem}{form_problem if item else ""}
     {content}
     </main></html>"""
@@ -2179,7 +2231,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(413)
                 return
             pairs = urllib.parse.parse_qsl(self.rfile.read(length).decode(),
-                                          keep_blank_values=True, max_num_fields=100)
+                                          keep_blank_values=True, max_num_fields=1000)
             data = dict(pairs)
             token = data.get("token", "").encode("utf-8")
             if not secrets.compare_digest(token, self.csrf_token.encode("ascii")):
@@ -2220,6 +2272,33 @@ class Handler(BaseHTTPRequestHandler):
             if action in {"stock_region_save", "stock_location_save", "stock_location_alias"}:
                 stock_structure_change(data, action)
                 self.render({"locations": ["1"]})
+                return
+            if action == "inventory_norm_save":
+                product = data.get('product_id', '')
+                region = data.get('region_id', '')
+                category = data.get('category', '')
+                if (not product.isascii() or not product.isdigit() or len(product) > 10 or
+                        not region.isascii() or not region.isdigit() or len(region) > 10 or
+                        category not in {'appliances', 'parts'}):
+                    raise FormError('Выберите товар и регион.')
+                values = {}
+                for key, value in pairs:
+                    if key.startswith('loc_'):
+                        ident = key[4:]
+                        if not ident.isascii() or not ident.isdigit() or len(ident) > 10 or int(ident) in values:
+                            raise FormError('Некорректное место хранения.')
+                        values[int(ident)] = value
+                try:
+                    with database() as db:
+                        db.execute('BEGIN IMMEDIATE')
+                        if not db.execute('SELECT 1 FROM inventory_products WHERE id=? AND category=?',
+                                          (int(product), category)).fetchone():
+                            raise ValueError('Товар не найден.')
+                        inventory_norms.save_region(db, int(product), int(region), data.get('mode'),
+                                                    data.get('region_value'), values)
+                except ValueError as exc:
+                    raise FormError(str(exc)) from None
+                self.render({'stock_view': [category], 'stock_item': [product]})
                 return
             if action in {"inventory_add", "inventory_update", "inventory_bind", "inventory_unbind", "inventory_ignore", "inventory_restore"}:
                 try:
@@ -2282,6 +2361,9 @@ class Handler(BaseHTTPRequestHandler):
                 query["stock_q"] = [data.get("stock_q", "")]
                 query["inventory_filter"] = [data.get("inventory_filter", "")]
                 query["stock_page"] = [data.get("stock_page", "1")]
+            if data.get('action') == 'inventory_norm_save':
+                query['stock_view'] = [data.get('category', '')]
+                query['stock_item'] = [data.get('product_id', '')]
             if data.get("action") == "stock_bind":
                 query["stocks"] = ["1"]
                 query["stock_q"] = [data.get("stock_q", "")]
@@ -2390,8 +2472,19 @@ class Handler(BaseHTTPRequestHandler):
                 if any(value and (not value.isascii() or not value.isdigit() or int(value) > 100000000)
                        for value in values):
                     raise FormError("Нормативы должны быть целыми неотрицательными числами.")
-                db.execute("REPLACE INTO stock_norms VALUES (?,?,?,?)",
-                           (item, *(int(value) if value else None for value in values)))
+                inventory.synchronize_legacy(db)
+                inventory_norms.migrate_legacy(db)
+                product = db.execute("SELECT id FROM inventory_products WHERE watch_item=?", (item,)).fetchone()
+                current = next((p for p in inventory_norms.stock_snapshot(db, 'appliances')['products']
+                                if p['id'] == product['id']), None)
+                by_code = {r['code']: r['norm'] for r in current['regions'] if r['code']} if current else {}
+                previous = [by_code.get(code) for code in ('minsk', 'gomel', 'mogilev')]
+                for code, value, old in zip(("minsk", "gomel", "mogilev"), values, previous):
+                    if (int(value) if value else None) == old:
+                        continue
+                    region = db.execute("SELECT region_id FROM stock_legacy_regions WHERE code=?", (code,)).fetchone()
+                    if region:
+                        inventory_norms.save_region(db, product["id"], region["region_id"], 'region', value, {})
             elif action == "remove":
                 inventory.synchronize_legacy(db)
                 db.execute("UPDATE inventory_products SET watch_item=NULL WHERE watch_item=?", (item,))
@@ -2414,6 +2507,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise FormError("Для этого ID нет названия в каталоге. Введите название товара.")
                 created = db.execute("INSERT OR IGNORE INTO watch(item,name) VALUES(?,?)", (item, name)).rowcount == 1
                 inventory.synchronize_legacy(db)
+                inventory_norms.migrate_legacy(db)
                 return created
             elif action in {"model_bind", "model_clear", "model_missing"}:
                 if not db.execute("SELECT 1 FROM watch WHERE item=?", (item,)).fetchone():

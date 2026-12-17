@@ -67,6 +67,20 @@ class StockFoundationTests(unittest.TestCase):
             self.assertEqual(tuple(db.execute('SELECT * FROM stock_articles').fetchone()), before)
             self.assertEqual(db.execute('SELECT sum(quantity) FROM stock_location_values').fetchone()[0], 45)
 
+    def test_complete_report_with_no_products_sets_stock_to_zero(self):
+        rows = []
+        for name in LOCATIONS:
+            rows.extend([{'A': name}, {'A': 'ABC123', 'D': 'Товар', 'R': '1'}])
+        monitor.Handler.change(object(), {'item': 'sku', 'name': 'Модель ABC123'}, 'add')
+        with monitor.database() as db:
+            product_id = db.execute("SELECT id FROM inventory_products WHERE watch_item='sku'").fetchone()[0]
+            inventory.bind_article(db, 'ABC123', product_id)
+        monitor.import_stock(workbook(rows))
+        self.assertEqual(monitor.import_stock(workbook([{'A': name} for name in LOCATIONS])), 0)
+        with monitor.database() as db:
+            self.assertEqual(monitor.results(db)[0]['stock_total'], 0)
+            self.assertEqual(db.execute('SELECT count(*) FROM stock_location_values').fetchone()[0], 0)
+
     def test_initialization_preserves_legacy_data_and_can_repeat(self):
         with tempfile.TemporaryDirectory() as old_dir:
             monitor.DATA = Path(old_dir)

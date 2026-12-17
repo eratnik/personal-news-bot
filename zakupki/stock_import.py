@@ -110,6 +110,6 @@ def aggregate(rows, locations=None, require_all=False, aliases=None, unknown=Non
         raise ValueError("В отчёте отсутствуют включённые места хранения: " + "; ".join(sorted(missing)))
     if not found:
         raise ValueError("В отчёте не найдены выбранные склады")
-    if not products:
+    if not products and not require_all:
         raise ValueError("В отчёте нет товаров выбранных складов")
     return products

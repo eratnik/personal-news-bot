@@ -22,7 +22,8 @@ def codes(title):
         return len(k) >= 4 and any(c.isalpha() for c in k) and any(c.isdigit() for c in k)
     result = {key(token) for token in words if looks_like_model(token)}
     for left, right in zip(words, words[1:]):
-        if left.isalpha() and len(left) <= 5 and right.isdigit() and looks_like_model(left + right):
+        if (left.isalpha() and len(left) <= 5 and re.fullmatch(r'\d[\w./-]*', right)
+                and looks_like_model(left + right)):
             result.add(key(left + right))
     return result
 

@@ -41,6 +41,14 @@ class RegistryMatchTests(unittest.TestCase):
         self.assertNotIn('<script>', markup)
         self.assertIn('&lt;script&gt;', markup)
 
+    def test_spaced_and_cyrillic_model_codes_are_compared(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'records.json'
+            path.write_text(json.dumps({'version': 1, 'records': [
+                {'title': '1. Морозильник ATLANT MX 2822-80', 'measure': 'Запрет',
+                 'url': 'https://danger.gskp.by/products-registry?year_number=1'}]}, ensure_ascii=False), encoding='utf8')
+            self.assertEqual(len(registry_match.lookup('ATLANT МХ-2822-80', path)), 1)
+
 
 if __name__ == '__main__':
     unittest.main()

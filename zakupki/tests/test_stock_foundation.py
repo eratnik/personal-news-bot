@@ -665,6 +665,19 @@ class StockFoundationTests(unittest.TestCase):
         self.assertNotIn('Несопоставленные артикулы', stocks)
         self.assertIn('stock_location_save', monitor.EDITOR_ACTIONS)
 
+    def test_header_stock_time_and_product_mapping_navigation(self):
+        monitor.Handler.change(object(), {'item': 'sku', 'name': 'Модель ABC123'}, 'add')
+        with monitor.database() as db:
+            db.execute("INSERT OR REPLACE INTO state VALUES ('stock_checked', 1735689600)")
+        home = monitor.page({}, editor=True)
+        self.assertIn('Остатки 1С · 01.01.2025 03:00 (Минск)', home)
+        self.assertNotIn('Конкуренты · источник не настроен · BYN', home)
+        self.assertNotIn('href="?add=1">Добавить товар</a>', home)
+        card = monitor.page({'item': ['sku']}, editor=True)
+        self.assertIn('?manage_inventory=1&amp;inventory_filter=unmatched', card)
+        inventory_page = monitor.page({'manage_inventory': ['1']}, editor=True)
+        self.assertIn('Добавить товар из ShopManager или импортировать избранное', inventory_page)
+
     def test_rename_location_keeps_original_1c_alias(self):
         original = next(iter(LOCATIONS))
         with monitor.database() as db:

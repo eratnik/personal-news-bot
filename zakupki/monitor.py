@@ -1431,7 +1431,7 @@ def stock_table(row, form):
                 f'{fields}<button>Сохранить нормативы</button>', "fields")
     binding = (form("stock_unbind", f'<input type="hidden" name="item" value="{esc(row["item"])}">'
                     '<button class="quiet">Снять сопоставление</button>') if row["stock_article"] else
-               '<p><a href="?stocks=1">Сопоставить артикул 1С</a></p>')
+               '<p><a href="?manage_inventory=1&amp;inventory_filter=unmatched">Сопоставить ID 1С</a></p>')
     stamp = (datetime.fromtimestamp(row["stock_checked"] + 3 * 3600, timezone.utc).strftime("%d.%m.%Y %H:%M")
              if row["stock_checked"] else "файл ещё не загружен")
     if row.get("stock_stale"):
@@ -1739,6 +1739,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     with database() as db:
         checked = state(db, "checked")
         market_checked = state(db, "market_checked")
+        stock_checked = state(db, "stock_checked")
         latest = db.execute("SELECT max(id) FROM snapshots").fetchone()[0]
         rows = results(db)
         unmatched = db.execute("""SELECT a.article,a.name FROM stock_articles a
@@ -1794,6 +1795,8 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         details = purchase_history(db, item, cutoff) if item and not choosing else []
         chart = price_charts(db, details, selected["market_title"] if selected else None, cutoff) if item and not choosing else ""
     refreshed = datetime.fromtimestamp(checked, timezone.utc).strftime("%d.%m.%Y %H:%M UTC") if checked else "ожидается"
+    stock_time = (datetime.fromtimestamp(stock_checked + 3 * 3600, timezone.utc).strftime("%d.%m.%Y %H:%M (Минск)")
+                  if stock_checked else "ещё не загружены")
     market_time = "источник не настроен" if editor else "укажите ссылку в разделе «Источники данных»"
     if OPTIONS.get("competitor_url"):
         market_time = datetime.fromtimestamp(market_checked, timezone.utc).strftime(
@@ -2126,7 +2129,9 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                  f'<input type="hidden" name="stock_page" value="{page_number}">'
                  '<button name="action" value="inventory_ignore">Добавить выбранные в игнор</button> '
                  '<button class="quiet" name="action" value="inventory_restore">Вернуть выбранные из игнора</button></form>')
-        inventory_page = (f'<section><h2>Товары и сопоставления</h2><h3>Добавить товар вручную</h3>{manual_add}'
+        inventory_page = (f'<section><h2>Товары и сопоставления</h2>'
+            '<p><a href="?add=1">Добавить товар из ShopManager или импортировать избранное</a></p>'
+            f'<h3>Добавить товар вручную</h3>{manual_add}'
             '<p class="sub">Товар можно добавить без остатка и без связи с мониторингом цен.</p>'
             f'<details><summary>Товары без артикула · {len(no_article)}</summary>'
             f'<ul>{unlinked_products or "<li>Таких товаров нет.</li>"}</ul></details>'
@@ -2208,8 +2213,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         card_url = esc("?" + urllib.parse.urlencode({"item": item}) + "#product-details")
         navigation = f'<p><a href="{card_url}">← К карточке товара</a></p>'
     shops_link = '<br><a href="?shops=1">Настроить магазины</a>' if on_dashboard and not editor else ""
-    add_link = ('<a class="primary-link" href="?add=1">Добавить товар</a>'
-                '<a class="quiet primary-link" href="?stocks=1">Остатки 1С</a>') if on_dashboard else ""
+    add_link = '<a class="quiet primary-link" href="?stocks=1">Остатки 1С</a>' if on_dashboard else ""
     content = dashboard
     if item:
         content = chooser or history
@@ -2321,7 +2325,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     .supplier-day[open] .table{{margin-top:8px}}
     .history-period{{margin-top:8px;padding:10px 14px}}
     </style><main><header><div><h1><a href="?">Монитор закупок</a></h1><p>ShopManager · {refreshed}<br>
-    Конкуренты · {market_time} · {currency}{shops_link}</p></div>
+    Конкуренты · {market_time}<br>Остатки 1С · {stock_time}{shops_link}</p></div>
     <div class="header-actions"><a class="quiet primary-link" href="?stock_view=appliances">Запас техники</a>
     <a class="quiet primary-link" href="?stock_view=parts">Запас запчастей</a>{registry_link}{add_link}{sync_button}
     <a href="?settings=1" class="quiet settings-link" aria-label="Загрузка и настройки" title="Загрузка и настройки">⚙</a></div></header>

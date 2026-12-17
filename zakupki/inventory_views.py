@@ -56,7 +56,8 @@ def summary(snapshot, category, query):
                f'<option value="deficit"{" selected" if state == "deficit" else ""}>Ниже норматива</option>'
                f'<option value="incomplete"{" selected" if state == "incomplete" else ""}>Норматив не заполнен</option>'
                '</select></label><button>Применить</button></form>')
-    headings = ['<th class="fixed-product">Товар</th>', '<th>Остаток</th>', '<th>Норматив</th>', '<th>Отклонение</th>']
+    headings = ['<th rowspan="2" class="fixed-product">Товар</th>', '<th rowspan="2">Остаток</th>', '<th rowspan="2">Запас</th>', '<th rowspan="2">Отклонение</th>']
+    subheadings = []
     region_places = {r['id']: [] for r in snapshot['regions']}
     if snapshot['products']:
         region_places = {r['id']: r['places'] for r in snapshot['products'][0]['regions']}
@@ -66,12 +67,12 @@ def summary(snapshot, category, query):
         href = stock_url(category, **{**common, 'open_regions': ','.join(map(str, sorted(selected)))})
         expanded_now = r['id'] in expanded
         action = 'Свернуть' if expanded_now else 'Раскрыть'
-        headings.append(f'<th><a href="{esc(href)}" aria-label="{action} {esc(r["name"])}">'
+        headings.append(f'<th rowspan="2"><a href="{esc(href)}" aria-label="{action} {esc(r["name"])}">'
                         f'{"−" if expanded_now else "+"} {esc(r["name"])}</a><span class="sub">Отклонение</span></th>')
         if expanded_now:
             for loc in region_places[r['id']]:
-                for label in ('Остаток', 'Норматив', 'Отклонение'):
-                    headings.append(f'<th>{esc(loc["name"])}<span class="sub">{label}</span></th>')
+                headings.append(f'<th colspan="3" class="location-heading" title="{esc(loc["name"])}">{esc(loc["name"])}</th>')
+                subheadings.extend(f'<th class="stock-subheading">{label}</th>' for label in ('Остаток', 'Запас', 'Отклонение'))
     rows = []
     for p in products[(page - 1) * 50:page * 50]:
         detail = stock_url(category, stock_item=p['id'])
@@ -103,7 +104,7 @@ def summary(snapshot, category, query):
         warning += f'<p class="sub">Последний успешный импорт: {date} (Минск).</p>'
     return (f'<section><h2>{title} · {len(products)}</h2>{warning}{filters}{pagination}'
             f'<div class="table watch-scroll" role="region" aria-label="Сводный запас" tabindex="0">'
-            f'<table class="stock-summary"><thead><tr>{"".join(headings)}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
+            f'<table class="stock-summary"><thead><tr>{"".join(headings)}</tr><tr>{"".join(subheadings)}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
             f'{"" if rows else "<p>По выбранным условиям товаров нет.</p>"}{pagination}</section>')
 
 

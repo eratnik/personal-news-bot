@@ -628,6 +628,18 @@ class StockFoundationTests(unittest.TestCase):
             monitor.send_goal_alerts()
             send.assert_not_called()
 
+    def test_goal_signals_describe_deficit_and_critical_stock(self):
+        row = {'buy': 5000, 'target': 6000, 'target_type': 'buy', 'low_90': 5000,
+               'market': None, 'stock_stale': False, 'stock_total': 7,
+               'stock_norm_total': 10, 'stock_deviation': -3, 'stock_summary_regions': []}
+        self.assertEqual(monitor.decision(row)[0], 'Цель достигнута, требуется пополнение')
+        row.update(stock_total=5, stock_deviation=-5)
+        self.assertEqual(monitor.decision(row)[0], 'Цель достигнута, критичные остатки')
+        row.update(stock_total=8, stock_deviation=-2, stock_summary_regions=[{'places': [{'stock': 0, 'norm': 1}]}])
+        self.assertEqual(monitor.decision(row)[0], 'Цель достигнута, критичные остатки')
+        row['stock_stale'] = True
+        self.assertEqual(monitor.decision(row)[0], 'Цель достигнута')
+
     def test_workspace_navigation_and_settings_are_separate(self):
         with patch.dict(monitor.OPTIONS, {'registry_app_url': 'https://registry.example.test/'}, clear=True):
             home = monitor.page({})
@@ -642,6 +654,30 @@ class StockFoundationTests(unittest.TestCase):
             editor = monitor.page({'settings': ['1']}, editor=True)
             self.assertNotIn('<h2>Источники данных</h2>', editor)
             self.assertIn('Товары и сопоставления', editor)
+
+    def test_editor_can_find_locations_and_mail_without_duplicate_mapping_list(self):
+        settings = monitor.page({'settings': ['1']}, editor=True)
+        self.assertIn('Регионы, магазины и склады', settings)
+        locations = monitor.page({'locations': ['1']}, editor=True)
+        self.assertIn('Короткое название', locations)
+        stocks = monitor.page({'stocks': ['1']}, editor=True)
+        self.assertIn('Проверить почту сейчас', stocks)
+        self.assertNotIn('Несопоставленные артикулы', stocks)
+        self.assertIn('stock_location_save', monitor.EDITOR_ACTIONS)
+
+    def test_rename_location_keeps_original_1c_alias(self):
+        original = next(iter(LOCATIONS))
+        with monitor.database() as db:
+            location = db.execute('SELECT id,region_id FROM stock_locations WHERE name=?', (original,)).fetchone()
+            ident, region = location['id'], location['region_id']
+        monitor.stock_structure_change({'id': str(ident), 'name': 'Магазин 1',
+                                        'region': str(region), 'active': '1'}, 'stock_location_save')
+        rows = []
+        for name in LOCATIONS:
+            rows.extend([{'A': name}, {'A': 'ABC123', 'D': 'Товар', 'R': '1'}])
+        self.assertEqual(monitor.import_stock(workbook(rows)), 1)
+        with monitor.database() as db:
+            self.assertEqual(db.execute('SELECT quantity FROM stock_location_values WHERE article=? AND location_id=?', ('ABC123', ident)).fetchone()[0], 1)
 
     def test_stock_alert_once_per_deficit_episode_and_no_price_dependency(self):
         rows = []

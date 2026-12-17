@@ -46,7 +46,8 @@ EDITOR_SESSION_SECONDS = 7 * 86400
 EDITOR_ACTIONS = frozenset({"add", "watch", "remove", "model_bind", "model_clear", "model_missing",
                             "stock_bind", "stock_unbind", "stock_norms", "inventory_add", "inventory_bind",
                             "inventory_ignore", "inventory_restore", "inventory_unbind", "inventory_update",
-                            "inventory_norm_save"})
+                            "inventory_norm_save", "check_stock_mail", "stock_region_save",
+                            "stock_location_save", "stock_location_alias"})
 IMPORT_LIMIT = 5 * 1024 * 1024
 XLSX_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 LOCK = threading.Lock()
@@ -540,6 +541,18 @@ def decision(row):
         reached = "Цель достигнута"
         if row["low_90"] is not None and row["buy"] > row["low_90"]:
             reached = "Цель достигнута, за 90 дней было дешевле"
+        if not row.get("stock_stale"):
+            stock, norm = row.get("stock_total"), row.get("stock_norm_total")
+            critical_place = any(place.get('stock') == 0 and (place.get('norm') or 0) > 0
+                                 for region in row.get('stock_summary_regions', [])
+                                 for place in region.get('places', []))
+            if critical_place or (stock is not None and norm is not None and norm > 0 and stock * 2 <= norm):
+                reached = 'Цель достигнута, критичные остатки'
+            elif row.get('stock_deviation') is not None and row['stock_deviation'] < 0:
+                reached = 'Цель достигнута, требуется пополнение'
+        if (reached in {'Цель достигнута, критичные остатки', 'Цель достигнута, требуется пополнение'}
+                and row['low_90'] is not None and row['buy'] > row['low_90']):
+            reached += ' · за 90 дней было дешевле'
         if mode == "buy":
             if row["buy"] <= target:
                 return reached, 1
@@ -1709,7 +1722,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     choosing = query.get("choose") == ["1"]
     managing_shops = not editor and not item and query.get("shops") == ["1"]
     managing_stock = not item and query.get("stocks") == ["1"]
-    managing_locations = not editor and not item and query.get("locations") == ["1"]
+    managing_locations = not item and query.get("locations") == ["1"]
     managing_inventory = not item and query.get("manage_inventory") == ["1"]
     managing_settings = not item and query.get("settings") == ["1"]
     stock_category = query.get("stock_view", [""])[0] if not item else ""
@@ -1807,7 +1820,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     controls = watch_controls(rows, watch_filters) if rows and watch_filters else ""
     for row in visible_rows:
         action = render_form("remove", f'<input type="hidden" name="item" value="{esc(row["item"])}">'
-                      f'<button class="quiet" aria-label="Убрать из списка: {esc(row["name"])}">Убрать</button>')
+                      f'<button class="remove-icon" title="Убрать из списка наблюдения" aria-label="Убрать из списка: {esc(row["name"])}">⊘</button>')
         detail = "?" + urllib.parse.urlencode({"item": row["item"]})
         identifier = f'ID {row["item"]}'
         subtitle = f'<span class="sub">{esc(identifier)}</span>'
@@ -1944,7 +1957,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                          + "</section>")
     dashboard = (f'<section id="watchlist"><h2>Список наблюдения · {len(visible_rows)} из {len(rows)}</h2>'
                  f'{controls}{table}</section>')
-    location_settings = '<li><a href="?locations=1">Регионы и места хранения</a></li>' if not editor else ''
+    location_settings = '<li><a href="?locations=1">Регионы, магазины и склады</a></li>'
     settings_page = ('<section><h2>Загрузка и настройки</h2><ul>'
                      '<li><a href="?stocks=1">Загрузить остатки 1С и проверить почту</a></li>'
                      '<li><a href="?manage_inventory=1">Товары и сопоставления</a></li>'
@@ -1990,7 +2003,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                 f'<option value="{loc["id"]}">{esc(loc["name"])}</option>' for loc in locations)
         location_forms = "".join(render_form("stock_location_save",
             f'<input type="hidden" name="id" value="{loc["id"]}">'
-            f'<label>Место хранения<input name="name" required maxlength="250" value="{esc(loc["name"])}"></label>'
+            f'<label>Короткое название<input name="name" required maxlength="250" value="{esc(loc["name"])}"></label>'
             f'<label>Регион<select name="region">{region_options(loc["region_id"])}</select></label>'
             f'<label>Состояние<select name="active"><option value="1"{" selected" if loc["active"] else ""}>'
             f'Учитывается</option><option value="0"{" selected" if not loc["active"] else ""}>'
@@ -2009,7 +2022,8 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
             f'<label>Место хранения<select name="location" required>{location_options()}</select></label>'
             '<button>Связать название</button>', "fields")
         location_page = ('<section><h2>Регионы и места хранения</h2>'
-            '<p>После изменения справочника загрузите новый полный отчёт, чтобы пересчитать остатки.</p>'
+            '<p>Здесь можно добавить магазин или склад, изменить его регион и короткое название. '
+            'Исходное название из 1С сохраняется для сопоставления. После изменения загрузите новый полный отчёт.</p>'
             f'{"<p class=error>Состав мест изменён. Требуется новый полный отчёт.</p>" if location_stale else ""}'
             f'<h3>Регионы</h3>{region_forms}{region_add}<h3>Магазины и склады</h3>{location_forms}{location_add}'
             '<h3>Неизвестные названия в отчёте</h3>'
@@ -2026,7 +2040,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                 return False
             if filter_kind == "ignored":
                 return bool(row["ignored"])
-            if row["ignored"]:
+            if filter_kind and row["ignored"]:
                 return False
             return (filter_kind == "" or (filter_kind == "unmatched" and row["product_id"] is None)
                     or (filter_kind == "linked" and row["product_id"] is not None))
@@ -2072,8 +2086,8 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                 f'<input type="hidden" name="stock_q" value="{esc(stock_search)}">'
                 f'<input type="hidden" name="inventory_filter" value="{esc(filter_kind)}">'
                 f'<input type="hidden" name="stock_page" value="{page_number}">'
-                '<label>Товар<input name="product" list="inventory-products" required '
-                'placeholder="Название или #ID"></label>'
+                '<label>Найти товар в рабочем месте<input name="product" list="inventory-products" required '
+                'placeholder="Название или #ID товара"></label>'
                 '<label><input type="checkbox" name="replace" value="1"> Изменить существующие связи</label>'
                 '<button class="quiet">Сопоставить</button>', "source")
             unbind = (render_form("inventory_unbind",
@@ -2091,12 +2105,13 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                 '<label>Раздел<select name="category"><option value="appliances">Бытовая техника</option>'
                 '<option value="parts">Запчасти</option></select></label><button class="quiet">Добавить</button>', "source")
                 if article["product_id"] is None and not article["ignored"] else "")
-            row_html.append(f'<div class="source"><input form="inventory-batch" type="checkbox" name="article" '
-                f'value="{esc(article["article"])}" aria-label="Выбрать {esc(article["article"])}">'
-                f'<div><strong>{esc(article["article"])}</strong> · {esc(article["name"])}'
-                f'<span class="sub">{esc(kind)}{product_label}</span></div>'
-                f'<details><summary>Обработать</summary>{bind}{unbind}{create}</details></div>')
-        choices = (("", "Все, кроме игнора"), ("unmatched", "Без связи"), ("linked", "Сопоставленные"), ("ignored", "В игноре"))
+            row_html.append(f'<tr><td><input form="inventory-batch" type="checkbox" name="article" '
+                f'value="{esc(article["article"])}" aria-label="Выбрать {esc(article["article"])}"></td>'
+                f'<td>{esc(article["article"])}</td><td>{esc(article["name"] or "—")}</td>'
+                f'<td>{esc(kind)}{product_label}</td>'
+                f'<td><details class="mapping-actions"><summary>{"Изменить" if article["product_id"] else "Связать"}</summary>'
+                f'{bind}{unbind}{create}</details></td></tr>')
+        choices = (("", "Все"), ("unmatched", "Без связи"), ("linked", "Сопоставленные"), ("ignored", "В игноре"))
         filter_options = "".join(f'<option value="{key}"{" selected" if filter_kind == key else ""}>{label}</option>' for key, label in choices)
         links = []
         for number, label in ((page_number - 1, "← Назад"), (page_number + 1, "Далее →")):
@@ -2116,12 +2131,18 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
             f'<details><summary>Товары без артикула · {len(no_article)}</summary>'
             f'<ul>{unlinked_products or "<li>Таких товаров нет.</li>"}</ul></details>'
             f'<details><summary>Редактировать товары</summary>{product_editors or "<p>Товаров нет.</p>"}</details>'
-            f'<h3>Позиции из отчёта · {len(selected_articles)}</h3><form method="get" class="search">'
-            f'<input type="hidden" name="manage_inventory" value="1"><label>Поиск артикула или названия'
+            f'<h3>Товары из 1С · {len(selected_articles)}</h3>'
+            '<p class="sub">Свяжите ID 1С и название из отчёта с товаром рабочего места. '
+            'Для техники товар рабочего места может быть связан с ID ShopManager; у запчастей такая связь не нужна.</p>'
+            '<form method="get" class="search">'
+            f'<input type="hidden" name="manage_inventory" value="1"><label>Поиск ID 1С или названия'
             f'<input name="stock_q" value="{esc(stock_search)}"></label><label>Состояние'
             f'<select name="inventory_filter">{filter_options}</select></label><button>Найти</button></form>'
             f'<datalist id="inventory-products">{product_options}</datalist>{pagination}{batch}'
-            f'{"".join(row_html) or "<p>Позиций нет.</p>"}{pagination}</section>')
+            f'<div class="table"><table class="mapping-table"><thead><tr><th></th><th>ID 1С</th>'
+            f'<th>Товар из 1С</th><th>Товар рабочего места и состояние</th><th>Связь</th></tr></thead>'
+            f'<tbody>{"".join(row_html)}</tbody></table></div>'
+            f'{"" if row_html else "<p>Позиций нет.</p>"}{pagination}</section>')
     stock_page = ""
     if managing_stock:
         upload_stock = render_form("import_stock",
@@ -2159,34 +2180,29 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         feedback = (f'<p class="add-feedback" role="status">Загружено артикулов: {esc(imported)}.</p>'
                     if imported.isdigit() else "")
         mail_panel = ""
-        if not editor:
-            checked_at = MAIL_CHECK["checked"]
-            checked_label = (datetime.fromtimestamp(checked_at + 3 * 3600, timezone.utc).strftime("%d.%m.%Y %H:%M:%S")
-                             if checked_at else "ещё не проверялась")
-            mail_rows = "".join(
-                f'<tr><td>{datetime.fromtimestamp(row["received"] + 3 * 3600, timezone.utc):%d.%m.%Y %H:%M}</td>'
-                f'<td>{esc(row["sender"])}</td><td>{esc(row["subject"])}</td>'
-                f'<td>{esc(row["file"] or "—")}</td><td>{esc(row["status"])}</td></tr>'
-                for row in MAIL_CHECK["messages"])
-            check_button = render_form("check_stock_mail", '<button class="quiet">Проверить почту сейчас</button>')
-            mail_panel = ('<h3>Почта: отчёты об остатках</h3>'
-                          f'<p>Последняя проверка: {checked_label}. {esc(MAIL_CHECK["status"])}</p>'
-                          '<p class="sub">Проверка может загрузить новый подходящий отчёт. '
-                          'Показаны до 20 последних писем; журнал хранится до перезапуска приложения.</p>'
-                          f'{check_button}<div class="table"><table><thead><tr><th>Получено (Минск)</th>'
-                          '<th>Отправитель</th><th>Тема</th><th>Файл отчёта</th><th>Результат</th></tr></thead>'
-                          f'<tbody>{mail_rows}</tbody></table></div>')
+        checked_at = MAIL_CHECK["checked"]
+        checked_label = (datetime.fromtimestamp(checked_at + 3 * 3600, timezone.utc).strftime("%d.%m.%Y %H:%M:%S")
+                         if checked_at else "ещё не проверялась")
+        mail_rows = "".join(
+            f'<tr><td>{datetime.fromtimestamp(row["received"] + 3 * 3600, timezone.utc):%d.%m.%Y %H:%M}</td>'
+            f'<td>{esc(row["sender"])}</td><td>{esc(row["subject"])}</td>'
+            f'<td>{esc(row["file"] or "—")}</td><td>{esc(row["status"])}</td></tr>'
+            for row in MAIL_CHECK["messages"])
+        check_button = render_form("check_stock_mail", '<button class="quiet">Проверить почту сейчас</button>')
+        mail_panel = ('<h3>Почта: отчёты об остатках</h3>'
+                      f'<p>Последняя проверка: {checked_label}. {esc(MAIL_CHECK["status"])}</p>'
+                      '<p class="sub">Проверка может загрузить новый подходящий отчёт. '
+                      'Показаны до 20 последних писем; журнал хранится до перезапуска приложения.</p>'
+                      f'{check_button}<div class="table"><table><thead><tr><th>Получено (Минск)</th>'
+                      '<th>Отправитель</th><th>Тема</th><th>Файл отчёта</th><th>Результат</th></tr></thead>'
+                      f'<tbody>{mail_rows}</tbody></table></div>')
         structure_link = ('<p><a href="?manage_inventory=1">Товары и сопоставления</a>'
-                          + (' · <a href="?locations=1">Регионы и места хранения</a>' if not editor else '') + '</p>')
+                          ' · <a href="?locations=1">Регионы, магазины и склады</a></p>')
         stale_notice = ('<p class="error">Состав мест хранения изменён. Загрузите полный отчёт заново.</p>'
                         if location_stale else "")
         stock_page = (f'<section><h2>Остатки 1С</h2>{feedback}{structure_link}{stale_notice}'
                       '<p>Загрузите полный отчёт. Для сопоставленных товаров, отсутствующих в нём, остаток считается нулевым.</p>'
-                      f'{upload_stock}{mail_panel}'
-                      f'<h3>Несопоставленные артикулы · {len(displayed)} из {len(unmatched)}</h3>'
-                      '<p>Выберите товар из списка наблюдения. При необходимости сначала '
-                      '<a href="?add=1">добавьте товар</a>.</p>'
-                      f'{search_stock}<datalist id="stock-products">{options}</datalist>{pages}{forms}{pages}</section>')
+                      f'{upload_stock}{mail_panel}</section>')
     navigation = "" if on_dashboard else '<p><a href="?#watchlist">← К списку наблюдения</a></p>'
     if choosing and selected:
         card_url = esc("?" + urllib.parse.urlencode({"item": item}) + "#product-details")
@@ -2251,7 +2267,9 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     .watch-table{{min-width:1300px;table-layout:auto;font-variant-numeric:tabular-nums}}
     .watch-scroll{{max-height:70vh;max-height:70dvh}}
     .stock-summary{{width:max-content;min-width:100%;font-variant-numeric:tabular-nums}}
-    .stock-summary th,.stock-summary td{{white-space:normal;min-width:110px;max-width:210px;vertical-align:top}}
+    .stock-summary th,.stock-summary td{{white-space:nowrap;min-width:0;vertical-align:middle;padding:6px 8px}}
+    .stock-summary .location-heading{{text-align:center;white-space:nowrap;max-width:240px;overflow:hidden;text-overflow:ellipsis}}
+    .stock-summary thead .stock-subheading{{top:32px}}
     .stock-summary thead th{{position:sticky;top:0;z-index:2;background:#f7faf9}}
     .stock-summary .fixed-product{{position:sticky;left:0;z-index:1;min-width:200px;background:white}}
     .stock-summary thead .fixed-product{{z-index:3;background:#f7faf9}}
@@ -2263,6 +2281,10 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     .watch-table tr:hover td{{background:#f7faf9}}
     .watch-table td.note{{white-space:pre-wrap}}
     .watch-table td:last-child button{{padding:5px 6px;font-size:14px}}
+    .watch-table td:last-child .remove-icon{{background:transparent;color:#aa2929;border:0;font-size:22px;line-height:1}}
+    .mapping-table td,.mapping-table th{{padding:5px 8px;white-space:normal;vertical-align:middle}}
+    .mapping-table td:first-child{{width:35px}} .mapping-table td:nth-child(2){{white-space:nowrap}}
+    .mapping-actions{{margin:0;padding:4px 8px;border-radius:6px;min-width:100px}}
     .price-trend{{font-weight:750}} .price-trend.down{{color:#16724e}} .price-trend.up{{color:#a72932}}
     .watch-bar label{{min-width:140px}}
     .watch-bar select{{display:block;width:100%;margin-top:5px}}

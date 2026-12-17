@@ -2,13 +2,18 @@ import io
 import sys
 import sqlite3
 import tempfile
+import threading
 import unittest
+import urllib.parse
+import urllib.request
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from zipfile import ZipFile
 from xml.sax.saxutils import escape
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import monitor
+import inventory
 from stock_import import LOCATIONS, aggregate
 
 
@@ -179,6 +184,77 @@ class StockFoundationTests(unittest.TestCase):
             self.assertEqual(product['stock_norms'], [1, 1, 1])
             self.assertEqual(product['stock_total'], 9)
             self.assertEqual(product['stock_deviation'], 6)
+
+    def test_inventory_page_and_removing_monitor_does_not_remove_norm(self):
+        monitor.Handler.change(object(), {'item': 'sku', 'name': 'Модель ABC123'}, 'add')
+        with monitor.database() as db:
+            db.execute("INSERT INTO stock_norms VALUES('sku',1,2,3)")
+            product = db.execute("SELECT id FROM inventory_products WHERE watch_item='sku'").fetchone()[0]
+            inventory.bind_article(db, 'ABC123', product)
+        monitor.Handler.change(object(), {'item': 'sku'}, 'remove')
+        with monitor.database() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM stock_norms').fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM inventory_links WHERE article='ABC123'").fetchone()[0], 1)
+        html = monitor.page({'manage_inventory': ['1']}, csrf_token='test')
+        self.assertIn('Товары и сопоставления', html)
+        self.assertIn('ABC123', html)
+        monitor.Handler.change(object(), {'item': 'sku', 'name': 'Модель ABC123'}, 'add')
+        with monitor.database() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM inventory_products').fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT item FROM stock_bindings WHERE article='ABC123'").fetchone()[0], 'sku')
+
+    def test_batch_ignore_through_http_and_restore_missing_from_new_report(self):
+        with monitor.database() as db:
+            db.execute("INSERT INTO stock_articles VALUES('A1','Товар 1',0,0,0)")
+            db.execute("INSERT INTO stock_articles VALUES('A2','Товар 2',0,0,0)")
+        with ThreadingHTTPServer(('127.0.0.1', 0), monitor.Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                url = f'http://127.0.0.1:{server.server_port}/'
+                data = urllib.parse.urlencode([('token', monitor.TOKEN), ('action', 'inventory_ignore'),
+                                               ('article', 'A1'), ('article', 'A2')]).encode()
+                with urllib.request.urlopen(url, data=data, timeout=5) as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertIn('Товары и сопоставления', response.read().decode())
+                add_data = urllib.parse.urlencode({'token': monitor.TOKEN, 'action': 'inventory_add',
+                                                  'name': 'Ручка', 'category': 'parts'}).encode()
+                with urllib.request.urlopen(url, data=add_data, timeout=5) as response:
+                    self.assertEqual(response.status, 200)
+                with monitor.database() as db:
+                    product_id = db.execute("SELECT id FROM inventory_products WHERE name='Ручка'").fetchone()[0]
+                bind_data = urllib.parse.urlencode({'token': monitor.TOKEN, 'action': 'inventory_bind',
+                    'article': 'A2', 'product': f'Ручка · #{product_id}'}).encode()
+                with urllib.request.urlopen(url, data=bind_data, timeout=5) as response:
+                    self.assertEqual(response.status, 200)
+                with monitor.database() as db:
+                    # Selecting a product for an ignored article explicitly returns it to work.
+                    self.assertEqual(db.execute('SELECT count(*) FROM inventory_ignored').fetchone()[0], 1)
+                    self.assertEqual(db.execute("SELECT product_id FROM inventory_links WHERE article='A2'").fetchone()[0], product_id)
+                    db.execute("DELETE FROM stock_articles WHERE article='A1'")
+                html = monitor.page({'manage_inventory': ['1'], 'inventory_filter': ['ignored']})
+                self.assertIn('A1', html)
+                with monitor.database() as db:
+                    inventory.set_ignored(db, ['A1'], ignored=False)
+                    self.assertEqual(db.execute('SELECT count(*) FROM inventory_ignored').fetchone()[0], 0)
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_ignored_article_stays_ignored_after_full_import(self):
+        names = list(LOCATIONS)
+        rows = []
+        for name in names:
+            rows.extend([{'A': name}, {'A': 'ABC123', 'D': 'Модель ABC123', 'R': '1'}])
+        with monitor.database() as db:
+            db.execute("INSERT INTO stock_articles VALUES('ABC123','Модель ABC123',1,1,1)")
+            inventory.set_ignored(db, ['ABC123'])
+            db.execute("INSERT INTO watch(item,name,target) VALUES('sku','Модель ABC123',NULL)")
+        monitor.import_stock(workbook(rows))
+        with monitor.database() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM inventory_ignored WHERE article='ABC123'").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM stock_bindings WHERE article='ABC123'").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM inventory_links WHERE article='ABC123'").fetchone()[0], 0)
 
 
 if __name__ == '__main__':

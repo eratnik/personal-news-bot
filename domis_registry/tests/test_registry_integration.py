@@ -73,6 +73,25 @@ class RegistryIntegrationTests(unittest.TestCase):
         self.assertEqual(app.deliver_pending(send=lambda *args: delivered.append(args)), 0)
         self.assertEqual(len(delivered), 1)
 
+    def test_partial_delivery_resumes_without_repeating_successes(self):
+        with registry_store.database(app.DATABASE) as db:
+            registry_store.store_complete(db, [item('1')], now=10)
+            registry_store.store_complete(db, [item('1'), item('2'), item('3')], now=20)
+        app.OPTIONS.update(registry_telegram_token='123:' + 'a'*25, registry_telegram_chat='-100123')
+        delivered = []
+        def partial_send(token, chat, topic, message):
+            if 'year_number=3' in message:
+                raise OSError('network')
+            delivered.append(message)
+        with self.assertRaises(OSError):
+            app.deliver_pending(send=partial_send)
+        with registry_store.database(app.DATABASE) as db:
+            self.assertEqual([entry['record'] for entry in registry_store.pending(db)], ['3'])
+        self.assertEqual(app.deliver_pending(send=lambda *args: delivered.append(args[3])), 1)
+        self.assertEqual(len(delivered), 2)
+        self.assertIn('year_number=2', delivered[0])
+        self.assertIn('year_number=3', delivered[1])
+
     def test_empty_result_requires_registry_grid(self):
         header = '<input id="searchProduct" name="name" value="missing">'
         empty = '<div class="cards-empty"><p>Записи не найдены</p></div>'

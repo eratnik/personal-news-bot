@@ -111,6 +111,26 @@ class StockFoundationTests(unittest.TestCase):
             self.assertEqual(monitor.results(db)[0]['stock_total'], 0)
             self.assertEqual(db.execute('SELECT count(*) FROM stock_location_values').fetchone()[0], 0)
 
+    def test_rejected_report_keeps_unknown_location_for_mapping_and_old_stock(self):
+        names = list(LOCATIONS)
+        rows = []
+        for name in names:
+            rows.extend([{'A': name}, {'A': 'ABC123', 'D': 'Товар', 'R': '1'}])
+        monitor.import_stock(workbook(rows))
+        renamed = 'Новое название склада'
+        rows[0] = {'A': renamed}
+        with self.assertRaisesRegex(monitor.FormError, 'отсутствуют включённые'):
+            monitor.import_stock(workbook(rows))
+        with monitor.database() as db:
+            self.assertEqual(db.execute('SELECT sum(quantity) FROM stock_location_values').fetchone()[0], 9)
+            self.assertEqual(db.execute('SELECT count(*) FROM stock_unknown_locations WHERE source_name=?', (renamed,)).fetchone()[0], 1)
+            location_id = db.execute('SELECT id FROM stock_locations WHERE name=?', (names[0],)).fetchone()[0]
+        monitor.stock_structure_change({'name': renamed, 'location': str(location_id)}, 'stock_location_alias')
+        self.assertEqual(monitor.import_stock(workbook(rows)), 1)
+        with monitor.database() as db:
+            self.assertEqual(db.execute('SELECT sum(quantity) FROM stock_location_values').fetchone()[0], 9)
+            self.assertEqual(db.execute('SELECT count(*) FROM stock_unknown_locations WHERE source_name=?', (renamed,)).fetchone()[0], 0)
+
     def test_initialization_preserves_legacy_data_and_can_repeat(self):
         with tempfile.TemporaryDirectory() as old_dir:
             monitor.DATA = Path(old_dir)

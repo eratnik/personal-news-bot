@@ -1163,6 +1163,13 @@ def import_stock(raw, received=None):
             products = parse_stock_workbook(raw, {row["name"]: row["region"] for row in locations},
                                             require_all=True, aliases=aliases, unknown=unknown, excluded=excluded)
         except ValueError as exc:
+            if unknown:
+                # Keep the rejected report's names available for manual mapping,
+                # without applying any quantities from the rejected report.
+                db.rollback()
+                db.executemany("INSERT OR IGNORE INTO stock_unknown_locations(source_name) VALUES(?)",
+                               ((name,) for name in sorted(unknown)))
+                db.commit()
             extra = (" Неизвестные названия в файле: " + "; ".join(sorted(unknown))
                      if unknown and "отсутствуют включённые" in str(exc) else "")
             raise FormError(str(exc) + extra) from None

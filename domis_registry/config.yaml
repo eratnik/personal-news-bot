@@ -1,6 +1,6 @@
 name: "Domis Registry"
 description: "Выгрузка записей реестра опасной продукции"
-version: "0.5.2"
+version: "0.6.0"
 slug: domis_registry
 arch:
   - amd64
@@ -12,4 +12,14 @@ ingress: true
 ingress_port: 8099
 panel_admin: true
 panel_icon: mdi:clipboard-search-outline
+map:
+  - type: share
+    read_only: false
+options:
+  registry_poll_hours: 24
+schema:
+  registry_poll_hours: int(1,168)
+  registry_telegram_token: password?
+  registry_telegram_chat: str?
+  registry_telegram_topic_id: int(1,)?
 url: https://github.com/eratnik/personal-news-bot/tree/main/domis_registry

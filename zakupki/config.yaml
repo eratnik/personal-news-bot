@@ -1,5 +1,5 @@
 name: Монитор закупок
-version: "0.1.41"
+version: "0.1.42"
 slug: zakupki
 description: История цен и сводки по закупкам
 arch:
@@ -14,6 +14,9 @@ panel_icon: mdi:clipboard-list-outline
 startup: application
 boot: auto
 init: false
+map:
+  - type: share
+    read_only: true
 options:
   feed_url: ""
   competitor_url: ""
@@ -52,6 +55,7 @@ schema:
   stock_mail_sender: str?
   stock_mail_subject: str?
   stock_max_age_hours: int(1,720)?
+  stock_alerts_enabled: bool?
   registry_app_url: str?
   smtp_host: str?
   smtp_port: port?

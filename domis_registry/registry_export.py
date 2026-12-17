@@ -101,7 +101,8 @@ def collect(fetch, registry_url, field, value, page_limit=PAGE_LIMIT):
         info = " ".join(page.page_info.split())
         if page.filters.get(field) != value:
             raise ValueError(f"Страница {number}. Реестр не подтвердил значение фильтра «{value}»")
-        if number == 1 and not page.rows and " ".join(page.empty_message.split()) == "Записи не найдены":
+        if (number == 1 and not page.rows and " ".join(page.empty_message.split()) == "Записи не найдены"
+                and (page.grid_seen or page.footer_seen)):
             return [], 0
         if not page.grid_seen:
             raise ValueError(f"Страница {number}. В ответе реестра отсутствует блок карточек")

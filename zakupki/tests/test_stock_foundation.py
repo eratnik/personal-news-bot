@@ -438,6 +438,59 @@ class StockFoundationTests(unittest.TestCase):
             self.assertNotIn('<h2>Источники данных</h2>', editor)
             self.assertIn('Товары и сопоставления', editor)
 
+    def test_stock_alert_once_per_deficit_episode_and_no_price_dependency(self):
+        rows = []
+        for name in LOCATIONS:
+            rows.extend([{'A': name}, {'A': 'ABC123', 'D': 'Модель ABC123', 'R': '1'}])
+        with monitor.database() as db:
+            part = inventory.add_product(db, 'Деталь', 'parts', article='ABSENT')
+            regions = db.execute('SELECT id FROM stock_regions ORDER BY id').fetchall()
+            for region in regions:
+                stock_norms.save_region(db, part, region['id'], 'region', '1', {})
+        monitor.import_stock(workbook(rows))
+        options = {'goal_telegram_token': 'test', 'goal_telegram_chat': '-1',
+                   'goal_app_url': 'https://example.test/', 'poll_hours': 6}
+        with patch.dict(monitor.OPTIONS, options, clear=True), patch.object(monitor, 'send_telegram') as send:
+            monitor.send_stock_alerts()
+            self.assertEqual(send.call_count, 1)
+            self.assertIn('Деталь · -3 шт.', send.call_args.args[2])
+            self.assertIn('stock_view=parts', send.call_args.args[2])
+            monitor.send_stock_alerts()
+            self.assertEqual(send.call_count, 1)
+            with monitor.database() as db:
+                for region in regions:
+                    stock_norms.save_region(db, part, region['id'], 'region', '0', {})
+            monitor.send_stock_alerts()
+            with monitor.database() as db:
+                stock_norms.save_region(db, part, regions[0]['id'], 'region', '1', {})
+            monitor.send_stock_alerts()
+            self.assertEqual(send.call_count, 2)
+            with monitor.database() as db:
+                db.execute("UPDATE state SET value=? WHERE key='stock_checked'", (int(time.time()) - 73 * 3600,))
+                db.execute('DELETE FROM stock_deficit_alerts')
+            monitor.send_stock_alerts()
+            self.assertEqual(send.call_count, 2)
+
+    def test_stock_alert_send_failure_is_retried(self):
+        rows = []
+        for name in LOCATIONS:
+            rows.extend([{'A': name}, {'A': 'ABC123', 'D': 'Прибор', 'R': '1'}])
+        with monitor.database() as db:
+            product = inventory.add_product(db, 'Деталь', 'parts')
+            for region in db.execute('SELECT id FROM stock_regions').fetchall():
+                stock_norms.save_region(db, product, region['id'], 'region', '1', {})
+        monitor.import_stock(workbook(rows))
+        opts = {'goal_telegram_token': 'test', 'goal_telegram_chat': '-1', 'goal_app_url': 'https://example.test/'}
+        with patch.dict(monitor.OPTIONS, opts, clear=True):
+            with patch.object(monitor, 'send_telegram', side_effect=OSError('offline')):
+                with self.assertRaises(monitor.TelegramDeliveryError):
+                    monitor.send_stock_alerts()
+            with monitor.database() as db:
+                self.assertEqual(db.execute('SELECT count(*) FROM stock_deficit_alerts').fetchone()[0], 0)
+            with patch.object(monitor, 'send_telegram') as send:
+                monitor.send_stock_alerts()
+                self.assertEqual(send.call_count, 1)
+
 
 if __name__ == '__main__':
     unittest.main()

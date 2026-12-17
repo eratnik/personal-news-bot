@@ -34,6 +34,7 @@ from stock_import import LOCATIONS, parse_stock_workbook
 import inventory
 import stock_norms as inventory_norms
 import inventory_views
+import registry_match
 
 LIMIT = 32 * 1024 * 1024
 DATA = Path(os.getenv("DATA_DIR", "/data"))
@@ -130,6 +131,10 @@ def initialize():
             CREATE TABLE IF NOT EXISTS stock_goal_alerts (
                 chat TEXT NOT NULL, item TEXT NOT NULL, target_type TEXT NOT NULL, target INTEGER NOT NULL,
                 PRIMARY KEY(chat,item)
+            );
+            CREATE TABLE IF NOT EXISTS stock_deficit_alerts (
+                destination TEXT NOT NULL, product_id INTEGER NOT NULL,
+                PRIMARY KEY(destination,product_id)
             );
             CREATE TABLE IF NOT EXISTS editor_sessions (
                 id_hash TEXT PRIMARY KEY, expires INTEGER NOT NULL, csrf TEXT NOT NULL, account_tag BLOB NOT NULL
@@ -875,6 +880,75 @@ def send_goal_alerts():
         raise TelegramDeliveryError("; ".join(dict.fromkeys(failures)))
 
 
+def send_stock_alerts():
+    """Send one stock alert per deficit episode; never repeat an unchanged deficit."""
+    if OPTIONS.get('stock_alerts_enabled', True) is False:
+        return
+    token = OPTIONS.get('goal_telegram_token')
+    chat = str(OPTIONS.get('goal_telegram_chat') or '').strip()
+    destinations = [(chat, OPTIONS.get('goal_telegram_topic_id'))] if chat else []
+    for destination in OPTIONS.get('goal_telegram_destinations') or []:
+        dest_chat = str(destination.get('chat') or '').strip()
+        if dest_chat:
+            destinations.append((dest_chat, destination.get('topic_id')))
+    destinations = list(dict.fromkeys(destinations))
+    url = (OPTIONS.get('goal_app_url') or '').strip()
+    if not token or not destinations or not url:
+        return
+    app_url = urllib.parse.urlsplit(url)
+    if app_url.scheme != 'https' or not app_url.hostname or app_url.username or app_url.password or app_url.query or app_url.fragment:
+        raise ValueError('Invalid goal application URL')
+    with database() as db:
+        age = int(OPTIONS.get('stock_max_age_hours') or 72)
+        snapshots = [inventory_norms.stock_snapshot(db, category, age) for category in ('appliances', 'parts')]
+        if any(not snap['checked'] or snap['stale'] for snap in snapshots):
+            return
+        products = [item for snap in snapshots for item in snap['products']]
+        sent = {(r['destination'], r['product_id']) for r in db.execute(
+            'SELECT destination,product_id FROM stock_deficit_alerts')}
+    errors = []
+    for destination, topic in destinations:
+        dest_key = f'{destination}:{topic}' if topic is not None else destination
+        new = []
+        for product in products:
+            deviation = product['deviation']
+            key = (dest_key, product['id'])
+            if deviation is None:
+                continue
+            if deviation >= 0:
+                if key in sent:
+                    with database() as db:
+                        db.execute('DELETE FROM stock_deficit_alerts WHERE destination=? AND product_id=?', key)
+                continue
+            if key not in sent:
+                query = urllib.parse.urlencode({'stock_view': product['category'], 'stock_item': product['id']})
+                link = urllib.parse.urlunsplit(app_url._replace(query=query))
+                line = f'{product["name"]} · {deviation:+d} шт.\n{link}'
+                new.append((product['id'], line))
+        batches, current, size = [], [], 40
+        for product_id, line in new:
+            if current and size + len(line) + 2 > 3500:
+                batches.append(current)
+                current, size = [], 40
+            current.append((product_id, line))
+            size += len(line) + 2
+        if current:
+            batches.append(current)
+        for batch in batches:
+            message = 'Запас ниже норматива\n\n' + '\n\n'.join(line for _, line in batch)
+            try:
+                send_telegram(token, destination, message, topic)
+            except Exception as exc:
+                detail = str(exc) if isinstance(exc, TelegramDeliveryError) else type(exc).__name__
+                errors.append(f'Группа {destination}, тема {topic or "общая"}: {detail}')
+                break
+            with database() as db:
+                db.executemany('INSERT OR IGNORE INTO stock_deficit_alerts(destination,product_id) VALUES(?,?)',
+                               ((dest_key, product_id) for product_id, _ in batch))
+    if errors:
+        raise TelegramDeliveryError('; '.join(dict.fromkeys(errors)))
+
+
 def send_due():
     if not ((OPTIONS.get("telegram_token") and OPTIONS.get("telegram_chat"))
             or (OPTIONS.get("smtp_host") and OPTIONS.get("email_to"))):
@@ -925,6 +999,7 @@ def worker():
     global LAST_ERROR
     last_attempt = 0
     last_alert_failure = 0
+    last_stock_alert_failure = 0
     last_stock_mail_attempt = 0
     while True:
         try:
@@ -953,6 +1028,13 @@ def worker():
                         detail = str(exc) if isinstance(exc, TelegramDeliveryError) else type(exc).__name__
                         print(f"Telegram alerts: {detail}", flush=True)
                         last_alert_failure = time.time()
+                if time.time() - last_stock_alert_failure >= 300:
+                    try:
+                        send_stock_alerts()
+                    except Exception as exc:
+                        detail = str(exc) if isinstance(exc, TelegramDeliveryError) else type(exc).__name__
+                        print(f"Stock alerts: {detail}", flush=True)
+                        last_stock_alert_failure = time.time()
                 send_due()
         except Exception as exc:
             LAST_ERROR = f"Ошибка фоновой задачи ({type(exc).__name__})"
@@ -1595,6 +1677,23 @@ def product_summary(row):
     ) + '</dl>')
 
 
+def registry_matches_view(name):
+    matches = registry_match.lookup(name)
+    if matches is None:
+        return ('<section><h3>Возможные совпадения с реестром</h3>'
+                '<p class="sub">Данные реестра пока недоступны. Выполните полную выгрузку в Domis Registry.</p></section>')
+    if not matches:
+        return ('<section><h3>Возможные совпадения с реестром</h3>'
+                '<p class="sub">Совпадения по обозначению модели не найдены.</p></section>')
+    entries = ''.join(f'<li><a href="{esc(row["url"])}" target="_blank" rel="noopener noreferrer">'
+                      f'{esc(row["title"])}</a> · {esc(row["measure"] or "Мера не указана")}'
+                      f'<span class="sub">Совпавшее обозначение: {esc(row["codes"])}</span></li>'
+                      for row in matches)
+    return ('<section><h3>Возможные совпадения с реестром</h3>'
+            '<p class="sub">Совпадение предварительное: проверьте запись и конкретную партию товара.</p>'
+            f'<ul>{entries}</ul></section>')
+
+
 def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     render_form = partial(form, token=csrf_token)
     search = query.get("q", [""])[0].strip()[:120]
@@ -1791,6 +1890,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         summary = product_summary(selected) if selected else ""
         history = (f'<section id="product-details"><h2>{esc(heading)}</h2><p class="sub">ID {esc(item)}</p>'
                    f'{summary}{edit}{stock_table(selected, render_form) if selected else ""}{chart}{purchase_history_view(details)}</section>')
+        history += registry_matches_view(heading)
         history += '<section>' + market_history_view(market_rows) + '</section>'
     sync_context = (f'<input type="hidden" name="item" value="{esc(item)}">' if item else "")
     if choosing and item:
@@ -2101,7 +2201,8 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         content = settings_page
     elif stock_category:
         selected_product = next((p for p in stock_snapshot['products'] if str(p['id']) == stock_product), None)
-        content = (inventory_views.detail(selected_product, stock_category, render_form) if selected_product else
+        content = ((inventory_views.detail(selected_product, stock_category, render_form)
+                    + registry_matches_view(selected_product['name'])) if selected_product else
                    inventory_views.summary(stock_snapshot, stock_category, query))
     return f"""<!doctype html><html lang="ru"><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">

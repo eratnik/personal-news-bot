@@ -1,8 +1,10 @@
 import csv
 import json
 import logging
+import os
 import re
 import secrets
+import sqlite3
 import ssl
 import threading
 import time
@@ -15,6 +17,7 @@ from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_ope
 
 from catalog_match import CATALOG_URL, compare
 from registry_export import collect, csv_bytes
+import registry_store
 
 URL = "https://danger.gskp.by/products-registry"
 INGRESS_IP = "172.30.32.2"
@@ -24,6 +27,11 @@ EXPORT = Path("/data/registry-export.csv")
 BATCH_EXPORT = Path("/data/registry-export-all.csv")
 MATCH_REPORT = Path("/data/domis-registry-matches.csv")
 FILTERS = Path("/data/registry-filters.json")
+DATABASE = Path("/data/registry.sqlite3")
+PUBLIC_DATA = Path("/share/procurement/registry-records.json")
+OPTIONS = {}
+DELIVERY_LOCK = threading.Lock()
+RUN_LOCK = threading.Lock()
 DEFAULT_FILTERS = {
     "name": [
         "холодильник", "морозильник", "стиральная машина", "посудомоечная машина",
@@ -69,9 +77,62 @@ def fetch_registry(url):
 
 
 def save_file(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp")
     temporary.write_bytes(data)
     temporary.replace(path)
+
+
+def deliver_pending(send=None):
+    token = str(OPTIONS.get('registry_telegram_token') or '').strip()
+    chat = str(OPTIONS.get('registry_telegram_chat') or '').strip()
+    topic = OPTIONS.get('registry_telegram_topic_id')
+    if not token or not chat:
+        return 0
+    if not re.fullmatch(r'\d+:[A-Za-z0-9_-]{20,}', token) or not re.fullmatch(r'-?\d{1,20}', chat):
+        raise ValueError('Проверьте параметры бота и ID группы Telegram')
+    if topic is not None and (not isinstance(topic, int) or topic <= 0):
+        raise ValueError('ID темы Telegram должен быть положительным числом')
+    if not DELIVERY_LOCK.acquire(blocking=False):
+        return 0
+    count = 0
+    try:
+        with registry_store.database(DATABASE) as db:
+            queued = registry_store.pending(db)
+        for entry in queued:
+            record = json.loads(entry['payload'])
+            message = ('Новая запись в реестре продукции\n' + str(record['title'])[:2000] +
+                       '\nМера: ' + str(record.get('measure') or 'не указана')[:800] + '\n' + str(record['url'])[:800])
+            if send:
+                send(token, chat, topic, message)
+            else:
+                payload = {'chat_id': chat, 'text': message,
+                           'link_preview_options': {'is_disabled': True}}
+                if topic is not None:
+                    payload['message_thread_id'] = topic
+                request = Request(f'https://api.telegram.org/bot{token}/sendMessage',
+                                  data=json.dumps(payload).encode('utf-8'),
+                                  headers={'Content-Type': 'application/json'}, method='POST')
+                try:
+                    with build_opener(SameHostRedirect()).open(request, timeout=15) as response:
+                        result = json.loads(response.read(65536))
+                        if not result.get('ok'):
+                            raise ValueError('Telegram не подтвердил отправку')
+                except Exception:
+                    raise ValueError('Не удалось отправить уведомление в Telegram; запись останется в очереди') from None
+            with registry_store.database(DATABASE) as db:
+                registry_store.mark_sent(db, entry['record'])
+            count += 1
+        return count
+    finally:
+        DELIVERY_LOCK.release()
+
+
+def export_public_records():
+    with registry_store.database(DATABASE) as db:
+        rows = registry_store.records(db)
+    payload = json.dumps({'version': 1, 'records': rows}, ensure_ascii=False).encode('utf-8')
+    save_file(PUBLIC_DATA, payload)
 
 
 def read_filters():
@@ -155,26 +216,40 @@ def run_batch(filters=None):
             for index, (field, value) in enumerate(filters, 1):
                 phase = f"Выгрузка по фильтру «{value}»"
                 batch_status = f"Проверяется фильтр {index} из {len(filters)} · {value}"
-                rows, _ = fetch_rows(field, value, all_pages=True)
+                rows, total = fetch_rows(field, value, all_pages=True)
+                if total is None or len(rows) != total:
+                    raise ValueError(f"Фильтр «{value}»: получена неполная выгрузка")
                 for row in rows:
                     unique.setdefault(row["record"], row)
             phase = "Сохранение общего CSV"
             save_file(BATCH_EXPORT, csv_bytes(unique.values()))
-            summary = f"Проверено фильтров: {len(filters)}. Уникальных записей: {len(unique)}. "
+            phase = "Сохранение базы реестра"
+            with registry_store.database(DATABASE) as db:
+                result = registry_store.store_complete(db, unique.values())
+            phase = "Обновление данных рабочего места"
+            export_public_records()
+            summary = (f"Проверено фильтров: {len(filters)}. Уникальных записей: {len(unique)}. "
+                       + ("Начальная база сохранена без уведомлений. " if result['baseline'] else
+                          f"Новых записей: {result['new']}. "))
+            try:
+                delivered = deliver_pending()
+                if delivered:
+                    summary += f"Отправлено уведомлений: {delivered}. "
+            except ValueError as exc:
+                summary += f"{exc}. "
         phase = "Сверка с каталогом"
         batch_status = summary + "Загружается каталог domis.by."
         batch_status = summary + compare_with_catalog()
-    except (OSError, ValueError, csv.Error) as error:
+    except (OSError, ValueError, csv.Error, sqlite3.Error) as error:
         batch_status = f"{summary}Ошибка на этапе «{phase}» · {error}"
     finally:
-        batch_running = False
+        with RUN_LOCK:
+            batch_running = False
         logging.info("%s", batch_status)
 
 
 def start_batch(*, compare_only=False):
     global batch_running, batch_status
-    if batch_running:
-        return "Общая выгрузка уже выполняется."
     filters = None
     if compare_only:
         if not BATCH_EXPORT.exists():
@@ -183,10 +258,32 @@ def start_batch(*, compare_only=False):
         filters = [(field, value) for field, values in read_filters().items() for value in values]
         if not filters:
             raise ValueError("Добавьте хотя бы один ключевой запрос или код ТН ВЭД")
-    batch_running = True
-    batch_status = "Сверка запущена." if compare_only else "Общая выгрузка запущена."
+    with RUN_LOCK:
+        if batch_running:
+            return "Общая выгрузка уже выполняется."
+        batch_running = True
+        batch_status = "Сверка запущена." if compare_only else "Общая выгрузка запущена."
     threading.Thread(target=run_batch, args=(filters,), daemon=True).start()
     return ""
+
+
+def scheduler():
+    """Periodically check the registry and retry previously failed notifications."""
+    last_attempt = 0
+    while True:
+        now = time.time()
+        try:
+            deliver_pending()
+        except Exception as exc:
+            logging.warning('Очередь Telegram: %s', str(exc) if isinstance(exc, ValueError) else type(exc).__name__)
+        interval = int(OPTIONS.get('registry_poll_hours') or 24) * 3600
+        if now - last_attempt >= interval:
+            last_attempt = now
+            try:
+                start_batch()
+            except (OSError, ValueError) as exc:
+                logging.warning('Проверка реестра: %s', exc)
+        time.sleep(300)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -220,6 +317,12 @@ class Handler(BaseHTTPRequestHandler):
         batch_result = f'<p role="status">{escape(status)}</p>' if status else ""
         batch_disabled = " disabled" if running else ""
         refresh = '<meta http-equiv="refresh" content="3;url=./">' if running else ""
+        with registry_store.database(DATABASE) as db:
+            record_count = db.execute('SELECT count(*) FROM registry_records').fetchone()[0]
+            pending_count = db.execute('SELECT count(*) FROM registry_outbox WHERE sent IS NULL').fetchone()[0]
+            baseline = bool(db.execute("SELECT 1 FROM registry_state WHERE key='baseline_complete'").fetchone())
+        database_status = (f'В базе записей: {record_count}. В очереди Telegram: {pending_count}.' if baseline else
+                           'Начальная база ещё не создана; первая полная выгрузка пройдёт без уведомлений.')
         options = "".join(
             f'<option value="{escape(field + ":" + value)}">{escape(label + " · " + value)}</option>'
             for field, label in (("name", "Наименование"), ("tnved", "ТН ВЭД"))
@@ -265,6 +368,7 @@ select, input:not([type="hidden"]), textarea {{ display: block; width: 100%; mar
 <div class="blocks">
 <section class="block" aria-labelledby="batch-heading">
 <h2 id="batch-heading">Общая выгрузка и сверка</h2>
+<p>{escape(database_status)}</p>
 <form method="post" action="./batch">
   <input type="hidden" name="token" value="{TOKEN}">
   <button{batch_disabled}>Выгрузить все фильтры</button>
@@ -274,7 +378,11 @@ select, input:not([type="hidden"]), textarea {{ display: block; width: 100%; mar
   <button{batch_disabled}>Сверить последний общий CSV с domis.by</button>
 </form>
 {batch_result}
-{result if action in ("/batch", "/compare") else ""}
+{result if action in ("/batch", "/compare", "/retry") else ""}
+<form method="post" action="./retry">
+  <input type="hidden" name="token" value="{TOKEN}">
+  <button>Повторить отправку ожидающих уведомлений</button>
+</form>
 <p><a href="./">Обновить статус</a></p>
 {match_download}
 {batch_download}
@@ -347,7 +455,7 @@ select, input:not([type="hidden"]), textarea {{ display: block; width: 100%; mar
     def do_POST(self):
         if self.client_address[0] != INGRESS_IP:
             return self.send_error(403)
-        if self.path not in ("/probe", "/export", "/filters", "/batch", "/compare"):
+        if self.path not in ("/probe", "/export", "/filters", "/batch", "/compare", "/retry"):
             return self.send_error(404)
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -361,6 +469,8 @@ select, input:not([type="hidden"]), textarea {{ display: block; width: 100%; mar
         try:
             if self.path == "/batch":
                 result = start_batch()
+            elif self.path == "/retry":
+                result = f"Отправлено уведомлений: {deliver_pending()}."
             elif self.path == "/compare":
                 result = start_batch(compare_only=True)
             elif self.path in ("/export", "/probe") and batch_running:
@@ -387,5 +497,9 @@ select, input:not([type="hidden"]), textarea {{ display: block; width: 100%; mar
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    options_path = Path('/data/options.json')
+    if options_path.exists():
+        OPTIONS = json.loads(options_path.read_text(encoding='utf-8'))
+    threading.Thread(target=scheduler, daemon=True).start()
     logging.info("Domis Registry: ready on port 8099")
     HTTPServer(("0.0.0.0", 8099), Handler).serve_forever()

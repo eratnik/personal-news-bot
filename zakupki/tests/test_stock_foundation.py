@@ -301,6 +301,19 @@ class StockFoundationTests(unittest.TestCase):
             inventory.set_ignored(db, ['ABC123'])
             self.assertEqual(stock_norms.stock_snapshot(db, 'appliances')['products'], [])
 
+    def test_watched_item_without_article_does_not_claim_zero_stock(self):
+        rows = []
+        for name in LOCATIONS:
+            rows.extend([{'A': name}, {'A': 'OTHER123', 'D': 'Другая модель', 'R': '1'}])
+        monitor.Handler.change(object(), {'item': 'sku', 'name': 'Модель ABC123'}, 'add')
+        monitor.import_stock(workbook(rows))
+        with monitor.database() as db:
+            product = stock_norms.stock_snapshot(db, 'appliances')['products'][0]
+            self.assertIsNone(product['article'])
+            self.assertIsNone(product['stock'])
+            self.assertTrue(all(place['stock'] is None for region in product['regions'] for place in region['places']))
+            self.assertIsNone(monitor.results(db)[0]['stock_total'])
+
     def test_summary_filters_region_expansion_and_norm_save_through_http(self):
         rows = []
         for name in LOCATIONS:
@@ -324,6 +337,10 @@ class StockFoundationTests(unittest.TestCase):
                     self.assertIn('Раскрыть Минск', summary)
                 with urllib.request.urlopen(base + f'?stock_view=parts&open_regions={region_id}', timeout=5) as response:
                     self.assertIn('Свернуть Минск', response.read().decode())
+                with urllib.request.urlopen(base + f'?stock_view=parts&stock_region={region_id}', timeout=5) as response:
+                    filtered = response.read().decode()
+                    self.assertIn('Раскрыть Минск', filtered)
+                    self.assertNotIn('Раскрыть Гомель', filtered)
                 with urllib.request.urlopen(base + f'?stock_view=parts&stock_item={product}', timeout=5) as response:
                     detail = response.read().decode()
                     self.assertIn('Нормативы мест хранения', detail)

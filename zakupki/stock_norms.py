@@ -111,12 +111,13 @@ def stock_snapshot(db, category, max_age_hours=72, now=None):
             region_value = settings.get('value')
             places = []
             for loc in locations.get(region['id'], []):
-                quantity = quantities.get((row['article'], loc['id']), 0) if detailed else None
+                quantity = (quantities.get((row['article'], loc['id']), 0)
+                            if detailed and not (row['watch_item'] and not row['article']) else None)
                 target = location_norms.get((row['id'], loc['id']))
                 places.append({**loc, 'stock': quantity, 'norm': target if mode == 'locations' else None,
                                'stored_norm': target,
                                'deviation': quantity - target if quantity is not None and target is not None and mode == 'locations' else None})
-            if not fresh:
+            if not fresh or (row['watch_item'] and not row['article']):
                 stock = None
             elif detailed:
                 stock = sum(place['stock'] for place in places)

@@ -32,6 +32,7 @@ def summary(snapshot, category, query):
         region_id = None
     if region_id not in valid_regions:
         region_id = None
+    shown_regions = [r for r in snapshot['regions'] if region_id is None or r['id'] == region_id]
     if state not in {'', 'deficit', 'incomplete'}:
         state = ''
     def filter_product(p):
@@ -59,7 +60,7 @@ def summary(snapshot, category, query):
     region_places = {r['id']: [] for r in snapshot['regions']}
     if snapshot['products']:
         region_places = {r['id']: r['places'] for r in snapshot['products'][0]['regions']}
-    for r in snapshot['regions']:
+    for r in shown_regions:
         selected = set(expanded)
         selected.symmetric_difference_update({r['id']})
         href = stock_url(category, **{**common, 'open_regions': ','.join(map(str, sorted(selected)))})
@@ -79,6 +80,8 @@ def summary(snapshot, category, query):
                  f'<td>{display(p["stock"])}</td>', f'<td>{display(p["norm"])}</td>',
                  f'<td class="{"deficit" if p["deviation"] is not None and p["deviation"] < 0 else ""}">{display(p["deviation"], True)}</td>']
         for r in p['regions']:
+            if region_id is not None and r['id'] != region_id:
+                continue
             cells.append(f'<td class="{"deficit" if r["deviation"] is not None and r["deviation"] < 0 else ""}">{display(r["deviation"], True)}</td>')
             if r['id'] in expanded:
                 for loc in r['places']:

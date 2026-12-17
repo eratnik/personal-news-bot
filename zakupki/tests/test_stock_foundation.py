@@ -128,6 +128,45 @@ class StockFoundationTests(unittest.TestCase):
                 self.assertEqual(db.execute('SELECT count(*) FROM stock_locations').fetchone()[0], 9)
             monitor.DATA = Path(self.tmp.name)
 
+    def test_upgrade_preserves_price_history_goals_notes_and_notification_state(self):
+        with tempfile.TemporaryDirectory() as old_dir:
+            monitor.DATA = Path(old_dir)
+            with sqlite3.connect(monitor.DATA / 'prices.sqlite3') as db:
+                db.executescript('''
+                    CREATE TABLE watch (item TEXT PRIMARY KEY, name TEXT NOT NULL, target INTEGER);
+                    INSERT INTO watch VALUES ('sku','Модель',75000);
+                    CREATE TABLE sources (id TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL);
+                    INSERT INTO sources VALUES ('s','Поставщик','supplier');
+                    CREATE TABLE snapshots (id INTEGER PRIMARY KEY,digest TEXT NOT NULL,captured INTEGER NOT NULL,generated TEXT NOT NULL);
+                    INSERT INTO snapshots VALUES (1,'digest',123,'date');
+                    CREATE TABLE offers (snapshot INTEGER NOT NULL,item TEXT NOT NULL,source TEXT NOT NULL,retail INTEGER,cost INTEGER,stock INTEGER,PRIMARY KEY(snapshot,item,source)) WITHOUT ROWID;
+                    INSERT INTO offers VALUES (1,'sku','s',99000,73000,2);
+                    CREATE TABLE market_history (observed INTEGER NOT NULL,title TEXT NOT NULL,shop TEXT NOT NULL,price INTEGER NOT NULL,PRIMARY KEY(title,observed,shop));
+                    INSERT INTO market_history VALUES (123,'Модель','Магазин',100000);
+                    CREATE TABLE watch_notes (item TEXT PRIMARY KEY,note TEXT NOT NULL);
+                    INSERT INTO watch_notes VALUES ('sku','Сохранить комментарий');
+                    CREATE TABLE goal_alerts (chat TEXT NOT NULL,item TEXT NOT NULL,target_type TEXT NOT NULL,target INTEGER NOT NULL,PRIMARY KEY(chat,item));
+                    INSERT INTO goal_alerts VALUES ('-1','sku','buy',75000);
+                    CREATE TABLE stock_bindings (article TEXT PRIMARY KEY,item TEXT NOT NULL UNIQUE);
+                    INSERT INTO stock_bindings VALUES ('ABC123','sku');
+                    CREATE TABLE stock_norms (item TEXT PRIMARY KEY,minsk INTEGER,gomel INTEGER,mogilev INTEGER);
+                    INSERT INTO stock_norms VALUES ('sku',3,2,1);
+                ''')
+            db.close()
+            monitor.initialize()
+            monitor.initialize()
+            with monitor.database() as db:
+                self.assertEqual(tuple(db.execute('SELECT item,name,target,target_type FROM watch').fetchone()), ('sku','Модель',75000,'buy'))
+                self.assertEqual(tuple(db.execute('SELECT snapshot,item,source,retail,cost,stock FROM offers').fetchone()), (1,'sku','s',99000,73000,2))
+                self.assertEqual(tuple(db.execute('SELECT observed,title,shop,price FROM market_history').fetchone()), (123,'Модель','Магазин',100000))
+                self.assertEqual(db.execute('SELECT note FROM watch_notes').fetchone()[0], 'Сохранить комментарий')
+                self.assertEqual(tuple(db.execute('SELECT chat,item,target_type,target FROM goal_alerts').fetchone()), ('-1','sku','buy',75000))
+                self.assertEqual(db.execute('SELECT count(*) FROM inventory_products WHERE watch_item=?', ('sku',)).fetchone()[0], 1)
+                self.assertEqual(tuple(db.execute('SELECT article,item FROM stock_bindings').fetchone()), ('ABC123','sku'))
+                norms = [r[0] for r in db.execute('SELECT value FROM inventory_region_norms ORDER BY region_id')]
+                self.assertEqual(norms, [3,2,1])
+            monitor.DATA = Path(self.tmp.name)
+
     def test_move_location_requires_refresh_and_preserves_old_data(self):
         names = list(LOCATIONS)
         rows = []

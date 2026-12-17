@@ -1339,7 +1339,8 @@ def poll_stock_mail():
                 continue
             candidates.append((uid, record, received, entry))
         imported = None
-        for uid, record, received, entry in candidates:
+        # UID order reflects insertion into the mailbox, not necessarily receipt time.
+        for uid, record, received, entry in sorted(candidates, key=lambda item: item[2], reverse=True):
             if imported is not None:
                 entry["status"] = "Пропущено: есть более новый отчёт"
                 continue

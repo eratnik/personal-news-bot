@@ -1,4 +1,5 @@
 import io
+from email.message import EmailMessage
 import sys
 import sqlite3
 import tempfile
@@ -51,6 +52,35 @@ class StockFoundationTests(unittest.TestCase):
                             {'A': 'Склад'}, {'A': 'ABC123', 'D': 'Товар', 'R': '3'}], locations, True)
         self.assertEqual(result['ABC123']['locations'], {'Магазин': 2, 'Склад': 3})
         self.assertEqual(result['ABC123']['regions'], {'Минск': 5})
+
+    def test_mail_uses_newest_received_report_when_uid_order_differs(self):
+        class FakeMailbox:
+            def login(self, *args):
+                pass
+            def select(self, *args, **kwargs):
+                return 'OK', []
+            def uid(self, operation, uid, query=None):
+                if operation == 'search':
+                    return 'OK', [b'1 2']
+                if 'HEADER.FIELDS' in query:
+                    marker = b'new' if uid == b'1' else b'old'
+                    return 'OK', [(marker + b' RFC822.SIZE 500', b'From: sender@example.test\r\nSubject: report\r\n\r\n')]
+                message = EmailMessage()
+                message.set_content('report')
+                message.add_attachment(uid, maintype='application', subtype='octet-stream', filename='stock.xlsx')
+                return 'OK', [(b'body', message.as_bytes())]
+            def logout(self):
+                pass
+        options = {'stock_imap_host': 'example.test', 'stock_imap_user': 'user',
+                   'stock_imap_password': 'test', 'stock_mail_sender': 'sender@example.test'}
+        with patch.dict(monitor.OPTIONS, options, clear=True), \
+             patch.object(monitor.imaplib, 'IMAP4_SSL', return_value=FakeMailbox()), \
+             patch.object(monitor.imaplib, 'Internaldate2tuple',
+                          side_effect=lambda record: time.localtime(200 if b'new' in record else 100)), \
+             patch.object(monitor.time, 'time', return_value=1000), \
+             patch.object(monitor, 'import_stock', return_value=1) as importer:
+            monitor.poll_stock_mail()
+        importer.assert_called_once_with(b'1', received=200)
 
     def test_full_import_and_incomplete_file_preserves_existing_data(self):
         locations = list(LOCATIONS)

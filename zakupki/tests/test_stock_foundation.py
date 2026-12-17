@@ -423,6 +423,21 @@ class StockFoundationTests(unittest.TestCase):
             monitor.send_goal_alerts()
             send.assert_not_called()
 
+    def test_workspace_navigation_and_settings_are_separate(self):
+        with patch.dict(monitor.OPTIONS, {'registry_app_url': 'https://registry.example.test/'}, clear=True):
+            home = monitor.page({})
+            self.assertIn('aria-label="Загрузка и настройки"', home)
+            self.assertIn('Запас техники', home)
+            self.assertIn('Запас запчастей', home)
+            self.assertIn('https://registry.example.test/', home)
+            self.assertNotIn('<h2>Источники данных</h2>', home)
+            settings = monitor.page({'settings': ['1']})
+            self.assertIn('<h2>Загрузка и настройки</h2>', settings)
+            self.assertIn('<h2>Источники данных</h2>', settings)
+            editor = monitor.page({'settings': ['1']}, editor=True)
+            self.assertNotIn('<h2>Источники данных</h2>', editor)
+            self.assertIn('Товары и сопоставления', editor)
+
 
 if __name__ == '__main__':
     unittest.main()

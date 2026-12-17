@@ -1604,12 +1604,13 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     managing_stock = not item and query.get("stocks") == ["1"]
     managing_locations = not editor and not item and query.get("locations") == ["1"]
     managing_inventory = not item and query.get("manage_inventory") == ["1"]
+    managing_settings = not item and query.get("settings") == ["1"]
     stock_category = query.get("stock_view", [""])[0] if not item else ""
     if stock_category not in {"appliances", "parts"}:
         stock_category = ""
     stock_product = query.get("stock_item", [""])[0]
     stock_search = query.get("stock_q", [""])[0].strip()[:120]
-    adding_product = not (item or managing_shops or managing_stock or managing_locations or managing_inventory or stock_category) and (
+    adding_product = not (item or managing_shops or managing_stock or managing_locations or managing_inventory or managing_settings or stock_category) and (
         query.get("add") == ["1"] or "q" in query or addition is not None
         or "import_result" in query or "add_error" in query
     )
@@ -1694,7 +1695,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
             add_feedback = (f'<p class="add-feedback" role="status"><strong>{label}.</strong> '
                             f'<a href="{esc(link)}">{esc(added["name"])} · ID {esc(added_item)}</a></p>')
     cards = []
-    on_dashboard = not (item or managing_shops or adding_product or managing_stock or managing_locations or managing_inventory or stock_category)
+    on_dashboard = not (item or managing_shops or adding_product or managing_stock or managing_locations or managing_inventory or managing_settings or stock_category)
     visible_rows, watch_filters = watch_view(rows, query) if on_dashboard else ([], {})
     controls = watch_controls(rows, watch_filters) if rows and watch_filters else ""
     for row in visible_rows:
@@ -1834,7 +1835,26 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                          + ("".join(shop_forms) or "<p>Список появится после загрузки CSV конкурентов.</p>")
                          + "</section>")
     dashboard = (f'<section id="watchlist"><h2>Список наблюдения · {len(visible_rows)} из {len(rows)}</h2>'
-                 f'{controls}{table}</section>{administration}')
+                 f'{controls}{table}</section>')
+    location_settings = '<li><a href="?locations=1">Регионы и места хранения</a></li>' if not editor else ''
+    settings_page = ('<section><h2>Загрузка и настройки</h2><ul>'
+                     '<li><a href="?stocks=1">Загрузить остатки 1С и проверить почту</a></li>'
+                     '<li><a href="?manage_inventory=1">Товары и сопоставления</a></li>'
+                     '<li><a href="?add=1">Добавить товар и импортировать избранное</a></li>'
+                     f'{location_settings}</ul></section>{administration}')
+    registry_url = (OPTIONS.get('registry_app_url') or '').strip()
+    if registry_url:
+        try:
+            parsed_registry = urllib.parse.urlsplit(registry_url)
+            if (parsed_registry.scheme != 'https' or not parsed_registry.hostname or parsed_registry.username
+                    or parsed_registry.password or parsed_registry.fragment):
+                registry_url = ''
+        except ValueError:
+            registry_url = ''
+    elif not editor and os.getenv('HA_INGRESS') == '1':
+        registry_url = '/app/7d565639_domis_registry'
+    registry_link = (f'<a class="quiet primary-link" href="{esc(registry_url)}" target="_top">Реестр продукции</a>'
+                     if registry_url else '')
     add_page = f"""
     <section><h2>Добавить товар</h2>{add_feedback}{form_problem}
     <p>Если название есть в каталоге, достаточно ID. Для остальных товаров укажите название при добавлении.</p>
@@ -2077,6 +2097,8 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         content = location_page
     elif managing_inventory:
         content = inventory_page
+    elif managing_settings:
+        content = settings_page
     elif stock_category:
         selected_product = next((p for p in stock_snapshot['products'] if str(p['id']) == stock_product), None)
         content = (inventory_views.detail(selected_product, stock_category, render_form) if selected_product else
@@ -2106,6 +2128,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     .primary-link{{background:#124c3c;color:white;border:1px solid #124c3c;border-radius:8px;
       padding:9px 12px;text-decoration:none}}
     .primary-link:hover{{background:#075840}}
+    .settings-link{{font-size:24px;line-height:1;text-decoration:none;padding:6px 10px}}
     .table{{overflow:auto}} table{{border-collapse:collapse;width:100%;text-align:left}}
     td,th{{border-bottom:1px solid #edf1ef;padding:11px;white-space:nowrap}} th{{font-size:14px}}
     summary{{cursor:pointer;font-weight:650}} .error{{color:#9b2828}}
@@ -2167,7 +2190,8 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     </style><main><header><div><h1><a href="?">Монитор закупок</a></h1><p>ShopManager · {refreshed}<br>
     Конкуренты · {market_time} · {currency}{shops_link}</p></div>
     <div class="header-actions"><a class="quiet primary-link" href="?stock_view=appliances">Запас техники</a>
-    <a class="quiet primary-link" href="?stock_view=parts">Запас запчастей</a>{add_link}{sync_button}</div></header>
+    <a class="quiet primary-link" href="?stock_view=parts">Запас запчастей</a>{registry_link}{add_link}{sync_button}
+    <a href="?settings=1" class="quiet settings-link" aria-label="Загрузка и настройки" title="Загрузка и настройки">⚙</a></div></header>
     {navigation}{problem}{form_problem if item else ""}
     {content}
     </main></html>"""

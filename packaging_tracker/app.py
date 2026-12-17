@@ -40,7 +40,7 @@ dummy_password_hash = passwords.hash(secrets.token_urlsafe(24))
 login_lock = threading.Lock()
 login_failures = {}
 bearer = HTTPBearer()
-app = FastAPI(title="Учёт упаковки", version="0.1.25",openapi_url=None)
+app = FastAPI(title="Учёт упаковки", version="0.1.26",openapi_url=None)
 app.mount('/static',StaticFiles(directory=Path(__file__).parent / 'static'),name='static')
 app.mount('/swagger-ui',StaticFiles(directory=swagger_ui_path),name='swagger-ui')
 
@@ -154,7 +154,7 @@ def initialize():
                       ('access_role_id', 'INTEGER REFERENCES access_roles(id)')],
             'packaging': [('migration_price', 'TEXT')],
             'products': [('note', "TEXT NOT NULL DEFAULT ''"), ('no_packaging', 'INTEGER NOT NULL DEFAULT 0')],
-            'deliveries': [('note', "TEXT NOT NULL DEFAULT ''"), ('created_at', 'TEXT')],
+            'deliveries': [('note', "TEXT NOT NULL DEFAULT ''"), ('created_at', 'TEXT'), ('total_override', 'TEXT')],
             'stocktakes': [('source_author', "TEXT NOT NULL DEFAULT ''"), ('note', "TEXT NOT NULL DEFAULT ''"), ('created_at', 'TEXT')],
             'mp_plans': [('plan_day', 'TEXT')],
             'price_history': [('invoice_id', 'INTEGER REFERENCES price_invoices(id)')],
@@ -390,6 +390,18 @@ class DeliveryItemInput(BaseModel):
 class DeliveryInput(BaseModel):
     day: date
     items: list[DeliveryItemInput] = Field(min_length=1)
+    total_override: Decimal | None = Field(default=None,ge=0,decimal_places=2,allow_inf_nan=False)
+
+
+class DeliveryTotalInput(BaseModel):
+    total_override: Decimal | None = Field(default=None,ge=0,decimal_places=2,allow_inf_nan=False)
+
+
+@app.post('/api/deliveries/calculate-total')
+def calculate_delivery_total(data: DeliveryInput, user=Depends(require('delivery'))):
+    calculated=delivery_total((item.quantity,item.price) for item in data.items)
+    final=data.total_override if data.total_override is not None else calculated
+    return {'calculated_total':str(calculated),'total':str(final),'difference':str(final-calculated)}
 
 
 class PaymentInput(BaseModel):
@@ -477,7 +489,7 @@ def create_delivery(data: DeliveryInput, user=Depends(require('delivery'))):
     if any(item.order_id is None for item in data.items) or len({item.order_id for item in data.items}) != len(data.items):
         raise HTTPException(422, 'Заявка указана несколько раз')
     with database() as db:
-        cursor = db.execute('INSERT INTO deliveries(day,author,created_at) VALUES(?,?,?)',(data.day.isoformat(),user['id'],datetime.now(timezone.utc).isoformat()))
+        cursor = db.execute('INSERT INTO deliveries(day,author,created_at,total_override) VALUES(?,?,?,?)',(data.day.isoformat(),user['id'],datetime.now(timezone.utc).isoformat(),str(data.total_override) if data.total_override is not None else None))
         for item in data.items:
             order = db.execute('SELECT * FROM orders WHERE id=?',(item.order_id,)).fetchone()
             if not order or order['cancelled']:
@@ -491,7 +503,7 @@ def create_delivery(data: DeliveryInput, user=Depends(require('delivery'))):
                        (cursor.lastrowid,order['packaging_id'],order['id'],str(item.quantity),str(item.price),int(item.force_closed)))
             price_event(db,user['id'],order['packaging_id'],'delivery',day=data.day.isoformat(),delivery_id=cursor.lastrowid,new=item.price,quantity=item.quantity)
         audit(db,user['id'],'deliveries',cursor.lastrowid,'create',new=data.model_dump(mode='json'))
-        return {'id':cursor.lastrowid,'total':str(delivery_total((i.quantity,i.price) for i in data.items))}
+        return {'id':cursor.lastrowid,'total':str(data.total_override if data.total_override is not None else delivery_total((i.quantity,i.price) for i in data.items))}
 
 
 @app.delete('/api/deliveries/{delivery_id}')
@@ -524,7 +536,8 @@ def update_delivery(delivery_id: int, data: DeliveryInput, user=Depends(require(
         for item in old_items:
             price_event(db,user['id'],item['packaging_id'],'delivery_correction_old',day=old['day'],delivery_id=delivery_id,old=item['price'],quantity=item['quantity'])
         db.execute('DELETE FROM delivery_items WHERE delivery_id=?',(delivery_id,))
-        db.execute('UPDATE deliveries SET day=? WHERE id=?',(data.day.isoformat(),delivery_id))
+        override = (str(data.total_override) if data.total_override is not None else None) if 'total_override' in data.model_fields_set else old['total_override']
+        db.execute('UPDATE deliveries SET day=?,total_override=? WHERE id=?',(data.day.isoformat(),override,delivery_id))
         for item in data.items:
             if item.order_id is not None:
                 order = db.execute('SELECT * FROM orders WHERE id=?',(item.order_id,)).fetchone()
@@ -544,8 +557,20 @@ def update_delivery(delivery_id: int, data: DeliveryInput, user=Depends(require(
             db.execute('INSERT INTO delivery_items(delivery_id,packaging_id,order_id,quantity,price,force_closed) VALUES(?,?,?,?,?,?)',
                        (delivery_id,package_id,item.order_id,str(item.quantity),str(item.price),int(item.force_closed)))
             price_event(db,user['id'],package_id,'delivery_correction_new',day=data.day.isoformat(),delivery_id=delivery_id,new=item.price,quantity=item.quantity)
-        audit(db,user['id'],'deliveries',delivery_id,'update',old={'delivery':dict(old),'items':old_items},new=data.model_dump(mode='json'))
-    return {'ok':True,'total':str(delivery_total((i.quantity,i.price) for i in data.items))}
+        audit(db,user['id'],'deliveries',delivery_id,'update',old={'delivery':dict(old),'items':old_items},new={**data.model_dump(mode='json'),'total_override':override})
+    return {'ok':True,'total':str(decimal(override) if override is not None else delivery_total((i.quantity,i.price) for i in data.items))}
+
+
+@app.patch('/api/deliveries/{delivery_id}/total')
+def update_delivery_total(delivery_id: int, data: DeliveryTotalInput, user=Depends(require('delivery'))):
+    with database() as db:
+        old=db.execute('SELECT * FROM deliveries WHERE id=?',(delivery_id,)).fetchone()
+        if not old:
+            raise HTTPException(404,'Приход не найден')
+        new_total=str(data.total_override) if data.total_override is not None else None
+        db.execute('UPDATE deliveries SET total_override=? WHERE id=?',(new_total,delivery_id))
+        audit(db,user['id'],'deliveries',delivery_id,'update_total',old={'total_override':old['total_override']},new={'total_override':new_total})
+    return {'ok':True}
 
 
 @app.put('/api/stocktakes/{stocktake_id}')
@@ -1056,16 +1081,19 @@ def export_xlsx(kind: Literal['orders','deliveries','payments'], user=Depends(re
                     sheet.append([row['name'],float(quantity),row['day'],row['note']])
         elif kind == 'deliveries':
             sheet.append(['Дата','Упаковка','Количество','Цена без НДС, BYN','Сумма с НДС, BYN','Автор'])
-            for row in db.execute('SELECT d.day,p.name,di.quantity,di.price,u.login,d.id AS delivery_id FROM delivery_items di JOIN deliveries d ON d.id=di.delivery_id JOIN packaging p ON p.id=di.packaging_id JOIN users u ON u.id=d.author ORDER BY d.day,d.id,di.id'):
-                group = delivery_groups.setdefault(row['delivery_id'],{'day':row['day'],'lines':[],'rows':[]})
+            for row in db.execute('SELECT d.day,d.total_override,p.name,di.quantity,di.price,u.login,d.id AS delivery_id FROM delivery_items di JOIN deliveries d ON d.id=di.delivery_id JOIN packaging p ON p.id=di.packaging_id JOIN users u ON u.id=d.author ORDER BY d.day,d.id,di.id'):
+                group = delivery_groups.setdefault(row['delivery_id'],{'day':row['day'],'total_override':row['total_override'],'lines':[],'rows':[]})
                 group['lines'].append((decimal(row['quantity']),decimal(row['price'])))
                 group['rows'].append(dict(row))
             for group in delivery_groups.values():
-                amount = delivery_total(group['lines'])
+                calculated = delivery_total(group['lines'])
+                amount = decimal(group['total_override']) if group['total_override'] is not None else calculated
                 totals_month[group['day'][:7]] += amount
                 totals_year[group['day'][:4]] += amount
                 for row,line_total in zip(group['rows'],allocated_delivery_totals(group['lines'])):
                     sheet.append([row['day'],row['name'],float(decimal(row['quantity'])),float(decimal(row['price'])),float(line_total),row['login']])
+                if amount != calculated:
+                    sheet.append([group['day'],'Корректировка суммы по ТТН',None,None,float(amount-calculated),group['rows'][0]['login']])
         else:
             sheet.append(['Дата','Оплачено с НДС, BYN','Примечание','Автор'])
             for row in db.execute('SELECT p.*,u.login FROM payments p JOIN users u ON u.id=p.author ORDER BY p.day,p.id'):
@@ -1401,7 +1429,9 @@ def get_finance(user=Depends(require('view'))):
             record = dict(row)
             items = [dict(x) for x in db.execute('SELECT di.*,p.name AS packaging_name,o.day AS order_day FROM delivery_items di JOIN packaging p ON p.id=di.packaging_id LEFT JOIN orders o ON o.id=di.order_id WHERE di.delivery_id=?',(row['id'],))]
             record['items'] = items
-            record['total'] = str(delivery_total((decimal(x['quantity']),decimal(x['price'])) for x in items))
+            calculated = delivery_total((decimal(x['quantity']),decimal(x['price'])) for x in items)
+            record['calculated_total'] = str(calculated)
+            record['total'] = str(decimal(row['total_override']) if row['total_override'] is not None else calculated)
             deliveries.append(record)
         if user['role'] != 'admin' and 'finance' not in user['permissions']:
             return {'opening_debt':None,'debt':None,'deliveries':deliveries,'payments':[]}

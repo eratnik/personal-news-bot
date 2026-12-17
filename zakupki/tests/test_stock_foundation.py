@@ -362,6 +362,31 @@ class StockFoundationTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM stock_bindings WHERE article='ABC123'").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT count(*) FROM inventory_links WHERE article='ABC123'").fetchone()[0], 0)
 
+    def test_ignoring_linked_item_hides_it_but_keeps_binding_and_norms(self):
+        rows = []
+        for name in LOCATIONS:
+            rows.extend([{'A': name}, {'A': 'ABC123', 'D': 'Модель ABC123', 'R': '1'}])
+        monitor.Handler.change(object(), {'item': 'sku', 'name': 'Модель ABC123'}, 'add')
+        with monitor.database() as db:
+            product_id = db.execute("SELECT id FROM inventory_products WHERE watch_item='sku'").fetchone()[0]
+            inventory.bind_article(db, 'ABC123', product_id)
+            for region in db.execute('SELECT id FROM stock_regions').fetchall():
+                stock_norms.save_region(db, product_id, region['id'], 'region', '10', {})
+        monitor.import_stock(workbook(rows))
+        with monitor.database() as db:
+            self.assertEqual(stock_norms.stock_snapshot(db, 'appliances')['products'][0]['deviation'], -21)
+            inventory.set_ignored(db, ['ABC123'])
+            self.assertEqual(stock_norms.stock_snapshot(db, 'appliances')['products'], [])
+            self.assertIsNone(monitor.results(db)[0]['stock_deviation'])
+        monitor.import_stock(workbook(rows))
+        with monitor.database() as db:
+            self.assertEqual(stock_norms.stock_snapshot(db, 'appliances')['products'], [])
+            inventory.set_ignored(db, ['ABC123'], ignored=False)
+            product = stock_norms.stock_snapshot(db, 'appliances')['products'][0]
+            self.assertEqual((product['id'], product['stock'], product['norm'], product['deviation']),
+                             (product_id, 9, 30, -21))
+            self.assertEqual(db.execute("SELECT article FROM inventory_links WHERE product_id=?", (product_id,)).fetchone()[0], 'ABC123')
+
     def test_norm_modes_preserve_values_and_incomplete_is_not_zero(self):
         monitor.Handler.change(object(), {'item': 'sku', 'name': 'Модель ABC123'}, 'add')
         with monitor.database() as db:

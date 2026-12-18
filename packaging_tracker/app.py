@@ -10,7 +10,7 @@ import sqlite3
 import threading
 import time
 from contextlib import contextmanager, closing
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 from decimal import Decimal
@@ -40,7 +40,7 @@ dummy_password_hash = passwords.hash(secrets.token_urlsafe(24))
 login_lock = threading.Lock()
 login_failures = {}
 bearer = HTTPBearer()
-app = FastAPI(title="Учёт упаковки", version="0.1.26",openapi_url=None)
+app = FastAPI(title="Учёт упаковки", version="0.1.27",openapi_url=None)
 app.mount('/static',StaticFiles(directory=Path(__file__).parent / 'static'),name='static')
 app.mount('/swagger-ui',StaticFiles(directory=swagger_ui_path),name='swagger-ui')
 
@@ -358,7 +358,7 @@ def update_package(package_id: int, item: Package, user=Depends(require('packagi
 
 
 from datetime import date
-from domain import Movement, decimal, delivery_total, allocated_delivery_totals, deviation, forecast, order_remaining, debt
+from domain import Movement, decimal, delivery_total, allocated_delivery_totals, deviation, forecast, order_remaining, debt, daily_payment
 
 
 class StockItem(BaseModel):
@@ -1436,7 +1436,9 @@ def get_finance(user=Depends(require('view'))):
         if user['role'] != 'admin' and 'finance' not in user['permissions']:
             return {'opening_debt':None,'debt':None,'deliveries':deliveries,'payments':[]}
         payments = [dict(row) for row in db.execute('SELECT p.*,u.login FROM payments p JOIN users u ON u.id=p.author ORDER BY p.day DESC,p.id DESC')]
-        return {'opening_debt':str(opening), 'debt':str(debt(opening,(decimal(x['total']) for x in deliveries),(decimal(x['amount']) for x in payments))), 'deliveries':deliveries, 'payments':payments}
+        today = local_now().date()
+        overdue, suggested = daily_payment(opening, ((date.fromisoformat(x['day']),decimal(x['total'])) for x in deliveries), ((date.fromisoformat(x['day']),decimal(x['amount'])) for x in payments), today)
+        return {'opening_debt':str(opening), 'debt':str(debt(opening,(decimal(x['total']) for x in deliveries),(decimal(x['amount']) for x in payments))), 'overdue':str(overdue), 'daily_payment':str(suggested), 'payment_calculation_date':today.isoformat(), 'deliveries':deliveries, 'payments':payments}
 
 
 @app.get('/api/stocktakes')

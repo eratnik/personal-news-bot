@@ -1,7 +1,7 @@
 import os
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, datetime
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
@@ -716,6 +716,11 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(self.client.patch(f'/api/deliveries/{delivery_id}/total',headers=self.worker,json={'total_override':'0.691'}).status_code,422)
         self.assertEqual(self.client.patch(f'/api/deliveries/{delivery_id}/total',headers=self.worker,json={'total_override':'0.69'}).status_code,200)
         self.assertEqual(self.client.get('/api/finance',headers=self.admin).json()['debt'],'0.69')
+        with patch.object(app,'local_now',return_value=datetime(2026,1,5)):
+            calculation=self.client.get('/api/finance',headers=self.admin).json()
+            self.assertEqual((calculation['daily_payment'],calculation['overdue']),('0.02','0.00'))
+            restricted=self.client.get('/api/finance',headers=self.market).json()
+            self.assertNotIn('daily_payment',restricted)
         self.assertEqual(self.client.get('/api/prices',headers=self.admin).json(),history_before)
         book=load_workbook(BytesIO(self.client.get('/api/export/deliveries.xlsx',headers=self.admin).content),data_only=True)
         rows=list(book['История приходов'].iter_rows(min_row=2,values_only=True))

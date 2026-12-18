@@ -7,7 +7,8 @@ from io import BytesIO
 from decimal import Decimal
 from openpyxl import Workbook
 from django.core.files.uploadedfile import SimpleUploadedFile
-from .models import Source, SourceTemplate, ImportRun, AuditEvent, Offer, Product
+from .models import Source, SourceTemplate, ImportRun, AuditEvent, Offer, Product, PriceProfile, Publication, PublicationLine
+from .sales import prepare_profile, publish_draft
 
 
 class WorkspaceTests(TestCase):
@@ -25,6 +26,103 @@ class WorkspaceTests(TestCase):
         for section in ('catalog', 'pricing', 'publication', 'mail'):
             self.assertEqual(self.client.get(reverse('staff_workspace_section', args=[section])).status_code, 200)
         self.assertEqual(self.client.get(reverse('staff_workspace_section', args=['unknown'])).status_code, 404)
+
+    def test_summary_shows_computed_prices_and_distinguishes_draft_from_live(self):
+        source = Source.objects.create(name='Поставщик А', supplier='Компания')
+        product = Product.objects.create(code='001', manufacturer='A', article='001', name='Прибор')
+        Offer.objects.create(source=source, product=product, source_code='001', price=100, quantity=3)
+        profile = PriceProfile.objects.create(name='Опт', markup=Decimal('.15'))
+        published = prepare_profile(profile.pk)
+        publish_draft(published.pk, actor=self.user)
+        draft = prepare_profile(profile.pk)
+        url = reverse('staff_workspace_section', args=['publication'])
+        with patch('inventory.sales.prepare_profile') as recalculate:
+            response = self.client.get(url, {'profile': profile.pk})
+        recalculate.assert_not_called()
+        self.assertEqual(response.context['publication'].pk, draft.pk)
+        self.assertEqual(response.context['lines'].object_list[0].price, Decimal('115.00'))
+        self.assertContains(response, 'Черновик №')
+        self.assertContains(response, 'клиентам не виден')
+        self.assertContains(response, f'опубликованный выпуск №{published.pk}')
+        self.assertContains(response, 'Поставщик А')
+        self.assertContains(response, 'Правило расчёта')
+        self.assertContains(response, 'Профиль')
+        selected = self.client.get(url, {'profile': profile.pk, 'release': published.pk, 'q': '001'})
+        self.assertContains(selected, 'Опубликованный прайс')
+        self.assertContains(selected, 'Скачать XLSX')
+        self.assertEqual(len(selected.context['lines'].object_list), 1)
+        self.assertContains(self.client.get(url, {'profile': profile.pk, 'release': draft.pk, 'q': 'нет такого'}), 'По вашему запросу товаров нет')
+
+    def test_summary_preparation_and_publication_are_post_only_and_permission_checked(self):
+        source = Source.objects.create(name='Поставщик', supplier='Компания')
+        product = Product.objects.create(code='002', manufacturer='A', article='002', name='Деталь')
+        Offer.objects.create(source=source, product=product, source_code='002', price=100, quantity=3)
+        profile = PriceProfile.objects.create(name='Опт', markup=Decimal('.1'))
+        prepare_url = reverse('workspace_prepare_price', args=[profile.pk])
+        self.assertEqual(self.client.get(prepare_url).status_code, 405)
+        response = self.client.post(prepare_url)
+        self.assertEqual(response.status_code, 302)
+        draft = Publication.objects.get(profile=profile)
+        self.assertIn(f'release={draft.pk}', response.url)
+        self.assertEqual(draft.lines.get().price, Decimal('110.00'))
+        publish_url = reverse('workspace_publish_price', args=[draft.pk])
+        self.assertEqual(self.client.get(publish_url).status_code, 405)
+        self.assertEqual(self.client.post(publish_url).status_code, 302)
+        draft.refresh_from_db()
+        self.assertEqual(draft.status, 'published')
+        limited = get_user_model().objects.create_user('limited-prices', password='synthetic-password', is_staff=True)
+        limited.user_permissions.add(*Permission.objects.filter(content_type__app_label='inventory',
+            codename__in=['view_priceprofile', 'view_publication']))
+        self.client.force_login(limited)
+        self.assertEqual(self.client.post(prepare_url).status_code, 403)
+        self.assertEqual(self.client.post(publish_url).status_code, 403)
+        self.assertContains(self.client.get(reverse('staff_workspace_section', args=['publication'])), 'нет права просмотра строк прайса')
+
+    def test_summary_rejects_mismatched_profile_and_release(self):
+        first = PriceProfile.objects.create(name='Первый')
+        second = PriceProfile.objects.create(name='Второй')
+        release = Publication.objects.create(profile=second)
+        url = reverse('staff_workspace_section', args=['publication'])
+        self.assertEqual(self.client.get(url, {'profile': first.pk, 'release': release.pk}).status_code, 404)
+        self.assertEqual(self.client.get(url, {'profile': 'invalid'}).status_code, 404)
+
+    def test_summary_paginates_and_does_not_expose_source_without_permission(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        source = Source.objects.create(name='Конфиденциальный источник', supplier='Компания')
+        profile = PriceProfile.objects.create(name='Опт')
+        publication = Publication.objects.create(profile=profile)
+        for i in range(55):
+            product = Product.objects.create(code=f'P{i:03}', name=f'Товар {i}')
+            offer = Offer.objects.create(source=source, product=product, source_code=product.code, price=100, quantity=3)
+            PublicationLine.objects.create(publication=publication, product=product, offer=offer,
+                offer_updated_at=offer.updated_at, sku=product.code, name=product.name, price=Decimal('120.00'))
+        limited = get_user_model().objects.create_user('reader', password='synthetic-password', is_staff=True)
+        limited.user_permissions.add(*Permission.objects.filter(content_type__app_label='inventory',
+            codename__in=['view_priceprofile', 'view_publication', 'view_publicationline']))
+        self.client.force_login(limited)
+        url = reverse('staff_workspace_section', args=['publication'])
+        self.client.get(url, {'profile': profile.pk})  # Initialise the session and CSRF token.
+        with CaptureQueriesContext(connection) as queries:
+            response = self.client.get(url, {'profile': profile.pk})
+        self.assertEqual(len(response.context['lines'].object_list), 50)
+        self.assertEqual(response.context['lines'].paginator.count, 55)
+        self.assertNotContains(response, 'Конфиденциальный источник')
+        self.assertContains(response, 'Страница 1 из 2')
+        with CaptureQueriesContext(connection) as second_queries:
+            second = self.client.get(url, {'profile': profile.pk, 'page': 2})
+        self.assertEqual(len(second.context['lines'].object_list), 5)
+        self.assertEqual(len(queries), len(second_queries), 'Количество запросов не должно расти вместе с числом строк')
+
+    def test_failed_publication_is_explained_without_changing_draft(self):
+        profile = PriceProfile.objects.create(name='Опт')
+        publication = Publication.objects.create(profile=profile)
+        url = reverse('workspace_publish_price', args=[publication.pk])
+        with patch('inventory.sales.publish_draft', side_effect=ValueError('Исходные предложения изменились')):
+            response = self.client.post(url, follow=True)
+        self.assertContains(response, 'Исходные предложения изменились')
+        publication.refresh_from_db()
+        self.assertEqual(publication.status, 'draft')
 
     def test_staff_without_permissions_cannot_see_sources(self):
         Source.objects.create(name='Секретный источник', supplier='Пример')

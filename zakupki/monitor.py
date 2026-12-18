@@ -46,7 +46,7 @@ EDITOR_SESSION_SECONDS = 7 * 86400
 EDITOR_ACTIONS = frozenset({"add", "watch", "remove", "model_bind", "model_clear", "model_missing",
                             "stock_bind", "stock_unbind", "stock_norms", "inventory_add", "inventory_bind",
                             "inventory_ignore", "inventory_restore", "inventory_unbind", "inventory_update",
-                            "inventory_norm_save", "inventory_archive_products", "inventory_restore_products", "check_stock_mail", "stock_region_save",
+                            "inventory_norm_save", "inventory_archive_products", "inventory_restore_products", "match_bind", "check_stock_mail", "stock_region_save",
                             "stock_location_save", "stock_location_alias"})
 IMPORT_LIMIT = 5 * 1024 * 1024
 XLSX_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
@@ -68,6 +68,7 @@ class FormError(ValueError):
 def database():
     conn = sqlite3.connect(DATA / "prices.sqlite3")
     conn.row_factory = sqlite3.Row
+    conn.create_function('casefold_text', 1, lambda value: (value or '').casefold(), deterministic=True)
     try:
         with conn:
             yield conn
@@ -1429,9 +1430,10 @@ def stock_table(row, form):
                                                   region_names, row["stock_norms"]))
     edit = form("stock_norms", f'<input type="hidden" name="item" value="{esc(row["item"])}">'
                 f'{fields}<button>Сохранить нормативы</button>', "fields")
+    match_url = ('?' + urllib.parse.urlencode({'match_item': row['inventory_product_id']})) if row.get('inventory_product_id') else '?manage_inventory=1&inventory_filter=unmatched'
     binding = (form("stock_unbind", f'<input type="hidden" name="item" value="{esc(row["item"])}">'
                     '<button class="quiet">Снять сопоставление</button>') if row["stock_article"] else
-               '<p><a href="?manage_inventory=1&amp;inventory_filter=unmatched">Сопоставить ID 1С</a></p>')
+               f'<p><a href="{esc(match_url)}">Сопоставить ID 1С</a></p>')
     stamp = (datetime.fromtimestamp(row["stock_checked"] + 3 * 3600, timezone.utc).strftime("%d.%m.%Y %H:%M")
              if row["stock_checked"] else "файл ещё не загружен")
     if row.get("stock_stale"):
@@ -1725,12 +1727,14 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     managing_locations = not item and query.get("locations") == ["1"]
     managing_inventory = not item and query.get("manage_inventory") == ["1"]
     managing_settings = not item and query.get("settings") == ["1"]
+    match_id = query.get('match_item', [''])[0]
+    matching = bool(not item and match_id.isascii() and match_id.isdigit() and len(match_id) <= 10)
     stock_category = query.get("stock_view", [""])[0] if not item else ""
     if stock_category not in {"appliances", "parts"}:
         stock_category = ""
     stock_product = query.get("stock_item", [""])[0]
     stock_search = query.get("stock_q", [""])[0].strip()[:120]
-    adding_product = not (item or managing_shops or managing_stock or managing_locations or managing_inventory or managing_settings or stock_category) and (
+    adding_product = not (item or managing_shops or managing_stock or managing_locations or managing_inventory or managing_settings or stock_category or matching) and (
         query.get("add") == ["1"] or "q" in query or addition is not None
         or "import_result" in query or "add_error" in query
     )
@@ -1757,6 +1761,16 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         inventory_products = db.execute("""SELECT p.id,p.name,p.category,p.watch_item,l.article
             FROM inventory_products p LEFT JOIN inventory_links l ON l.product_id=p.id
             ORDER BY p.name COLLATE NOCASE,p.id""").fetchall() if managing_inventory else []
+        match_product = db.execute('''SELECT p.id,p.name,p.watch_item,l.article FROM inventory_products p
+            LEFT JOIN inventory_links l ON l.product_id=p.id
+            LEFT JOIN inventory_archived ar ON ar.product_id=p.id
+            WHERE p.id=? AND p.category='appliances' AND ar.product_id IS NULL''', (int(match_id),)).fetchone() if matching else None
+        match_term = query.get('match_q', [''])[0].strip()[:120]
+        match_rows = db.execute('''SELECT s.article,s.name,p.name AS linked,i.article IS NOT NULL AS ignored
+            FROM stock_articles s LEFT JOIN inventory_links l ON l.article=s.article
+            LEFT JOIN inventory_products p ON p.id=l.product_id LEFT JOIN inventory_ignored i ON i.article=s.article
+            WHERE instr(casefold_text(s.article),?)>0 OR instr(casefold_text(s.name),?)>0
+            ORDER BY s.name COLLATE NOCASE,s.article LIMIT 41''', (match_term.casefold(), match_term.casefold())).fetchall() if match_product else []
         imported_articles = db.execute("""WITH articles AS (
             SELECT article,name FROM stock_articles
             UNION SELECT l.article,coalesce(p.name,'') FROM inventory_links l
@@ -1819,7 +1833,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
             add_feedback = (f'<p class="add-feedback" role="status"><strong>{label}.</strong> '
                             f'<a href="{esc(link)}">{esc(added["name"])} · ID {esc(added_item)}</a></p>')
     cards = []
-    on_dashboard = not (item or managing_shops or adding_product or managing_stock or managing_locations or managing_inventory or managing_settings or stock_category)
+    on_dashboard = not (item or managing_shops or adding_product or managing_stock or managing_locations or managing_inventory or managing_settings or stock_category or matching)
     visible_rows, watch_filters = watch_view(rows, query) if on_dashboard else ([], {})
     controls = watch_controls(rows, watch_filters) if rows and watch_filters else ""
     for row in visible_rows:
@@ -1836,7 +1850,8 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                           "Нет сопоставления" if row["stock_checked"] and not row["stock_article"] else "Нет данных")
         deviation = f'{row["stock_deviation"]:+d}' if row["stock_deviation"] is not None else "—"
         if stock_link:
-            stock_value = f'<a href="{esc(stock_link)}">{stock_value}</a>'
+            value_link = ('?' + urllib.parse.urlencode({'match_item': row['inventory_product_id']})) if row['stock_checked'] and not row['stock_article'] else stock_link
+            stock_value = f'<a href="{esc(value_link)}">{stock_value}</a>'
             deviation = f'<a href="{esc(stock_link)}">{deviation}</a>'
         cards.append(f'<tr><td><a href="{esc(detail)}#product-details">{esc(row["name"])}</a>'
                      f'{subtitle}</td>'
@@ -2035,6 +2050,31 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
             'Неиспользуемые склады можно оставить без связи.</p>'
             f'{aliases or "<p>Новых названий нет.</p>"}{alias_add}</section>')
     inventory_page = ""
+    match_page = ''
+    if matching:
+        if not match_product:
+            match_page = '<section><h2>Сопоставление</h2><p>Товар не найден или удалён из запаса.</p></section>'
+        else:
+            items = []
+            for candidate in match_rows[:40]:
+                if candidate['linked'] or candidate['ignored']:
+                    status = ('Уже связан: ' + candidate['linked']) if candidate['linked'] else 'В игноре'
+                    action = esc(status)
+                else:
+                    action = render_form('match_bind',
+                        f'<input type="hidden" name="product_id" value="{match_product["id"]}">'
+                        f'<input type="hidden" name="article" value="{esc(candidate["article"])}">'
+                        f'<input type="hidden" name="match_q" value="{esc(match_term)}">'
+                        '<button class="quiet">Сопоставить</button>')
+                items.append(f'<tr><td>{esc(candidate["article"])}</td><td>{esc(candidate["name"])}</td><td>{action}</td></tr>')
+            match_page = (f'<section><h2>Сопоставление с 1С · {esc(match_product["name"])}</h2>'
+                f'<p>ID ShopManager: {esc(match_product["watch_item"] or "не указан")}. Выберите соответствующий товар из последнего отчёта 1С.</p>'
+                f'<form method="get" class="search"><input type="hidden" name="match_item" value="{match_product["id"]}">'
+                f'<label>Поиск по ID 1С или названию<input name="match_q" value="{esc(match_term)}" maxlength="120"></label>'
+                '<button>Найти</button></form><div class="table"><table><thead><tr><th>ID 1С</th><th>Название из 1С</th><th>Действие</th></tr></thead>'
+                f'<tbody>{"".join(items)}</tbody></table></div>'
+                f'{"<p>Показаны первые 40 результатов. Уточните поиск.</p>" if len(match_rows) > 40 else ""}'
+                f'{"<p>Совпадений нет. Проверьте поиск или дождитесь полного отчёта 1С.</p>" if not items else ""}</section>')
     if managing_inventory:
         preferred_category = query.get('category_pref', ['appliances'])[0]
         if preferred_category not in {'appliances', 'parts'}:
@@ -2233,6 +2273,8 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         content = inventory_page
     elif managing_settings:
         content = settings_page
+    elif matching:
+        content = match_page
     elif stock_category:
         selected_product = next((p for p in stock_snapshot['products'] if str(p['id']) == stock_product), None)
         content = ((inventory_views.detail(selected_product, stock_category, render_form)
@@ -2446,6 +2488,27 @@ class Handler(BaseHTTPRequestHandler):
                     LOCK.release()
                 self.render({"stocks": ["1"]})
                 return
+            if action == 'match_bind':
+                product = data.get('product_id', '')
+                article = data.get('article', '').strip()
+                if not product.isascii() or not product.isdigit() or len(product) > 10 or not article:
+                    raise FormError('Выберите товар из отчёта 1С.')
+                try:
+                    with database() as db:
+                        db.execute('BEGIN IMMEDIATE')
+                        valid = db.execute('''SELECT 1 FROM inventory_products p
+                            LEFT JOIN inventory_archived ar ON ar.product_id=p.id
+                            WHERE p.id=? AND p.category='appliances' AND ar.product_id IS NULL''', (int(product),)).fetchone()
+                        candidate = db.execute('''SELECT 1 FROM stock_articles s
+                            LEFT JOIN inventory_ignored i ON i.article=s.article
+                            WHERE s.article=? AND i.article IS NULL''', (article,)).fetchone()
+                        if not valid or not candidate:
+                            raise inventory.InventoryError('Товар или позиция 1С больше недоступны. Обновите страницу.')
+                        inventory.bind_article(db, article, int(product))
+                except inventory.InventoryError as exc:
+                    raise FormError(str(exc)) from None
+                self.render({'stock_view': ['appliances'], 'stock_item': [product]})
+                return
             if action in {'inventory_archive_products', 'inventory_restore_products'}:
                 category = data.get('category', '')
                 selected = [value for key, value in pairs if key == 'product_id']
@@ -2553,6 +2616,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.render({})
         except FormError as exc:
             query = {}
+            if data.get('action') == 'match_bind':
+                query['match_item'] = [data.get('product_id', '')]
+                query['match_q'] = [data.get('match_q', '')]
             if data.get("action") == "market_shop":
                 query["shops"] = ["1"]
             if data.get("action") in {"stock_region_save", "stock_location_save", "stock_location_alias"}:

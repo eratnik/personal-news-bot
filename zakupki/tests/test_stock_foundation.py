@@ -755,9 +755,43 @@ class StockFoundationTests(unittest.TestCase):
         self.assertNotIn('Конкуренты · источник не настроен · BYN', home)
         self.assertNotIn('href="?add=1">Добавить товар</a>', home)
         card = monitor.page({'item': ['sku']}, editor=True)
-        self.assertIn('?manage_inventory=1&amp;inventory_filter=unmatched', card)
+        self.assertIn('?match_item=', card)
         inventory_page = monitor.page({'manage_inventory': ['1']}, editor=True)
         self.assertIn('Добавить товар из ShopManager или импортировать избранное', inventory_page)
+
+    def test_direct_matching_search_and_conflicting_binding(self):
+        monitor.Handler.change(object(), {'item': 'sku', 'name': 'Модель ABC123'}, 'add')
+        monitor.Handler.change(object(), {'item': 'sku2', 'name': 'Вторая модель'}, 'add')
+        with monitor.database() as db:
+            target = db.execute("SELECT id FROM inventory_products WHERE watch_item='sku'").fetchone()[0]
+            other = db.execute("SELECT id FROM inventory_products WHERE watch_item='sku2'").fetchone()[0]
+            db.execute("INSERT INTO stock_articles VALUES('FREE1','Холодильник ABC123',1,0,0)")
+            db.execute("INSERT INTO stock_articles VALUES('TAKEN1','Холодильник Занят',1,0,0)")
+            inventory.bind_article(db, 'TAKEN1', other)
+            db.execute("INSERT OR REPLACE INTO state VALUES ('stock_checked',?)", (int(time.time()),))
+        home = monitor.page({}, editor=True)
+        self.assertIn(f'?match_item={target}', home)
+        page = monitor.page({'match_item': [str(target)], 'match_q': ['ХОЛОДИЛЬНИК']}, editor=True)
+        self.assertIn('FREE1', page)
+        self.assertIn('Уже связан: Вторая модель', page)
+        with ThreadingHTTPServer(('127.0.0.1', 0), monitor.Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base = f'http://127.0.0.1:{server.server_port}/'
+                fields = {'token': monitor.TOKEN, 'action': 'match_bind', 'product_id': str(target), 'article': 'TAKEN1'}
+                with self.assertRaises(urllib.error.HTTPError) as failed:
+                    urllib.request.urlopen(base, data=urllib.parse.urlencode(fields).encode(), timeout=5)
+                self.assertEqual(failed.exception.code, 400)
+                fields['article'] = 'FREE1'
+                with urllib.request.urlopen(base, data=urllib.parse.urlencode(fields).encode(), timeout=5) as response:
+                    self.assertEqual(response.status, 200)
+                with monitor.database() as db:
+                    self.assertEqual(db.execute("SELECT product_id FROM inventory_links WHERE article='FREE1'").fetchone()[0], target)
+                    self.assertEqual(db.execute("SELECT product_id FROM inventory_links WHERE article='TAKEN1'").fetchone()[0], other)
+            finally:
+                server.shutdown()
+                thread.join()
 
     def test_rename_location_keeps_original_1c_alias(self):
         original = next(iter(LOCATIONS))

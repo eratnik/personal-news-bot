@@ -67,8 +67,8 @@ def staff_workspace(request, section='sources'):
             context['publication'] = publication
             if publication:
                 context['sale_vat_percent'] = publication.sale_vat * 100
-                context['publication_stale'] = bool(publication.status == 'published' and publication.published_at and
-                    publication.published_at < timezone.now() - timedelta(hours=selected.maximum_age_hours))
+                context['publication_stale'] = bool(publication.status == 'published' and (not publication.published_at or
+                    publication.published_at < timezone.now() - timedelta(hours=selected.maximum_age_hours)))
                 if request.user.has_perm('inventory.view_publicationline'):
                     lines = publication.lines.order_by('sku', 'pk')
                     if request.user.has_perm('inventory.view_source'):

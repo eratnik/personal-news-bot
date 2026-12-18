@@ -45,6 +45,8 @@ class WorkspaceTests(TestCase):
         self.assertContains(response, 'клиентам не виден')
         self.assertContains(response, f'опубликованный выпуск №{published.pk}')
         self.assertContains(response, 'Поставщик А')
+        self.assertContains(response, 'Правило расчёта')
+        self.assertContains(response, 'Профиль')
         selected = self.client.get(url, {'profile': profile.pk, 'release': published.pk, 'q': '001'})
         self.assertContains(selected, 'Опубликованный прайс')
         self.assertContains(selected, 'Скачать XLSX')

@@ -7,9 +7,11 @@ import threading
 import unittest
 import urllib.parse
 import urllib.request
+import urllib.error
 from http.server import ThreadingHTTPServer
 from unittest.mock import patch
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from zipfile import ZipFile
 from xml.sax.saxutils import escape
@@ -18,6 +20,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import monitor
 import inventory
 import stock_norms
+import stock_delivery
+import stock_export
+from openpyxl import load_workbook
 from stock_import import LOCATIONS, aggregate
 
 
@@ -45,6 +50,262 @@ class StockFoundationTests(unittest.TestCase):
     def tearDown(self):
         monitor.DATA = self.old_data
         self.tmp.cleanup()
+
+    def test_schedule_minsk_and_persistent_delivery_retries(self):
+        before = int(datetime(2026, 12, 21, 5, 59, tzinfo=timezone.utc).timestamp())
+        due = before + 60  # Monday 09:00 in Minsk.
+        with monitor.database() as db:
+            stock_delivery.save_settings(db, 'parts', True, [0], '09:00', '-123', 45, before)
+            setting = dict(db.execute("SELECT * FROM stock_report_settings WHERE category='parts'").fetchone())
+            self.assertIsNone(stock_delivery.next_due(setting, before))
+            self.assertEqual(stock_delivery.next_due(setting, due), due)
+            stock_delivery.queue(db, setting, due, 'test', b'xlsx', due)
+            stock_delivery.queue(db, setting, due, 'test', b'xlsx', due)
+            self.assertEqual(db.execute('SELECT count(*) FROM stock_report_outbox').fetchone()[0], 1)
+        calls = []
+        def rejected(*args):
+            calls.append(args)
+            raise stock_delivery.DefiniteDeliveryError('rejected')
+        stock_delivery.attempt(monitor.database, rejected, 'token', due)
+        self.assertFalse(stock_delivery.attempt(monitor.database, rejected, 'token', due + 299))
+        stock_delivery.attempt(monitor.database, lambda *args: calls.append(args), 'token', due + 300)
+        with monitor.database() as db:
+            job = db.execute('SELECT * FROM stock_report_outbox').fetchone()
+            self.assertEqual((job['status'], job['attempts']), ('sent', 2))
+        self.assertEqual(len(calls), 2)
+
+    def test_uncertain_delivery_requires_review_and_restart_preserves_it(self):
+        with monitor.database() as db:
+            setting = dict(db.execute("SELECT * FROM stock_report_settings WHERE category='parts'").fetchone())
+            stock_delivery.queue(db, setting, 100, 'test', None, 100)
+        def timeout(*args):
+            raise TimeoutError()
+        stock_delivery.attempt(monitor.database, timeout, 'token', 100)
+        self.assertFalse(stock_delivery.attempt(monitor.database, timeout, 'token', 1000))
+        with monitor.database() as db:
+            self.assertEqual(db.execute('SELECT status FROM stock_report_outbox').fetchone()[0], 'uncertain')
+            db.execute("UPDATE stock_report_outbox SET status='sending'")
+        monitor.initialize()
+        with monitor.database() as db:
+            self.assertEqual(db.execute('SELECT status FROM stock_report_outbox').fetchone()[0], 'uncertain')
+
+    def test_concurrent_workers_cannot_send_same_report_twice(self):
+        with monitor.database() as db:
+            setting = dict(db.execute("SELECT * FROM stock_report_settings WHERE category='parts'").fetchone())
+            stock_delivery.queue(db, setting, 100, 'test', None, 100)
+        started = threading.Event()
+        release = threading.Event()
+        calls = []
+        errors = []
+        def send(*args):
+            calls.append(args)
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError('test worker did not resume')
+        def worker():
+            try:
+                stock_delivery.attempt(monitor.database, send, 'test', 100)
+            except Exception as exc:
+                errors.append(exc)
+        first = threading.Thread(target=worker)
+        first.start()
+        try:
+            self.assertTrue(started.wait(5))
+            self.assertFalse(stock_delivery.attempt(monitor.database, send, 'test', 100))
+        finally:
+            release.set()
+            first.join(5)
+        self.assertFalse(first.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(len(calls), 1)
+        with monitor.database() as db:
+            self.assertEqual(db.execute('SELECT status FROM stock_report_outbox').fetchone()[0], 'sent')
+
+    def test_excel_uses_snapshot_and_groups_locations(self):
+        rows = []
+        for i, name in enumerate(LOCATIONS):
+            rows.extend([{'A': name}, {'A': 'ABC123', 'D': 'Товар', 'R': '5' if i == 2 else '0'}])
+        with monitor.database() as db:
+            product_id = inventory.add_product(db, '=unsafe', 'parts', article='ABC123')
+        monitor.import_stock(workbook(rows))
+        with monitor.database() as db:
+            region = db.execute("SELECT id FROM stock_regions WHERE name='Минск'").fetchone()[0]
+            store = db.execute("SELECT id FROM stock_locations WHERE region_id=? AND kind='store' ORDER BY id", (region,)).fetchone()[0]
+            stock_norms.save_region(db, product_id, region, 'locations', '', {store: '3'})
+            snapshot = stock_norms.stock_snapshot(db, 'parts')
+        sheet = load_workbook(io.BytesIO(stock_export.workbook(snapshot, 'parts'))).active
+        self.assertEqual(sheet.freeze_panes, 'C3')
+        self.assertTrue(sheet.auto_filter.ref.startswith('A2:'))
+        self.assertEqual(sheet['A3'].value, '=unsafe')
+        self.assertEqual(sheet['A3'].data_type, 's')
+        self.assertEqual(sheet['E3'].value, 3)
+        self.assertEqual(sheet['F3'].value, 0)
+        self.assertTrue(any(d.hidden and d.outlineLevel for d in sheet.column_dimensions.values()))
+
+    def test_unlinked_parts_do_not_claim_zero_and_report_explains_it(self):
+        rows = []
+        for name in LOCATIONS:
+            rows.extend([{'A': name}, {'A': 'ABC123', 'D': 'Товар', 'R': '1'}])
+        monitor.import_stock(workbook(rows))
+        with monitor.database() as db:
+            product_id = inventory.add_product(db, 'Без связи', 'parts')
+            region = db.execute('SELECT id FROM stock_regions ORDER BY id').fetchone()[0]
+            stock_norms.save_region(db, product_id, region, 'region', '3', {})
+            product = stock_norms.stock_snapshot(db, 'parts')['products'][0]
+            self.assertIsNone(product['stock'])
+            self.assertEqual(product['recommendation']['status'], 'Нет актуальных остатков')
+            message, report = monitor.stock_report_payload(db, 'parts')
+            self.assertIn('расчёт не выполнен', message)
+            self.assertIsNone(report)
+
+    def test_deficit_in_store_is_visible_when_total_stock_exceeds_norm(self):
+        names = list(LOCATIONS)
+        rows = []
+        for i, name in enumerate(names):
+            rows.extend([{'A': name}, {'A': 'ABC123', 'D': 'Товар', 'R': '10' if i == 1 else '0'}])
+        monitor.import_stock(workbook(rows))
+        with monitor.database() as db:
+            product_id = inventory.add_product(db, 'Товар', 'parts', article='ABC123')
+            region = db.execute("SELECT id FROM stock_regions WHERE name='Минск'").fetchone()[0]
+            store = db.execute('SELECT id FROM stock_locations WHERE name=?', (names[0],)).fetchone()[0]
+            stock_norms.save_region(db, product_id, region, 'locations', '', {store: '3'})
+            product = stock_norms.stock_snapshot(db, 'parts')['products'][0]
+        self.assertEqual((product['stock'], product['norm'], product['deviation']), (10, 3, 7))
+        self.assertEqual(product['recommendation']['status'], 'Требуется закупка')
+        self.assertEqual(product['recommendation']['uncovered'], 3)
+        page = monitor.page({'stock_view': ['parts'], 'stock_status': ['deficit']})
+        self.assertIn('Товар', page)
+        self.assertIn('Требуется закупка', page)
+
+    def test_old_location_schema_migration_keeps_rows_and_marks_custom_type_unknown(self):
+        with monitor.database() as db:
+            db.execute("INSERT INTO stock_locations(name,region_id,kind) VALUES('Пользовательское место',1,'unknown')")
+            db.execute("INSERT INTO stock_location_values VALUES('ABC',1,12)")
+            db.execute('ALTER TABLE stock_locations DROP COLUMN kind')
+        monitor.initialize()
+        with monitor.database() as db:
+            self.assertEqual(db.execute("SELECT quantity FROM stock_location_values WHERE article='ABC'").fetchone()[0], 12)
+            self.assertEqual(db.execute("SELECT kind FROM stock_locations WHERE name='Пользовательское место'").fetchone()[0], 'unknown')
+            types = {r['name']: r['kind'] for r in db.execute('SELECT name,kind FROM stock_locations')}
+            self.assertEqual(types[next(name for name in LOCATIONS if name.startswith('Маг '))], 'store')
+            self.assertEqual(types[next(name for name in LOCATIONS if name.startswith('Склад '))], 'warehouse')
+
+    def test_repeat_initialization_preserves_synthetic_links_history_settings_and_alert_state(self):
+        monitor.Handler.change(object(), {'item': 'sku', 'name': 'Модель ABC123'}, 'add')
+        with monitor.database() as db:
+            product_id = db.execute("SELECT id FROM inventory_products WHERE watch_item='sku'").fetchone()[0]
+            inventory.bind_article(db, 'ABC123', product_id)
+            region = db.execute('SELECT id FROM stock_regions ORDER BY id').fetchone()[0]
+            stock_norms.save_region(db, product_id, region, 'region', '7', {})
+            db.execute("INSERT INTO snapshots(id,digest,captured,generated) VALUES(1,'fixture',1,'')")
+            db.execute("INSERT INTO offers(snapshot,item,source,cost,stock) VALUES(1,'sku','fixture',5000,2)")
+            db.execute("INSERT INTO settings VALUES('synthetic_password','not-a-real-secret')")
+            db.execute("INSERT INTO goal_alerts VALUES('-1','sku','buy',5000)")
+            db.execute("INSERT INTO stock_goal_alerts VALUES('-1','sku','buy',5000)")
+            db.execute("INSERT INTO stock_deficit_alerts VALUES('-1',?)", (product_id,))
+            tables = ('inventory_links', 'inventory_watch_history', 'inventory_region_norms', 'offers',
+                      'settings', 'goal_alerts', 'stock_goal_alerts', 'stock_deficit_alerts')
+            before = {name: [tuple(r) for r in db.execute('SELECT * FROM ' + name)] for name in tables}
+        monitor.initialize()
+        with monitor.database() as db:
+            after = {name: [tuple(r) for r in db.execute('SELECT * FROM ' + name)] for name in tables}
+        for name in tables:
+            self.assertTrue(set(before[name]).issubset(after[name]), name)
+        monitor.initialize()
+        with monitor.database() as db:
+            repeated = {name: [tuple(r) for r in db.execute('SELECT * FROM ' + name)] for name in tables}
+        self.assertEqual(after, repeated)
+
+    def test_supplier_prices_distinguish_confirmed_and_unknown_stock(self):
+        now = int(time.time())
+        monitor.Handler.change(object(), {'item': 'sku', 'name': 'Модель ABC123'}, 'add')
+        with monitor.database() as db:
+            db.execute("UPDATE watch SET target=6000,target_type='buy' WHERE item='sku'")
+            db.executemany('INSERT INTO sources(id,name,role) VALUES(?,?,?)', [
+                ('a', 'Доступный', 'supplier'), ('b', 'Без наличия', 'supplier'), ('c', 'Не подтверждено', 'supplier')])
+            db.execute("INSERT INTO snapshots(id,digest,captured,generated) VALUES(1,'d',?,'')", (now - 100000,))
+            db.executemany('INSERT INTO offers(snapshot,item,source,retail,cost,stock) VALUES(1,?,?,?,?,?)', [
+                ('sku', 'a', 10000, 5000, 3), ('sku', 'b', 10000, 1000, 0), ('sku', 'c', 10000, 2000, None)])
+            db.execute("INSERT OR REPLACE INTO state VALUES('checked',?)", (now,))
+            snapshot = stock_norms.stock_snapshot(db, 'appliances')
+            monitor.enrich_stock_prices(db, snapshot, now=now)
+            price = snapshot['products'][0]['price']
+            self.assertEqual(price['confirmed_price'], '50.00')
+            self.assertIn('Доступный: 3', price['confirmed_supplier'])
+            self.assertEqual(price['unconfirmed_price'], '20.00')
+            self.assertIn('Цель достигнута', price['status'])
+            monitor.enrich_stock_prices(db, snapshot, now=now + 13 * 3600)
+            self.assertEqual(snapshot['products'][0]['price']['status'], 'Нет актуальных цен')
+
+    def test_schedule_form_and_excel_download_over_http(self):
+        with monitor.database() as db:
+            inventory.add_product(db, 'Деталь', 'parts', article='ABC123')
+        with ThreadingHTTPServer(('127.0.0.1', 0), monitor.Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base = f'http://127.0.0.1:{server.server_port}/'
+                with urllib.request.urlopen(base + '?stock_export=parts', timeout=5) as response:
+                    self.assertEqual(response.headers.get_content_type(), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+                    sheet = load_workbook(io.BytesIO(response.read())).active
+                    self.assertEqual(sheet['A3'].value, 'Деталь')
+                payload = urllib.parse.urlencode([('token', monitor.TOKEN), ('action', 'stock_report_settings'),
+                    ('category', 'parts'), ('enabled', '1'), ('day', '0'), ('day', '2'), ('time', '09:15'),
+                    ('chat', '-123'), ('topic', '12')]).encode()
+                with urllib.request.urlopen(base, data=payload, timeout=5) as response:
+                    self.assertIn('Рассылка рекомендаций', response.read().decode())
+            finally:
+                server.shutdown()
+                thread.join()
+        with monitor.database() as db:
+            saved = db.execute("SELECT * FROM stock_report_settings WHERE category='parts'").fetchone()
+            self.assertEqual((saved['enabled'], saved['days'], saved['at_time'], saved['chat'], saved['topic']),
+                             (1, '[0, 2]', '09:15', '-123', 12))
+
+    def test_scheduled_report_sends_normal_message_without_file_and_reports_stale_import(self):
+        rows = []
+        for name in LOCATIONS:
+            rows.extend([{'A': name}, {'A': 'ABC123', 'D': 'Товар', 'R': '1'}])
+        monitor.import_stock(workbook(rows))
+        before = int(datetime(2026, 12, 21, 5, 59, tzinfo=timezone.utc).timestamp())
+        with monitor.database() as db:
+            product = inventory.add_product(db, 'Товар', 'parts', article='ABC123')
+            region = db.execute("SELECT id FROM stock_regions WHERE name='Минск'").fetchone()[0]
+            stock_norms.save_region(db, product, region, 'region', '3', {})
+            stock_delivery.save_settings(db, 'parts', True, [0], '09:00', '-123', None, before)
+        with patch.dict(monitor.OPTIONS, {'goal_telegram_token': 'test'}, clear=True), \
+             patch.object(monitor, 'send_stock_report') as send:
+            monitor.process_stock_reports(before + 60)
+            self.assertIn('Запасы в норме', send.call_args.args[3])
+            self.assertIsNone(send.call_args.args[4])
+            monitor.process_stock_reports(before + 61)
+            self.assertEqual(send.call_count, 1)
+        with monitor.database() as db:
+            db.execute("UPDATE state SET value=? WHERE key='stock_checked'", (int(time.time()) - 73 * 3600,))
+            message, report = monitor.stock_report_payload(db, 'parts')
+            self.assertIn('Последний импорт:', message)
+            self.assertIn('нет актуального', message)
+            self.assertIsNone(report)
+
+    def test_telegram_document_contains_topic_and_safe_failure_classification(self):
+        class Response:
+            def __enter__(self):
+                return io.BytesIO(b'{"ok": true}')
+            def __exit__(self, *args):
+                pass
+        with patch.object(monitor.urllib.request, 'urlopen', return_value=Response()) as urlopen:
+            monitor.send_stock_report('test-token', '-123', 45, 'Отчёт', b'fake-xlsx', 'parts')
+            request = urlopen.call_args.args[0]
+            self.assertTrue(request.full_url.endswith('/sendDocument'))
+            self.assertIn(b'name="message_thread_id"\r\n\r\n45', request.data)
+            self.assertIn(b'fake-xlsx', request.data)
+        error = urllib.error.HTTPError('https://example.test', 400, 'bad', {}, io.BytesIO())
+        with patch.object(monitor.urllib.request, 'urlopen', side_effect=error):
+            with self.assertRaises(stock_delivery.DefiniteDeliveryError):
+                monitor.send_stock_report('test-token', '-123', None, 'Отчёт', None, 'parts')
+        with patch.object(monitor.urllib.request, 'urlopen', side_effect=TimeoutError()):
+            with self.assertRaises(TimeoutError):
+                monitor.send_stock_report('test-token', '-123', None, 'Отчёт', b'xlsx', 'parts')
 
     def test_grouping_keeps_individual_locations(self):
         locations = {'Магазин': 'Минск', 'Склад': 'Минск'}
@@ -250,8 +511,8 @@ class StockFoundationTests(unittest.TestCase):
         with monitor.database() as db:
             value = monitor.results(db)[0]
             self.assertEqual(value['stock_total'], 9)
-            self.assertIsNone(value['stock_norm_total'])
-            self.assertIsNone(value['stock_deviation'])
+            self.assertEqual(value['stock_norm_total'], 3)
+            self.assertEqual(value['stock_deviation'], 6)
             self.assertEqual(monitor.state(db, 'stock_locations_stale'), 0)
 
     def test_locations_ui_and_alias_collision_do_not_mutate_configuration(self):
@@ -440,9 +701,71 @@ class StockFoundationTests(unittest.TestCase):
             for region in db.execute('SELECT id FROM stock_regions').fetchall():
                 stock_norms.save_region(db, part, region['id'], 'region', '0', {})
             missing = stock_norms.stock_snapshot(db, 'parts')['products'][0]
-            self.assertEqual((missing['norm'], missing['deviation']), (0, 0))
+            self.assertEqual((missing['norm'], missing['deviation']), (None, None))
             inventory.set_ignored(db, ['ABC123'])
             self.assertEqual(stock_norms.stock_snapshot(db, 'appliances')['products'], [])
+
+    def test_all_regions_save_atomically_and_preserve_both_modes(self):
+        with monitor.database() as db:
+            product = inventory.add_product(db, 'Товар', 'parts', article='ABC123')
+            regions = [r['id'] for r in db.execute('SELECT id FROM stock_regions WHERE active=1')]
+            places = {region: [r['id'] for r in db.execute(
+                'SELECT id FROM stock_locations WHERE region_id=? AND active=1', (region,))] for region in regions}
+            settings = {region: {'mode': 'locations', 'value': '7',
+                                 'locations': {place: '2' for place in places[region]}} for region in regions}
+            stock_norms.save_all_regions(db, product, settings)
+            settings[regions[0]]['mode'] = 'region'
+            settings[regions[-1]]['value'] = '-1'
+            with self.assertRaises(ValueError):
+                stock_norms.save_all_regions(db, product, settings)
+            self.assertTrue(all(r['mode'] == 'locations' for r in db.execute(
+                'SELECT mode FROM inventory_region_norms WHERE product_id=?', (product,))))
+            settings[regions[-1]]['value'] = '7'
+            stock_norms.save_all_regions(db, product, settings)
+            self.assertEqual(db.execute('SELECT value FROM inventory_location_norms WHERE product_id=? AND location_id=?',
+                                        (product, places[regions[0]][0])).fetchone()[0], 2)
+            self.assertEqual(db.execute('SELECT value FROM inventory_region_norms WHERE product_id=? AND region_id=?',
+                                        (product, regions[0])).fetchone()[0], 7)
+
+    def test_partial_location_norms_are_summed_and_zero_is_not_controlled(self):
+        with monitor.database() as db:
+            product = inventory.add_product(db, 'Деталь', 'parts', article='ABC123')
+            region = db.execute('SELECT id FROM stock_regions ORDER BY id').fetchone()[0]
+            places = [r['id'] for r in db.execute('SELECT id FROM stock_locations WHERE region_id=? ORDER BY id', (region,))]
+            stock_norms.save_region(db, product, region, 'locations', '', {places[0]: '4', places[1]: '0'})
+            snap = stock_norms.stock_snapshot(db, 'parts')['products'][0]
+            group = next(r for r in snap['regions'] if r['id'] == region)
+            self.assertEqual(group['norm'], 4)
+            self.assertEqual(snap['norm'], 4)
+            self.assertEqual(group['places'][0]['norm'], 4)
+            self.assertIsNone(group['places'][1]['norm'])
+
+    def test_all_regions_form_is_single_and_saves_over_http(self):
+        with monitor.database() as db:
+            product = inventory.add_product(db, 'Деталь', 'parts', article='ABC123')
+            regions = [r['id'] for r in db.execute('SELECT id FROM stock_regions WHERE active=1')]
+        html = monitor.page({'stock_view': ['parts'], 'stock_item': [str(product)]}, csrf_token='test')
+        self.assertIn('inventory_norm_save_all', html)
+        self.assertEqual(html.count('Сохранить все регионы'), 1)
+        with ThreadingHTTPServer(('127.0.0.1', 0), monitor.Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                fields = {'token': monitor.TOKEN, 'action': 'inventory_norm_save_all',
+                          'product_id': str(product), 'category': 'parts'}
+                for region in regions:
+                    fields[f'mode_{region}'] = 'region'
+                    fields[f'region_value_{region}'] = str(region + 1)
+                payload = urllib.parse.urlencode(fields).encode()
+                with urllib.request.urlopen(f'http://127.0.0.1:{server.server_port}/', data=payload, timeout=5) as response:
+                    self.assertEqual(response.status, 200)
+            finally:
+                server.shutdown()
+                thread.join()
+        with monitor.database() as db:
+            values = {r['region_id']: r['value'] for r in db.execute(
+                'SELECT region_id,value FROM inventory_region_norms WHERE product_id=?', (product,))}
+            self.assertEqual(values, {r: r + 1 for r in regions})
 
     def test_watched_item_without_article_does_not_claim_zero_stock(self):
         rows = []
@@ -607,6 +930,21 @@ class StockFoundationTests(unittest.TestCase):
             self.assertTrue(expired['expired'])
             self.assertIsNone(expired['products'][0]['stock'])
             self.assertIsNone(expired['products'][0]['deviation'])
+
+    def test_old_detailed_import_is_not_presented_as_current(self):
+        rows = []
+        for name in LOCATIONS:
+            rows.extend([{'A': name}, {'A': 'ABC123', 'D': 'Прибор', 'R': '1'}])
+        with monitor.database() as db:
+            inventory.add_product(db, 'Прибор', 'parts', article='ABC123')
+        monitor.import_stock(workbook(rows))
+        with monitor.database() as db:
+            checked = monitor.state(db, 'stock_checked')
+            db.execute("UPDATE state SET value=? WHERE key='stock_locations_checked'", (checked - 73 * 3600,))
+            snapshot = stock_norms.stock_snapshot(db, 'parts', now=checked)
+            self.assertFalse(snapshot['detailed'])
+            self.assertTrue(snapshot['location_expired'])
+            self.assertTrue(all(place['stock'] is None for region in snapshot['products'][0]['regions'] for place in region['places']))
 
     def test_goal_alert_requires_fresh_stock_and_full_norm(self):
         rows = []
@@ -861,7 +1199,7 @@ class StockFoundationTests(unittest.TestCase):
         for name in LOCATIONS:
             rows.extend([{'A': name}, {'A': 'ABC123', 'D': 'Прибор', 'R': '1'}])
         with monitor.database() as db:
-            product = inventory.add_product(db, 'Деталь', 'parts')
+            product = inventory.add_product(db, 'Деталь', 'parts', article='ABSENT')
             for region in db.execute('SELECT id FROM stock_regions').fetchall():
                 stock_norms.save_region(db, product, region['id'], 'region', '1', {})
         monitor.import_stock(workbook(rows))

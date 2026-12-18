@@ -35,6 +35,8 @@ import inventory
 import stock_norms as inventory_norms
 import inventory_views
 import registry_match
+import stock_export
+import stock_delivery
 
 LIMIT = 32 * 1024 * 1024
 DATA = Path(os.getenv("DATA_DIR", "/data"))
@@ -46,7 +48,7 @@ EDITOR_SESSION_SECONDS = 7 * 86400
 EDITOR_ACTIONS = frozenset({"add", "watch", "remove", "model_bind", "model_clear", "model_missing",
                             "stock_bind", "stock_unbind", "stock_norms", "inventory_add", "inventory_bind",
                             "inventory_ignore", "inventory_restore", "inventory_unbind", "inventory_update",
-                            "inventory_norm_save", "inventory_archive_products", "inventory_restore_products", "match_bind", "check_stock_mail", "stock_region_save",
+                            "inventory_norm_save", "inventory_norm_save_all", "inventory_archive_products", "inventory_restore_products", "match_bind", "check_stock_mail", "stock_region_save",
                             "stock_location_save", "stock_location_alias"})
 IMPORT_LIMIT = 5 * 1024 * 1024
 XLSX_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
@@ -172,12 +174,19 @@ def initialize():
         """)
         if not any(row["name"] == "target_type" for row in db.execute("PRAGMA table_info(watch)")):
             db.execute("ALTER TABLE watch ADD COLUMN target_type TEXT NOT NULL DEFAULT 'buy'")
+        if not any(row["name"] == "kind" for row in db.execute("PRAGMA table_info(stock_locations)")):
+            db.execute("ALTER TABLE stock_locations ADD COLUMN kind TEXT NOT NULL DEFAULT 'unknown' CHECK(kind IN ('unknown','store','warehouse'))")
+            # Only the original, known locations can be classified automatically.
+            for name in LOCATIONS:
+                kind = 'store' if name.startswith('Маг ') else 'warehouse'
+                db.execute("UPDATE stock_locations SET kind=? WHERE name=?", (kind, name))
         if not state(db, "stock_locations_seeded"):
             for name in ("Минск", "Гомель", "Могилёв"):
                 db.execute("INSERT OR IGNORE INTO stock_regions(name) VALUES (?)", (name,))
             for name, region in LOCATIONS.items():
-                db.execute("INSERT OR IGNORE INTO stock_locations(name,region_id) "
-                           "SELECT ?,id FROM stock_regions WHERE name=?", (name, region))
+                kind = 'store' if name.startswith('Маг ') else 'warehouse'
+                db.execute("INSERT OR IGNORE INTO stock_locations(name,region_id,kind) "
+                           "SELECT ?,id,? FROM stock_regions WHERE name=?", (name, kind, region))
             db.execute("INSERT OR REPLACE INTO state VALUES ('stock_locations_seeded',1)")
         db.execute("INSERT OR IGNORE INTO stock_location_aliases(source_name,location_id) "
                    "SELECT name,id FROM stock_locations")
@@ -186,6 +195,8 @@ def initialize():
                        "SELECT id,? FROM stock_regions WHERE name=?", (code, name))
         inventory.initialize(db)
         inventory_norms.initialize(db)
+        stock_delivery.initialize(db, time.time())
+        stock_delivery.recover_interrupted(db, time.time())
 
 
 def money(value):
@@ -576,6 +587,46 @@ def amount(value):
     return "—" if value is None else f"{Decimal(value) / 100:.2f}"
 
 
+def enrich_stock_prices(db, snapshot, watched=None, now=None):
+    """Attach current supplier offers and target status without counting uncertain stock."""
+    now = time.time() if now is None else now
+    latest = db.execute('SELECT id,captured FROM snapshots ORDER BY id DESC LIMIT 1').fetchone()
+    checked = state(db, 'checked')
+    fresh = bool(latest and checked and 0 <= now - checked <= 2 * int(OPTIONS.get('poll_hours', 6)) * 3600)
+    offers = {}
+    if fresh:
+        for row in db.execute('''SELECT o.item,o.cost,o.stock,s.name FROM offers o JOIN sources s ON s.id=o.source
+            WHERE o.snapshot=? AND s.role IN ('supplier','unassigned') AND s.name NOT LIKE 'Парсер%'
+              AND s.name NOT LIKE 'парсер%' AND o.cost IS NOT NULL AND o.cost>0
+            ORDER BY o.cost,s.name,s.id''', (latest['id'],)):
+            offers.setdefault(row['item'], []).append(row)
+    watched = {r['item']: r for r in (watched if watched is not None else results(db))}
+    for product in snapshot['products']:
+        row = watched.get(product['watch_item'])
+        price = {'status': 'Нет связи с мониторингом' if not row else 'Нет актуальных цен' if not fresh else ''}
+        if row and fresh:
+            items = offers.get(product['watch_item'], [])
+            confirmed = next((x for x in items if x['stock'] is not None and x['stock'] > 0), None)
+            unknown = next((x for x in items if x['stock'] is None), None)
+            if confirmed:
+                price['confirmed_price'] = amount(confirmed['cost'])
+                price['confirmed_price_num'] = confirmed['cost'] / 100
+                price['confirmed_supplier'] = '; '.join(f'{x["name"]}: {x["stock"]} шт.' for x in items
+                    if x['stock'] is not None and x['stock'] > 0 and x['cost'] == confirmed['cost'])
+            if unknown:
+                price['unconfirmed_price'] = amount(unknown['cost'])
+                price['unconfirmed_price_num'] = unknown['cost'] / 100
+                price['unconfirmed_supplier'] = '; '.join(x['name'] for x in items
+                    if x['stock'] is None and x['cost'] == unknown['cost'])
+            price['target'] = target_label(row)
+            target_decision, rank = decision(row)
+            price['status'] = ('Цель не задана' if row['target'] is None else
+                               'Нет цены с подтверждённым наличием' if not confirmed else
+                               'Нет актуальной цены конкурента' if row['target_type'] != 'buy' and row['market'] is None else
+                               target_decision if rank in (1, 2) else 'Цель не достигнута')
+        product['price'] = price
+
+
 def target_label(row):
     if row["target"] is None:
         return "—"
@@ -928,6 +979,9 @@ def send_stock_alerts():
             deviation = product['deviation']
             key = (dest_key, product['id'])
             if deviation is None:
+                if product['norm'] is None and product['stock'] is not None and key in sent:
+                    with database() as db:
+                        db.execute('DELETE FROM stock_deficit_alerts WHERE destination=? AND product_id=?', key)
                 continue
             if deviation >= 0:
                 if key in sent:
@@ -1009,6 +1063,89 @@ def send_due():
         db.execute("REPLACE INTO state VALUES('digest',?)", (now,))
 
 
+def stock_report_payload(db, category):
+    snapshot = inventory_norms.stock_snapshot(db, category, int(OPTIONS.get('stock_max_age_hours') or 72))
+    label = 'Бытовая техника' if category == 'appliances' else 'Запчасти'
+    stamp = (datetime.fromtimestamp(snapshot['checked'], stock_delivery.MINSK).strftime('%d.%m.%Y %H:%M')
+             if snapshot['checked'] else 'импорта ещё не было')
+    if not snapshot['detailed']:
+        return f'{label}: нет актуального детального импорта остатков. Последний импорт: {stamp} (Минск).', None
+    if category == 'appliances':
+        enrich_stock_prices(db, snapshot)
+    products = snapshot['products']
+    if not products:
+        return f'{label}: в разделе нет товаров для расчёта. Последний импорт: {stamp} (Минск).', None
+    unresolved = [p for p in products if p['recommendation']['status'] in ('Нет актуальных остатков', 'Нет расчёта')]
+    needs = [p for p in products if p['recommendation']['total_need'] > 0]
+    controlled = [p for p in products if p['recommendation']['status'] != 'Норматив не задан']
+    unconfigured = len(products) - len(controlled)
+    if not needs:
+        if unresolved:
+            return f'{label}: расчёт не выполнен для {len(unresolved)} товаров. Проверьте связи и типы мест хранения.', None
+        if not controlled:
+            return f'{label}: нормативы не заданы.', None
+        return f'{label}: Запасы в норме для контролируемых товаров.' + (f' Без норматива: {unconfigured}.' if unconfigured else ''), None
+    message = f'{label}: рекомендации по запасам. Последний импорт: {stamp} (Минск).'
+    if unresolved:
+        message += f' Не удалось рассчитать товаров: {len(unresolved)}; причины указаны в файле.'
+    return message, stock_export.workbook(snapshot, category)
+
+
+def send_stock_report(token, chat, topic, message, workbook, category):
+    if not token:
+        raise stock_delivery.DefiniteDeliveryError('Не настроен токен Telegram.')
+    if workbook is None:
+        payload = {'chat_id': chat, 'text': message}
+        if topic is not None:
+            payload['message_thread_id'] = topic
+        request = urllib.request.Request(f'https://api.telegram.org/bot{token}/sendMessage',
+            data=json.dumps(payload).encode(), headers={'Content-Type': 'application/json'})
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                if not json.load(response).get('ok'):
+                    raise stock_delivery.DefiniteDeliveryError('Telegram отклонил сообщение. Проверьте группу и тему.')
+        except urllib.error.HTTPError as exc:
+            if 400 <= exc.code < 500:
+                raise stock_delivery.DefiniteDeliveryError(f'Telegram отклонил сообщение (HTTP {exc.code}).') from None
+            raise
+        return
+    boundary = 'zakupka' + secrets.token_hex(16)
+    body = bytearray()
+    def field(name, value):
+        body.extend(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode())
+    field('chat_id', chat)
+    if topic is not None:
+        field('message_thread_id', topic)
+    field('caption', message)
+    body.extend(f'--{boundary}\r\nContent-Disposition: form-data; name="document"; filename="stock-{category}.xlsx"\r\n'
+                'Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\r\n\r\n'.encode())
+    body.extend(workbook)
+    body.extend(f'\r\n--{boundary}--\r\n'.encode())
+    request = urllib.request.Request(f'https://api.telegram.org/bot{token}/sendDocument', data=bytes(body),
+                                     headers={'Content-Type': f'multipart/form-data; boundary={boundary}'})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            if not json.load(response).get('ok'):
+                raise stock_delivery.DefiniteDeliveryError('Telegram отклонил файл. Проверьте группу и тему.')
+    except urllib.error.HTTPError as exc:
+        if 400 <= exc.code < 500:
+            raise stock_delivery.DefiniteDeliveryError(f'Telegram отклонил файл (HTTP {exc.code}).') from None
+        raise
+
+
+def process_stock_reports(now=None):
+    now = time.time() if now is None else now
+    with database() as db:
+        settings = [dict(row) for row in db.execute('SELECT * FROM stock_report_settings WHERE enabled=1')]
+        for setting in settings:
+            due = stock_delivery.next_due(setting, now)
+            if due is not None:
+                message, workbook = stock_report_payload(db, setting['category'])
+                stock_delivery.queue(db, setting, due, message, workbook, now)
+    token = OPTIONS.get('goal_telegram_token') or OPTIONS.get('telegram_token') or ''
+    stock_delivery.attempt(database, send_stock_report, token, now)
+
+
 def worker():
     global LAST_ERROR
     last_attempt = 0
@@ -1049,6 +1186,7 @@ def worker():
                         detail = str(exc) if isinstance(exc, TelegramDeliveryError) else type(exc).__name__
                         print(f"Stock alerts: {detail}", flush=True)
                         last_stock_alert_failure = time.time()
+                process_stock_reports()
                 send_due()
         except Exception as exc:
             LAST_ERROR = f"Ошибка фоновой задачи ({type(exc).__name__})"
@@ -1277,15 +1415,21 @@ def stock_structure_change(data, action):
                 ident = data.get("id", "")
                 if ident:
                     ident = number(ident)
-                    row = db.execute("SELECT name,region_id,active FROM stock_locations WHERE id=?", (ident,)).fetchone()
+                    row = db.execute("SELECT name,region_id,active,kind FROM stock_locations WHERE id=?", (ident,)).fetchone()
                     if not row:
                         raise FormError("Место хранения не найдено.")
+                    kind = data.get("kind", row["kind"])
+                    if kind not in {"unknown", "store", "warehouse"}:
+                        raise FormError("Выберите тип места хранения.")
                     changed = (row["name"], row["region_id"], row["active"]) != (name, region, int(active))
-                    db.execute("UPDATE stock_locations SET name=?,region_id=?,active=? WHERE id=?",
-                               (name, region, int(active), ident))
+                    db.execute("UPDATE stock_locations SET name=?,region_id=?,active=?,kind=? WHERE id=?",
+                               (name, region, int(active), kind, ident))
                 else:
-                    ident = db.execute("INSERT INTO stock_locations(name,region_id,active) VALUES(?,?,?)",
-                                       (name, region, int(active))).lastrowid
+                    kind = data.get("kind", "unknown")
+                    if kind not in {"unknown", "store", "warehouse"}:
+                        raise FormError("Выберите тип места хранения.")
+                    ident = db.execute("INSERT INTO stock_locations(name,region_id,active,kind) VALUES(?,?,?,?)",
+                                       (name, region, int(active), kind)).lastrowid
                     changed = True
                 alias = db.execute("SELECT location_id FROM stock_location_aliases WHERE source_name=?", (name,)).fetchone()
                 if alias and alias["location_id"] != ident:
@@ -1755,11 +1899,17 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
             WHERE b.article IS NULL AND l.article IS NULL AND i.article IS NULL
             ORDER BY a.name COLLATE NOCASE""").fetchall() if managing_stock else []
         regions = db.execute("SELECT id,name,active FROM stock_regions ORDER BY id").fetchall() if managing_locations else []
-        locations = db.execute("SELECT id,name,region_id,active FROM stock_locations ORDER BY region_id,name").fetchall() if managing_locations else []
+        locations = db.execute("SELECT id,name,region_id,active,kind FROM stock_locations ORDER BY region_id,name").fetchall() if managing_locations else []
         unknown_locations = db.execute("SELECT source_name FROM stock_unknown_locations ORDER BY source_name").fetchall() if managing_locations else []
         location_stale = state(db, "stock_locations_stale") if managing_stock or managing_locations else 0
         stock_snapshot = inventory_norms.stock_snapshot(db, stock_category, int(OPTIONS.get('stock_max_age_hours') or 72),
             archived=query.get('archived') == ['1']) if stock_category else None
+        if stock_category == 'appliances':
+            enrich_stock_prices(db, stock_snapshot, rows)
+        report_settings = [dict(r) for r in db.execute('SELECT * FROM stock_report_settings ORDER BY category')] if managing_settings and not editor else []
+        report_jobs = [dict(r) for r in db.execute('''SELECT id,category,scheduled,status,error,updated FROM stock_report_outbox
+            WHERE id IN (SELECT max(id) FROM stock_report_outbox GROUP BY category)
+               OR status IN ('failed','uncertain','pending') ORDER BY id DESC LIMIT 50''')] if managing_settings and not editor else []
         inventory_products = db.execute("""SELECT p.id,p.name,p.category,p.watch_item,l.article
             FROM inventory_products p LEFT JOIN inventory_links l ON l.product_id=p.id
             ORDER BY p.name COLLATE NOCASE,p.id""").fetchall() if managing_inventory else []
@@ -1984,6 +2134,33 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                      '<li><a href="?manage_inventory=1">Товары и сопоставления</a></li>'
                      '<li><a href="?add=1">Добавить товар и импортировать избранное</a></li>'
                      f'{location_settings}</ul></section>{administration}')
+    if report_settings:
+        labels = ('Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс')
+        forms = []
+        for setting in report_settings:
+            selected = set(json.loads(setting['days']))
+            days = ''.join(f'<label><input type="checkbox" name="day" value="{i}"'
+                           f'{" checked" if i in selected else ""}>{label}</label>' for i, label in enumerate(labels))
+            title = 'Бытовая техника' if setting['category'] == 'appliances' else 'Запчасти'
+            forms.append(f'<h3>{title}</h3>' + render_form('stock_report_settings',
+                f'<input type="hidden" name="category" value="{setting["category"]}">'
+                f'<label><input type="checkbox" name="enabled" value="1"{" checked" if setting["enabled"] else ""}> Включить</label>'
+                f'{days}<label>Время (Минск)<input type="time" name="time" value="{esc(setting["at_time"])}" required></label>'
+                f'<label>Группа Telegram<input name="chat" value="{esc(setting["chat"])}" maxlength="80"></label>'
+                f'<label>Номер темы<input type="number" min="1" name="topic" value="{esc(setting["topic"] or "")}"></label>'
+                '<button>Сохранить расписание</button>', 'fields'))
+        job_rows = []
+        statuses = {'pending': 'ожидает', 'sending': 'отправляется', 'sent': 'отправлено',
+                    'failed': 'ошибка, будет повтор', 'uncertain': 'результат неизвестен'}
+        for job in report_jobs:
+            stamp = datetime.fromtimestamp(job['scheduled'], stock_delivery.MINSK).strftime('%d.%m.%Y %H:%M')
+            retry = (render_form('stock_report_retry', f'<input type="hidden" name="id" value="{job["id"]}">'
+                     '<button>Повторить отправку</button>', 'fields') if job['status'] in ('failed', 'uncertain') else '')
+            job_rows.append(f'<li>{"Техника" if job["category"] == "appliances" else "Запчасти"} · {stamp} · '
+                            f'{esc(statuses.get(job["status"], job["status"]))} · {esc(job["error"])}{retry}</li>')
+        settings_page += ('<section><h2>Рассылка рекомендаций</h2><p>Используется настроенный токен Telegram. '
+                          'Если результат отправки неизвестен, проверьте группу до повтора: сообщение могло прийти.</p>'
+                          + ''.join(forms) + '<h3>Результаты отправки</h3><ul>' + ''.join(job_rows) + '</ul></section>')
     registry_url = (OPTIONS.get('registry_app_url') or '').strip()
     if registry_url:
         try:
@@ -2022,10 +2199,14 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         def location_options():
             return '<option value="">Выберите место хранения</option>' + "".join(
                 f'<option value="{loc["id"]}">{esc(loc["name"])}</option>' for loc in locations)
+        def kind_options(selected='unknown'):
+            return ''.join(f'<option value="{key}"{" selected" if selected == key else ""}>{label}</option>'
+                           for key, label in (('unknown', 'Не указан'), ('store', 'Магазин'), ('warehouse', 'Склад')))
         location_forms = "".join(render_form("stock_location_save",
             f'<input type="hidden" name="id" value="{loc["id"]}">'
             f'<label>Короткое название<input name="name" required maxlength="250" value="{esc(loc["name"])}"></label>'
             f'<label>Регион<select name="region">{region_options(loc["region_id"])}</select></label>'
+            f'<label>Тип<select name="kind">{kind_options(loc["kind"])}</select></label>'
             f'<label>Состояние<select name="active"><option value="1"{" selected" if loc["active"] else ""}>'
             f'Учитывается</option><option value="0"{" selected" if not loc["active"] else ""}>'
             'Не учитывается</option></select></label><button class="quiet">Сохранить</button>', "source")
@@ -2033,6 +2214,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         location_add = render_form("stock_location_save",
             '<label>Новое место хранения<input name="name" required maxlength="250"></label>'
             f'<label>Регион<select name="region">{region_options()}</select></label>'
+            f'<label>Тип<select name="kind">{kind_options()}</select></label>'
             '<input type="hidden" name="active" value="1"><button>Добавить место</button>', "fields")
         aliases = "".join(render_form("stock_location_alias",
             f'<input type="hidden" name="name" value="{esc(entry["source_name"])}">'
@@ -2424,6 +2606,21 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.verify_request():
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            if query.get('stock_export') in (['appliances'], ['parts']):
+                category = query['stock_export'][0]
+                with database() as db:
+                    snapshot = inventory_norms.stock_snapshot(db, category, int(OPTIONS.get('stock_max_age_hours') or 72))
+                    if category == 'appliances':
+                        enrich_stock_prices(db, snapshot)
+                content = stock_export.workbook(snapshot, category)
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+                self.send_header('Content-Disposition', f'attachment; filename="stock-{category}.xlsx"')
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Content-Length', str(len(content)))
+                self.end_headers()
+                self.wfile.write(content)
+                return
             if query.get("export") == ["xlsx"]:
                 with database() as db:
                     rows, _ = watch_view(results(db), query)
@@ -2464,6 +2661,30 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.editor and action not in EDITOR_ACTIONS:
                 self.send_error(403)
+                return
+            if action == 'stock_report_settings':
+                raw_days = [v for k, v in pairs if k == 'day']
+                topic = data.get('topic', '').strip()
+                if any(not x.isascii() or not x.isdigit() or len(x) > 1 for x in raw_days) or (topic and (not topic.isascii() or not topic.isdigit() or len(topic) > 18)):
+                    raise FormError('Проверьте дни недели и номер темы.')
+                try:
+                    with database() as db:
+                        stock_delivery.save_settings(db, data.get('category'), data.get('enabled') == '1',
+                            [int(x) for x in raw_days], data.get('time', ''), data.get('chat', ''),
+                            int(topic) if topic else None, time.time())
+                except ValueError as exc:
+                    raise FormError(str(exc)) from None
+                self.render({'settings': ['1']})
+                return
+            if action == 'stock_report_retry':
+                ident = data.get('id', '')
+                if not ident.isascii() or not ident.isdigit() or len(ident) > 18:
+                    raise FormError('Выберите отправку.')
+                with database() as db:
+                    changed = db.execute("UPDATE stock_report_outbox SET status='pending',next_attempt=0,error='',updated=? WHERE id=? AND status IN ('failed','uncertain')", (int(time.time()), int(ident))).rowcount
+                if not changed:
+                    raise FormError('Отправка уже обработана или не найдена.')
+                self.render({'settings': ['1']})
                 return
             if action == "sync":
                 query = {key: [data[key]] for key in ("item", "choose", "model_q", "shops", "add", "q")
@@ -2528,6 +2749,32 @@ class Handler(BaseHTTPRequestHandler):
             if action in {"stock_region_save", "stock_location_save", "stock_location_alias"}:
                 stock_structure_change(data, action)
                 self.render({"locations": ["1"]})
+                return
+            if action == "inventory_norm_save_all":
+                product = data.get('product_id', '')
+                category = data.get('category', '')
+                if not product.isascii() or not product.isdigit() or len(product) > 10 or category not in {'appliances', 'parts'}:
+                    raise FormError('Выберите товар.')
+                if len({key for key, _ in pairs}) != len(pairs):
+                    raise FormError('Повторяющиеся поля формы.')
+                try:
+                    with database() as db:
+                        db.execute('BEGIN IMMEDIATE')
+                        if not db.execute('SELECT 1 FROM inventory_products WHERE id=? AND category=?', (int(product), category)).fetchone():
+                            raise ValueError('Товар не найден.')
+                        regions = {}
+                        for row in db.execute('SELECT id FROM stock_regions WHERE active=1'):
+                            ident = row['id']
+                            if f'mode_{ident}' not in data or f'region_value_{ident}' not in data:
+                                raise ValueError('Список регионов изменился. Обновите карточку товара.')
+                            locations = {r['id']: data[f'loc_{r["id"]}'] for r in db.execute(
+                                'SELECT id FROM stock_locations WHERE region_id=? AND active=1', (ident,))
+                                if f'loc_{r["id"]}' in data}
+                            regions[ident] = {'mode': data[f'mode_{ident}'], 'value': data[f'region_value_{ident}'], 'locations': locations}
+                        inventory_norms.save_all_regions(db, int(product), regions)
+                except ValueError as exc:
+                    raise FormError(str(exc)) from None
+                self.render({'stock_view': [category], 'stock_item': [product]})
                 return
             if action == "inventory_norm_save":
                 product = data.get('product_id', '')
@@ -2618,6 +2865,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.render({})
         except FormError as exc:
             query = {}
+            if data.get('action') in {'stock_report_settings', 'stock_report_retry'}:
+                query['settings'] = ['1']
             if data.get('action') == 'match_bind':
                 query['match_item'] = [data.get('product_id', '')]
                 query['match_q'] = [data.get('match_q', '')]
@@ -2630,7 +2879,7 @@ class Handler(BaseHTTPRequestHandler):
                 query["stock_q"] = [data.get("stock_q", "")]
                 query["inventory_filter"] = [data.get("inventory_filter", "")]
                 query["stock_page"] = [data.get("stock_page", "1")]
-            if data.get('action') == 'inventory_norm_save':
+            if data.get('action') in {'inventory_norm_save', 'inventory_norm_save_all'}:
                 query['stock_view'] = [data.get('category', '')]
                 query['stock_item'] = [data.get('product_id', '')]
             if data.get("action") == "stock_bind":

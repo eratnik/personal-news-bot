@@ -53,9 +53,10 @@ def next_due(settings, now):
     days = set(json.loads(settings['days']))
     hour, minute = map(int, settings['at_time'].split(':'))
     cursor = int(settings['cursor'])
-    first = datetime.fromtimestamp(cursor, MINSK).date()
+    latest = datetime.fromtimestamp(now, MINSK).date()
+    # A long outage must not replay several obsolete weekly recommendations.
     for offset in range(8):
-        day = first + timedelta(days=offset)
+        day = latest - timedelta(days=offset)
         if day.weekday() in days:
             candidate = int(datetime(day.year, day.month, day.day, hour, minute, tzinfo=MINSK).timestamp())
             if cursor < candidate <= now:

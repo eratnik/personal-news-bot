@@ -74,6 +74,17 @@ class StockFoundationTests(unittest.TestCase):
             self.assertEqual((job['status'], job['attempts']), ('sent', 2))
         self.assertEqual(len(calls), 2)
 
+    def test_schedule_coalesces_weeks_missed_during_long_outage(self):
+        now = int(datetime(2026, 12, 21, 6, 1, tzinfo=timezone.utc).timestamp())
+        with monitor.database() as db:
+            stock_delivery.save_settings(db, 'parts', True, [0], '09:00', '-123', None, now - 60 * 86400)
+            setting = dict(db.execute("SELECT * FROM stock_report_settings WHERE category='parts'").fetchone())
+            due = stock_delivery.next_due(setting, now)
+            self.assertEqual(due, int(datetime(2026, 12, 21, 6, 0, tzinfo=timezone.utc).timestamp()))
+            stock_delivery.queue(db, setting, due, 'test', None, now)
+            setting = dict(db.execute("SELECT * FROM stock_report_settings WHERE category='parts'").fetchone())
+            self.assertIsNone(stock_delivery.next_due(setting, now))
+
     def test_uncertain_delivery_requires_review_and_restart_preserves_it(self):
         with monitor.database() as db:
             setting = dict(db.execute("SELECT * FROM stock_report_settings WHERE category='parts'").fetchone())

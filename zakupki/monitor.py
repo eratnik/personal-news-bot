@@ -2275,7 +2275,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         category_options = (f'<option value="appliances"{" selected" if preferred_category == "appliances" else ""}>Бытовая техника</option>'
                             f'<option value="parts"{" selected" if preferred_category == "parts" else ""}>Запчасти</option>')
         filter_kind = query.get("inventory_filter", [""])[0]
-        if filter_kind not in {"", "unmatched", "linked", "ignored"}:
+        if filter_kind not in {"", "unmatched", "linked", "ignored", "appliances", "parts"}:
             filter_kind = ""
         def matches_filter(row):
             if stock_search.casefold() not in (row["article"] + " " + row["name"] + " " + (row["product_name"] or "")).casefold():
@@ -2285,7 +2285,9 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
             if filter_kind and row["ignored"]:
                 return False
             return (filter_kind == "" or (filter_kind == "unmatched" and row["product_id"] is None)
-                    or (filter_kind == "linked" and row["product_id"] is not None))
+                    or (filter_kind == "linked" and row["product_id"] is not None)
+                    or (filter_kind in {"appliances", "parts"} and row["product_id"] is not None
+                        and row["category"] == filter_kind))
         selected_articles = [row for row in imported_articles if matches_filter(row)]
         page_input = query.get("stock_page", ["1"])[0]
         page_number = int(page_input) if page_input.isascii() and page_input.isdigit() and len(page_input) <= 6 else 1
@@ -2351,7 +2353,8 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                 f'<td>{esc(kind)}{product_label}</td>'
                 f'<td><details class="mapping-actions"><summary>{"Изменить" if article["product_id"] else "Связать"}</summary>'
                 f'{bind}{unbind}{create}</details></td></tr>')
-        choices = (("", "Все"), ("unmatched", "Без связи"), ("linked", "Сопоставленные"), ("ignored", "В игноре"))
+        choices = (("", "Все"), ("unmatched", "Не сопоставлен"), ("linked", "Все сопоставленные"),
+                   ("appliances", "Бытовая техника"), ("parts", "Запчасти"), ("ignored", "В игноре"))
         filter_options = "".join(f'<option value="{key}"{" selected" if filter_kind == key else ""}>{label}</option>' for key, label in choices)
         links = []
         for number, label in ((page_number - 1, "← Назад"), (page_number + 1, "Далее →")):
@@ -2382,7 +2385,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
             f'<select name="inventory_filter">{filter_options}</select></label><button>Найти</button></form>'
             f'<datalist id="inventory-products">{product_options}</datalist>{pagination}{batch}'
             f'<div class="table"><table class="mapping-table"><thead><tr><th></th><th>ID 1С</th>'
-            f'<th>Товар из 1С</th><th>Товар рабочего места и состояние</th><th>Связь</th></tr></thead>'
+            f'<th>Товар из 1С</th><th>Состояние</th><th>Связь</th></tr></thead>'
             f'<tbody>{"".join(row_html)}</tbody></table></div>'
             f'{"" if row_html else "<p>Позиций нет.</p>"}{pagination}</section>')
     stock_page = ""

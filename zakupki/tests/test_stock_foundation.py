@@ -336,6 +336,27 @@ class StockFoundationTests(unittest.TestCase):
         self.assertEqual(result['ABC123']['locations'], {'Магазин': 2, 'Склад': 3})
         self.assertEqual(result['ABC123']['regions'], {'Минск': 5})
 
+    def test_inventory_state_filter_distinguishes_product_categories(self):
+        with monitor.database() as db:
+            db.execute("INSERT INTO stock_articles VALUES('APP1','Техника А',0,0,0)")
+            db.execute("INSERT INTO stock_articles VALUES('PART1','Запчасть Б',0,0,0)")
+            db.execute("INSERT INTO stock_articles VALUES('NEW1','Без связи В',0,0,0)")
+            inventory.add_product(db, 'Техника А', 'appliances', article='APP1')
+            inventory.add_product(db, 'Запчасть Б', 'parts', article='PART1')
+        parts = monitor.page({'manage_inventory': ['1'], 'inventory_filter': ['parts']})
+        appliance = monitor.page({'manage_inventory': ['1'], 'inventory_filter': ['appliances']})
+        unmatched = monitor.page({'manage_inventory': ['1'], 'inventory_filter': ['unmatched']})
+        # Restrict assertions to the imported-articles table; editors and suggestions
+        # elsewhere on the page intentionally contain all products.
+        def table(page):
+            return page.split('<table class="mapping-table">', 1)[1].split('</table>', 1)[0]
+        self.assertIn('PART1', table(parts))
+        self.assertNotIn('APP1', table(parts))
+        self.assertIn('APP1', table(appliance))
+        self.assertNotIn('PART1', table(appliance))
+        self.assertIn('NEW1', table(unmatched))
+        self.assertIn('<th>Состояние</th>', table(parts))
+
     def test_confirmed_1c_name_variants_combine_but_other_conflicts_fail(self):
         locations = {'Магазин': 'Минск', 'Склад': 'Минск'}
         article = 'PN-K2-09А-L'

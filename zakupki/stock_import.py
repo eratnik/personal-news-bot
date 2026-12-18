@@ -19,6 +19,14 @@ LOCATIONS = {
     "СК Могилев, ул. Залуцкого, 23/5": "Могилёв",
 }
 
+# These names were explicitly confirmed as the same 1C product.
+CONFIRMED_PRODUCT_NAMES = {
+    'PN-K2-09А-L': frozenset({
+        'Телескопич. направляющая левая PN-K2-09А-L,',
+        'Телескопическая напр. левая PN-K2-09А-L,',
+    }),
+}
+
 
 def parse_stock_workbook(raw, locations=None, require_all=False, aliases=None, unknown=None, excluded=None):
     """Return product names and regional excess, or reject an unsuitable report."""
@@ -78,7 +86,7 @@ def aggregate(rows, locations=None, require_all=False, aliases=None, unknown=Non
         if not article:
             continue
         if not name:
-            if article == "<Без обособления>":
+            if article in {"<Без обособления>", "Назначение", "Итого"}:
                 continue
             canonical = aliases.get(article, article)
             location = canonical if canonical in locations else None
@@ -100,7 +108,8 @@ def aggregate(rows, locations=None, require_all=False, aliases=None, unknown=Non
         except InvalidOperation as exc:
             raise ValueError("Некорректное количество в колонке «Излишек»") from exc
         product = products.setdefault(article, {"name": name, "regions": {}, "locations": {}})
-        if product["name"] != name:
+        if (product["name"] != name and not
+                {product["name"], name}.issubset(CONFIRMED_PRODUCT_NAMES.get(article, frozenset()))):
             raise ValueError("Один артикул имеет разные названия")
         region = locations[location]
         product["regions"][region] = product["regions"].get(region, 0) + int(quantity)

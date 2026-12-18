@@ -53,6 +53,21 @@ class StockFoundationTests(unittest.TestCase):
         self.assertEqual(result['ABC123']['locations'], {'Магазин': 2, 'Склад': 3})
         self.assertEqual(result['ABC123']['regions'], {'Минск': 5})
 
+    def test_confirmed_1c_name_variants_combine_but_other_conflicts_fail(self):
+        locations = {'Магазин': 'Минск', 'Склад': 'Минск'}
+        article = 'PN-K2-09А-L'
+        rows = [{'A': 'Назначение'}, {'A': 'Магазин'},
+                {'A': article, 'D': 'Телескопич. направляющая левая PN-K2-09А-L,', 'R': '2'},
+                {'A': 'Склад'},
+                {'A': article, 'D': 'Телескопическая напр. левая PN-K2-09А-L,', 'R': '3'}, {'A': 'Итого'}]
+        unknown = set()
+        product = aggregate(rows, locations, True, unknown=unknown)[article]
+        self.assertEqual(product['regions']['Минск'], 5)
+        self.assertEqual(unknown, set())
+        rows[4]['D'] = 'Правая направляющая PN-K2-09А-L'
+        with self.assertRaisesRegex(ValueError, 'разные названия'):
+            aggregate(rows, locations, True)
+
     def test_mail_uses_newest_received_report_when_uid_order_differs(self):
         class FakeMailbox:
             def login(self, *args):

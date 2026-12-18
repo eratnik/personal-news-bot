@@ -1490,7 +1490,7 @@ def model_chooser(selected, models, term, checked, form):
 
 
 WATCH_STOCK = {"": "Любое", "available": "В наличии", "unconfirmed": "Остаток не подтверждён",
-               "no_price": "Нет закупочной цены"}
+               "no_price": "Нет закупочной цены", "unmatched_1c": "Нет сопоставления"}
 WATCH_MARKET = {"": "Любая", "priced": "Есть цена", "no_market": "Нет цены",
                 "unlinked": "Модель не сопоставлена"}
 WATCH_SIGNALS = {"": "Любой", "signal": "Есть сигнал", "none": "Без сигнала"}
@@ -1530,6 +1530,8 @@ def watch_view(rows, query):
         if stock == "unconfirmed" and (row["buy"] is not None or row["unavailable_buy"] is None):
             continue
         if stock == "no_price" and (row["buy"] is not None or row["unavailable_buy"] is not None):
+            continue
+        if stock == "unmatched_1c" and (not row["stock_checked"] or row["stock_article"]):
             continue
         market = filters["market_filter"]
         if market == "no_market" and row["market"] is not None:

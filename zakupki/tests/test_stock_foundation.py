@@ -793,6 +793,22 @@ class StockFoundationTests(unittest.TestCase):
                 server.shutdown()
                 thread.join()
 
+    def test_watch_filter_shows_only_items_without_1c_mapping(self):
+        monitor.Handler.change(object(), {'item': 'linked', 'name': 'Связанный'}, 'add')
+        monitor.Handler.change(object(), {'item': 'unlinked', 'name': 'Без связи'}, 'add')
+        with monitor.database() as db:
+            product_id = db.execute("SELECT id FROM inventory_products WHERE watch_item='linked'").fetchone()[0]
+            inventory.bind_article(db, 'ABC123', product_id)
+            db.execute("INSERT OR REPLACE INTO state VALUES ('stock_checked',?)", (int(time.time()),))
+            rows = monitor.results(db)
+        visible, filters = monitor.watch_view(rows, {'stock': ['unmatched_1c']})
+        self.assertEqual([row['item'] for row in visible], ['unlinked'])
+        self.assertEqual(filters['stock'], 'unmatched_1c')
+        html = monitor.page({'stock': ['unmatched_1c']}, editor=True)
+        self.assertIn('Нет сопоставления', html)
+        self.assertIn('Без связи', html)
+        self.assertNotIn('Связанный', html)
+
     def test_rename_location_keeps_original_1c_alias(self):
         original = next(iter(LOCATIONS))
         with monitor.database() as db:

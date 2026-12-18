@@ -8,6 +8,7 @@ from django.http import Http404, HttpResponse, JsonResponse
 from django.http import FileResponse
 from django.core.exceptions import PermissionDenied
 from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import reverse
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_http_methods, require_POST
 from django.views.decorators.clickjacking import xframe_options_sameorigin
@@ -39,6 +40,43 @@ def staff_workspace(request, section='sources'):
     if section not in {'sources', 'catalog', 'pricing', 'publication', 'mail'}:
         raise Http404
     context = {'section': section, 'title': 'Рабочее пространство', 'query': request.GET.get('q', '').strip()[:200]}
+    if section == 'publication' and request.user.has_perm('inventory.view_priceprofile') and request.user.has_perm('inventory.view_publication'):
+        from django.core.paginator import Paginator
+        from .models import PriceProfile, Publication
+        profiles = PriceProfile.objects.order_by('name', 'pk')
+        context['profiles'] = profiles
+        profile_id = request.GET.get('profile', '')
+        if profile_id:
+            if not profile_id.isascii() or not profile_id.isdigit() or len(profile_id) > 10:
+                raise Http404
+            selected = get_object_or_404(profiles, pk=int(profile_id))
+        else:
+            selected = profiles.first()
+        context['selected_profile'] = selected
+        if selected:
+            publications = selected.publications.order_by('-created_at', '-pk')
+            context['publications'] = publications[:50]
+            context['published_release'] = selected.publications.filter(status='published').order_by('-published_at', '-pk').first()
+            publication_id = request.GET.get('release', '')
+            if publication_id:
+                if not publication_id.isascii() or not publication_id.isdigit() or len(publication_id) > 10:
+                    raise Http404
+                publication = get_object_or_404(Publication, pk=int(publication_id), profile=selected)
+            else:
+                publication = publications.first()
+            context['publication'] = publication
+            if publication:
+                context['sale_vat_percent'] = publication.sale_vat * 100
+                context['publication_stale'] = bool(publication.status == 'published' and publication.published_at and
+                    publication.published_at < timezone.now() - timedelta(hours=selected.maximum_age_hours))
+                if request.user.has_perm('inventory.view_publicationline'):
+                    lines = publication.lines.order_by('sku', 'pk')
+                    if request.user.has_perm('inventory.view_source'):
+                        lines = lines.select_related('offer__source')
+                    if context['query']:
+                        lines = lines.filter(Q(sku__icontains=context['query']) | Q(name__icontains=context['query']) |
+                                             Q(category__icontains=context['query']))
+                    context['lines'] = Paginator(lines, 50).get_page(request.GET.get('page'))
     if section == 'sources' and request.user.has_perm('inventory.view_source'):
         latest = ImportRun.objects.filter(source_id=OuterRef('pk')).order_by('-created_at', '-pk')
         sources = Source.objects.annotate(offer_count=Count('offers', filter=Q(offers__available=True), distinct=True),
@@ -57,6 +95,48 @@ def staff_workspace(request, section='sources'):
                 'Актуален' if latest_data >= timezone.now() - timedelta(hours=source.max_age_hours) else 'Требует обновления')
         context['sources'] = page
     return render(request, 'inventory/workspace.html', context)
+
+
+@require_POST
+def workspace_prepare_price(request, profile_id):
+    from django.contrib import messages
+    from django.db import DatabaseError
+    from .models import PriceProfile
+    from .sales import prepare_profile
+    if not (request.user.has_perm('inventory.view_priceprofile') and request.user.has_perm('inventory.view_publication')
+            and request.user.has_perm('inventory.view_publicationline') and request.user.has_perm('inventory.add_publication')):
+        raise PermissionDenied
+    profile = get_object_or_404(PriceProfile, pk=profile_id)
+    try:
+        publication = prepare_profile(profile.pk)
+    except ValueError as exc:
+        messages.error(request, str(exc))
+        return redirect(f"{reverse('staff_workspace_section', args=['publication'])}?profile={profile.pk}")
+    except DatabaseError:
+        messages.error(request, 'Не удалось подготовить прайс: база занята или недоступна. Повторите попытку позже.')
+        return redirect(f"{reverse('staff_workspace_section', args=['publication'])}?profile={profile.pk}")
+    messages.success(request, 'Черновик подготовлен. Проверьте цены и диагностику перед публикацией.')
+    return redirect(f"{reverse('staff_workspace_section', args=['publication'])}?profile={profile.pk}&release={publication.pk}")
+
+
+@require_POST
+def workspace_publish_price(request, publication_id):
+    from django.contrib import messages
+    from django.db import DatabaseError
+    from .models import Publication
+    from .sales import publish_draft
+    if not (request.user.has_perm('inventory.view_publication') and request.user.has_perm('inventory.view_publicationline') and request.user.has_perm('inventory.add_publication')
+            and request.user.has_perm('inventory.change_publication')):
+        raise PermissionDenied
+    publication = get_object_or_404(Publication, pk=publication_id)
+    try:
+        publish_draft(publication.pk, actor=request.user)
+        messages.success(request, 'Прайс опубликован. Клиентам доступен этот выпуск.')
+    except ValueError as exc:
+        messages.error(request, str(exc))
+    except DatabaseError:
+        messages.error(request, 'Не удалось опубликовать прайс: база занята или недоступна. Повторите попытку позже.')
+    return redirect(f"{reverse('staff_workspace_section', args=['publication'])}?profile={publication.profile_id}&release={publication.pk}")
 
 
 @never_cache

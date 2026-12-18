@@ -1099,8 +1099,15 @@ class StockFoundationTests(unittest.TestCase):
         monitor.Handler.change(object(), {'item': 'sku', 'name': 'Модель ABC123'}, 'add')
         with monitor.database() as db:
             db.execute("INSERT OR REPLACE INTO state VALUES ('stock_checked', 1735689600)")
+            db.execute("INSERT OR REPLACE INTO state VALUES ('checked', 1735689600)")
+            db.execute("INSERT OR REPLACE INTO state VALUES ('market_checked', 1735689600)")
         home = monitor.page({}, editor=True)
-        self.assertIn('Остатки 1С · 01.01.2025 03:00 (Минск)', home)
+        self.assertIn('Остатки 1С · 01.01.2025 03:00', home)
+        self.assertIn('ShopManager · 01.01.2025 03:00', home)
+        self.assertNotIn(' UTC', home)
+        self.assertNotIn('(Минск)', home)
+        with patch.dict(monitor.OPTIONS, {'competitor_url': 'https://example.test'}, clear=True):
+            self.assertIn('Конкуренты · 01.01.2025 03:00', monitor.page({}, editor=True))
         self.assertNotIn('Конкуренты · источник не настроен · BYN', home)
         self.assertNotIn('href="?add=1">Добавить товар</a>', home)
         card = monitor.page({'item': ['sku']}, editor=True)

@@ -109,7 +109,7 @@ def summary(snapshot, category, query, token=''):
         warning += '<p class="sub">Остатки ещё не загружены.</p>'
     else:
         date = datetime.fromtimestamp(snapshot['checked'] + 3 * 3600, timezone.utc).strftime('%d.%m.%Y %H:%M')
-        warning += f'<p class="sub">Последний успешный импорт: {date} (Минск).</p>'
+        warning += f'<p class="sub">Последний успешный импорт: {date}.</p>'
     switch = stock_url(category, archived='' if archived else '1')
     action = 'inventory_restore_products' if archived else 'inventory_archive_products'
     label = 'Вернуть выбранные' if archived else 'Удалить выбранные из запаса'

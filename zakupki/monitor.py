@@ -691,7 +691,7 @@ def purchase_history_view(history):
                           f'<td>{esc(row["stock"] if row["stock"] is not None else "—")}</td></tr>'
                           for row in day["entries"])
         groups.append((day["day"], f'<details class="supplier-day"><summary>{date} · {minimum}</summary>'
-                      '<div class="table"><table><thead><tr><th>Время (Минск)</th><th>Источник</th>'
+                      '<div class="table"><table><thead><tr><th>Время</th><th>Источник</th>'
                       '<th>Цена</th><th>Закупка</th><th>Остаток</th></tr></thead>'
                       f'<tbody>{entries}</tbody></table></div></details>'))
     return '<h3>История поставщиков за 90 дней</h3>' + history_periods(groups, open_current=True)
@@ -738,7 +738,7 @@ def market_history_view(rows):
                           f'<td>{amount(row["price"])}</td></tr>' for row in entries)
         groups.append((day, f'<details class="supplier-day"><summary>{date} · {amount(minimum)} '
                             f'{currency} · {esc(sources)}</summary><div class="table"><table>'
-                            '<thead><tr><th>Время (Минск)</th><th>Магазин</th><th>Цена</th></tr></thead>'
+                            '<thead><tr><th>Время</th><th>Магазин</th><th>Цена</th></tr></thead>'
                             f'<tbody>{details}</tbody></table></div></details>'))
     return '<h2>История цен конкурентов за 90 дней</h2>' + history_periods(groups)
 
@@ -1069,12 +1069,12 @@ def stock_report_payload(db, category):
     stamp = (datetime.fromtimestamp(snapshot['checked'], stock_delivery.MINSK).strftime('%d.%m.%Y %H:%M')
              if snapshot['checked'] else 'импорта ещё не было')
     if not snapshot['detailed']:
-        return f'{label}: нет актуального детального импорта остатков. Последний импорт: {stamp} (Минск).', None
+        return f'{label}: нет актуального детального импорта остатков. Последний импорт: {stamp}.', None
     if category == 'appliances':
         enrich_stock_prices(db, snapshot)
     products = snapshot['products']
     if not products:
-        return f'{label}: в разделе нет товаров для расчёта. Последний импорт: {stamp} (Минск).', None
+        return f'{label}: в разделе нет товаров для расчёта. Последний импорт: {stamp}.', None
     unresolved = [p for p in products if p['recommendation']['status'] in ('Нет актуальных остатков', 'Нет расчёта')]
     needs = [p for p in products if p['recommendation']['total_need'] > 0]
     controlled = [p for p in products if p['recommendation']['status'] != 'Норматив не задан']
@@ -1085,7 +1085,7 @@ def stock_report_payload(db, category):
         if not controlled:
             return f'{label}: нормативы не заданы.', None
         return f'{label}: Запасы в норме для контролируемых товаров.' + (f' Без норматива: {unconfigured}.' if unconfigured else ''), None
-    message = f'{label}: рекомендации по запасам. Последний импорт: {stamp} (Минск).'
+    message = f'{label}: рекомендации по запасам. Последний импорт: {stamp}.'
     if unresolved:
         message += f' Не удалось рассчитать товаров: {len(unresolved)}; причины указаны в файле.'
     return message, stock_export.workbook(snapshot, category)
@@ -1961,13 +1961,13 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         sources = [] if editor else db.execute("SELECT * FROM sources ORDER BY name").fetchall()
         details = purchase_history(db, item, cutoff) if item and not choosing else []
         chart = price_charts(db, details, selected["market_title"] if selected else None, cutoff) if item and not choosing else ""
-    refreshed = datetime.fromtimestamp(checked, timezone.utc).strftime("%d.%m.%Y %H:%M UTC") if checked else "ожидается"
-    stock_time = (datetime.fromtimestamp(stock_checked + 3 * 3600, timezone.utc).strftime("%d.%m.%Y %H:%M (Минск)")
+    refreshed = datetime.fromtimestamp(checked, stock_delivery.MINSK).strftime("%d.%m.%Y %H:%M") if checked else "ожидается"
+    stock_time = (datetime.fromtimestamp(stock_checked, stock_delivery.MINSK).strftime("%d.%m.%Y %H:%M")
                   if stock_checked else "ещё не загружены")
     market_time = "источник не настроен" if editor else "укажите ссылку в разделе «Источники данных»"
     if OPTIONS.get("competitor_url"):
-        market_time = datetime.fromtimestamp(market_checked, timezone.utc).strftime(
-            "%d.%m.%Y %H:%M UTC") if market_checked else "ожидается"
+        market_time = datetime.fromtimestamp(market_checked, stock_delivery.MINSK).strftime(
+            "%d.%m.%Y %H:%M") if market_checked else "ожидается"
     currency = esc(OPTIONS.get("currency", "BYN"))
     add_feedback = ""
     import_result = query.get("import_result")
@@ -2145,7 +2145,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
             forms.append(f'<h3>{title}</h3>' + render_form('stock_report_settings',
                 f'<input type="hidden" name="category" value="{setting["category"]}">'
                 f'<label><input type="checkbox" name="enabled" value="1"{" checked" if setting["enabled"] else ""}> Включить</label>'
-                f'{days}<label>Время (Минск)<input type="time" name="time" value="{esc(setting["at_time"])}" required></label>'
+                f'{days}<label>Время<input type="time" name="time" value="{esc(setting["at_time"])}" required></label>'
                 f'<label>Группа Telegram<input name="chat" value="{esc(setting["chat"])}" maxlength="80"></label>'
                 f'<label>Номер темы<input type="number" min="1" name="topic" value="{esc(setting["topic"] or "")}"></label>'
                 '<button>Сохранить расписание</button>', 'fields'))
@@ -2426,7 +2426,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                       f'<p>Последняя проверка: {checked_label}. {esc(MAIL_CHECK["status"])}</p>'
                       '<p class="sub">Проверка может загрузить новый подходящий отчёт. '
                       'Показаны до 20 последних писем; журнал хранится до перезапуска приложения.</p>'
-                      f'{check_button}<div class="table"><table><thead><tr><th>Получено (Минск)</th>'
+                      f'{check_button}<div class="table"><table><thead><tr><th>Получено</th>'
                       '<th>Отправитель</th><th>Тема</th><th>Файл отчёта</th><th>Результат</th></tr></thead>'
                       f'<tbody>{mail_rows}</tbody></table></div>')
         structure_link = ('<p><a href="?manage_inventory=1">Товары и сопоставления</a>'

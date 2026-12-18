@@ -181,7 +181,7 @@ class StockFoundationTests(unittest.TestCase):
             store = db.execute('SELECT id FROM stock_locations WHERE name=?', (names[0],)).fetchone()[0]
             stock_norms.save_region(db, product_id, region, 'locations', '', {store: '3'})
             product = stock_norms.stock_snapshot(db, 'parts')['products'][0]
-        self.assertEqual((product['stock'], product['norm'], product['deviation']), (10, 3, 7))
+        self.assertEqual((product['stock'], product['norm'], product['deviation']), (10, 3, -3))
         self.assertEqual(product['recommendation']['status'], 'Требуется закупка')
         self.assertEqual(product['recommendation']['uncovered'], 3)
         page = monitor.page({'stock_view': ['parts'], 'stock_status': ['deficit']})
@@ -489,7 +489,7 @@ class StockFoundationTests(unittest.TestCase):
             location = db.execute('SELECT id,name,region_id FROM stock_locations WHERE name=?', (names[0],)).fetchone()
             dest = db.execute("SELECT id FROM stock_regions WHERE name='Гомель'").fetchone()[0]
             self.assertEqual(before['stock_total'], 45)
-            self.assertEqual(before['stock_deviation'], 15)
+            self.assertEqual(before['stock_deviation'], -4)
         monitor.stock_structure_change({'id': str(location['id']), 'name': names[0],
                                         'region': str(dest), 'active': '1'}, 'stock_location_save')
         with monitor.database() as db:
@@ -523,7 +523,7 @@ class StockFoundationTests(unittest.TestCase):
             value = monitor.results(db)[0]
             self.assertEqual(value['stock_total'], 9)
             self.assertEqual(value['stock_norm_total'], 3)
-            self.assertEqual(value['stock_deviation'], 6)
+            self.assertEqual(value['stock_deviation'], 0)
             self.assertEqual(monitor.state(db, 'stock_locations_stale'), 0)
 
     def test_locations_ui_and_alias_collision_do_not_mutate_configuration(self):
@@ -576,7 +576,7 @@ class StockFoundationTests(unittest.TestCase):
             self.assertEqual(product['stock_region_names'][0], 'Минский регион')
             self.assertEqual(product['stock_norms'], [1, 1, 1])
             self.assertEqual(product['stock_total'], 9)
-            self.assertEqual(product['stock_deviation'], 6)
+            self.assertEqual(product['stock_deviation'], 0)
 
     def test_inventory_page_and_removing_monitor_does_not_remove_norm(self):
         monitor.Handler.change(object(), {'item': 'sku', 'name': 'Модель ABC123'}, 'add')

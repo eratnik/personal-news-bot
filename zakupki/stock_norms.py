@@ -151,14 +151,24 @@ def stock_snapshot(db, category, max_age_hours=72, now=None, archived=False):
             positive = [place['norm'] for place in places if place['norm'] is not None]
             target = (region_value if (region_value or 0) > 0 else None) if mode == 'region' else (
                 sum(positive) if positive else None)
+            if target is None or stock is None:
+                deviation = None
+            elif mode == 'locations':
+                controlled = [p for p in places if p['norm'] is not None]
+                deviation = (-sum(max(0, p['norm'] - p['stock']) for p in controlled)
+                             if all(p['stock'] is not None for p in controlled) else None)
+            else:
+                deviation = stock - target
             product_regions.append({**region, 'stock': stock, 'norm': target, 'mode': mode,
                 'region_value': region_value, 'places': places,
-                'deviation': stock - target if stock is not None and target is not None else None})
+                'deviation': deviation})
         product['regions'] = product_regions
         product['stock'] = sum(r['stock'] for r in product_regions) if fresh and all(r['stock'] is not None for r in product_regions) else None
         assigned = [r['norm'] for r in product_regions if r['norm'] is not None]
         product['norm'] = sum(assigned) if assigned else None
-        product['deviation'] = product['stock'] - product['norm'] if product['stock'] is not None and product['norm'] is not None else None
+        controlled_regions = [r for r in product_regions if r['norm'] is not None]
+        product['deviation'] = (sum(min(0, r['deviation']) for r in controlled_regions)
+                                if controlled_regions and all(r['deviation'] is not None for r in controlled_regions) else None)
         product['recommendation'] = allocation.calculate(product, detailed=detailed)
         result.append(product)
     return {'products': result, 'regions': regions, 'checked': checked,

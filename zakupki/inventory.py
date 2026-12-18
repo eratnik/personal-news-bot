@@ -25,6 +25,9 @@ def initialize(db):
         CREATE TABLE IF NOT EXISTS inventory_ignored (
             article TEXT PRIMARY KEY
         );
+        CREATE TABLE IF NOT EXISTS inventory_archived (
+            product_id INTEGER PRIMARY KEY
+        );
     ''')
     synchronize_legacy(db)
 
@@ -184,6 +187,20 @@ def attach_watch(db, product_id, watch_item):
 def unbind_article(db, article):
     db.execute('DELETE FROM stock_bindings WHERE article=?', (article,))
     db.execute('DELETE FROM inventory_links WHERE article=?', (article,))
+
+
+def archive_products(db, ids, category, archived=True):
+    ids = list(dict.fromkeys(ids))
+    if category not in {'appliances', 'parts'} or not ids or any(not isinstance(i, int) or i <= 0 for i in ids):
+        raise InventoryError('Выберите товары нужного раздела.')
+    for product_id in ids:
+        if not db.execute('SELECT 1 FROM inventory_products WHERE id=? AND category=?', (product_id, category)).fetchone():
+            raise InventoryError('Товар не найден в выбранном разделе.')
+    if archived:
+        db.executemany('INSERT OR IGNORE INTO inventory_archived(product_id) VALUES(?)', ((i,) for i in ids))
+        db.executemany('DELETE FROM stock_deficit_alerts WHERE product_id=?', ((i,) for i in ids))
+    else:
+        db.executemany('DELETE FROM inventory_archived WHERE product_id=?', ((i,) for i in ids))
 
 
 def set_ignored(db, articles, ignored=True):

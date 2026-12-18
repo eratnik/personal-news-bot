@@ -77,7 +77,7 @@ def sync_legacy(db, product_id):
         (history['watch_item'], values.get('minsk'), values.get('gomel'), values.get('mogilev')))
 
 
-def stock_snapshot(db, category, max_age_hours=72, now=None):
+def stock_snapshot(db, category, max_age_hours=72, now=None, archived=False):
     """Return stock and norm calculations using a bounded number of queries."""
     if category not in {'appliances', 'parts'}:
         raise ValueError('Неизвестный раздел товаров.')
@@ -100,7 +100,8 @@ def stock_snapshot(db, category, max_age_hours=72, now=None):
     products = db.execute('''SELECT p.id,p.name,p.category,p.watch_item,l.article FROM inventory_products p
         LEFT JOIN inventory_links l ON l.product_id=p.id
         LEFT JOIN inventory_ignored i ON i.article=l.article
-        WHERE p.category=? AND i.article IS NULL ORDER BY p.name COLLATE NOCASE,p.id''', (category,)).fetchall()
+        LEFT JOIN inventory_archived ar ON ar.product_id=p.id
+        WHERE p.category=? AND i.article IS NULL AND (ar.product_id IS NOT NULL)=? ORDER BY p.name COLLATE NOCASE,p.id''', (category, int(archived))).fetchall()
     result = []
     for row in products:
         product = dict(row)

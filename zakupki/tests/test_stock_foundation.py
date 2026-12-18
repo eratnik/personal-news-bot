@@ -680,6 +680,72 @@ class StockFoundationTests(unittest.TestCase):
         self.assertNotIn('Несопоставленные артикулы', stocks)
         self.assertIn('stock_location_save', monitor.EDITOR_ACTIONS)
 
+    def test_batch_removal_and_restore_preserve_stock_norm_and_watch(self):
+        monitor.Handler.change(object(), {'item': 'sku', 'name': 'Модель ABC123'}, 'add')
+        with monitor.database() as db:
+            appliance = db.execute("SELECT id FROM inventory_products WHERE watch_item='sku'").fetchone()[0]
+            part = inventory.add_product(db, 'Деталь', 'parts', article='PART1')
+            region = db.execute('SELECT id FROM stock_regions ORDER BY id').fetchone()[0]
+            stock_norms.save_region(db, part, region, 'region', '7', {})
+            with self.assertRaises(inventory.InventoryError):
+                inventory.archive_products(db, [part, appliance], 'parts')
+            self.assertEqual(db.execute('SELECT count(*) FROM inventory_archived').fetchone()[0], 0)
+            inventory.archive_products(db, [part], 'parts')
+            inventory.archive_products(db, [appliance], 'appliances')
+            self.assertFalse(stock_norms.stock_snapshot(db, 'parts')['products'])
+            self.assertEqual(len(stock_norms.stock_snapshot(db, 'parts', archived=True)['products']), 1)
+            self.assertIsNotNone(db.execute("SELECT 1 FROM watch WHERE item='sku'").fetchone())
+            inventory.synchronize_legacy(db)
+            self.assertFalse(stock_norms.stock_snapshot(db, 'appliances')['products'])
+            inventory.archive_products(db, [part], 'parts', archived=False)
+            restored = stock_norms.stock_snapshot(db, 'parts')['products'][0]
+            self.assertEqual(restored['regions'][0]['norm'], 7)
+            self.assertEqual(restored['article'], 'PART1')
+
+    def test_last_added_category_is_kept_in_browser_cookie(self):
+        with ThreadingHTTPServer(('127.0.0.1', 0), monitor.Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base = f'http://127.0.0.1:{server.server_port}/'
+                payload = urllib.parse.urlencode({'token': monitor.TOKEN, 'action': 'inventory_add',
+                                                 'name': 'Деталь', 'category': 'parts'}).encode()
+                with urllib.request.urlopen(base, data=payload, timeout=5) as response:
+                    cookie = response.headers['Set-Cookie'].split(';', 1)[0]
+                    self.assertIn('value="parts" selected', response.read().decode())
+                request = urllib.request.Request(base + '?manage_inventory=1', headers={'Cookie': cookie})
+                with urllib.request.urlopen(request, timeout=5) as response:
+                    self.assertIn('value="parts" selected', response.read().decode())
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_batch_remove_and_restore_through_stock_interface(self):
+        with monitor.database() as db:
+            a = inventory.add_product(db, 'Деталь A', 'parts', article='A1')
+            b = inventory.add_product(db, 'Деталь B', 'parts', article='B1')
+        with ThreadingHTTPServer(('127.0.0.1', 0), monitor.Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base = f'http://127.0.0.1:{server.server_port}/'
+                fields = [('token', monitor.TOKEN), ('action', 'inventory_archive_products'),
+                          ('category', 'parts'), ('product_id', str(a)), ('product_id', str(b))]
+                with urllib.request.urlopen(base, data=urllib.parse.urlencode(fields).encode(), timeout=5) as response:
+                    self.assertNotIn('Деталь A', response.read().decode())
+                with urllib.request.urlopen(base + '?stock_view=parts&archived=1', timeout=5) as response:
+                    html = response.read().decode()
+                    self.assertIn('Деталь A', html)
+                    self.assertIn('Деталь B', html)
+                fields[1] = ('action', 'inventory_restore_products')
+                with urllib.request.urlopen(base, data=urllib.parse.urlencode(fields).encode(), timeout=5) as response:
+                    self.assertEqual(response.status, 200)
+                with monitor.database() as db:
+                    self.assertEqual(len(stock_norms.stock_snapshot(db, 'parts')['products']), 2)
+            finally:
+                server.shutdown()
+                thread.join()
+
     def test_header_stock_time_and_product_mapping_navigation(self):
         monitor.Handler.change(object(), {'item': 'sku', 'name': 'Модель ABC123'}, 'add')
         with monitor.database() as db:

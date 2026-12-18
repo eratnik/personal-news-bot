@@ -19,7 +19,7 @@ def stock_url(category, **params):
     return '?' + urllib.parse.urlencode({'stock_view': category, **params})
 
 
-def summary(snapshot, category, query):
+def summary(snapshot, category, query, token=''):
     term = query.get('stock_search', [''])[0].strip()[:120]
     state = query.get('stock_status', [''])[0]
     region_filter = query.get('stock_region', [''])[0]
@@ -45,10 +45,12 @@ def summary(snapshot, category, query):
     page = int(page_raw) if page_raw.isascii() and page_raw.isdigit() and len(page_raw) <= 6 else 1
     pages = max(1, (len(products) + 49) // 50)
     page = min(max(page, 1), pages)
-    common = {'stock_search': term, 'stock_status': state, 'stock_region': region_filter,
+    archived = query.get('archived') == ['1']
+    common = {'stock_search': term, 'stock_status': state, 'stock_region': region_filter, 'archived': '1' if archived else '',
               'stock_page': str(page), 'open_regions': ','.join(map(str, sorted(expanded)))}
     regions = ''.join(f'<option value="{r["id"]}"{" selected" if region_id == r["id"] else ""}>{esc(r["name"])}</option>' for r in snapshot['regions'])
     filters = (f'<form method="get" class="fields stock-filters"><input type="hidden" name="stock_view" value="{category}">'
+               f'<input type="hidden" name="archived" value="{int(archived)}">'
                f'<input type="hidden" name="open_regions" value="{esc(common["open_regions"])}">'
                f'<label>Поиск товара<input name="stock_search" value="{esc(term)}" placeholder="Название, артикул или ID"></label>'
                f'<label>Регион<select name="stock_region"><option value="">Все</option>{regions}</select></label>'
@@ -56,7 +58,7 @@ def summary(snapshot, category, query):
                f'<option value="deficit"{" selected" if state == "deficit" else ""}>Ниже норматива</option>'
                f'<option value="incomplete"{" selected" if state == "incomplete" else ""}>Норматив не заполнен</option>'
                '</select></label><button>Применить</button></form>')
-    headings = ['<th rowspan="2" class="fixed-product">Товар</th>', '<th rowspan="2">Остаток</th>', '<th rowspan="2">Запас</th>', '<th rowspan="2">Отклонение</th>']
+    headings = ['<th rowspan="2">Выбор</th>', '<th rowspan="2" class="fixed-product">Товар</th>', '<th rowspan="2">Остаток</th>', '<th rowspan="2">Запас</th>', '<th rowspan="2">Отклонение</th>']
     subheadings = []
     region_places = {r['id']: [] for r in snapshot['regions']}
     if snapshot['products']:
@@ -76,7 +78,9 @@ def summary(snapshot, category, query):
     rows = []
     for p in products[(page - 1) * 50:page * 50]:
         detail = stock_url(category, stock_item=p['id'])
-        cells = [f'<td class="fixed-product"><a href="{esc(detail)}">{esc(p["name"])}</a>'
+        product_name = esc(p['name']) if archived else f'<a href="{esc(detail)}">{esc(p["name"])}</a>'
+        cells = [f'<td><input form="stock-selection" type="checkbox" name="product_id" value="{p["id"]}" aria-label="Выбрать {esc(p["name"])}"></td>',
+                 f'<td class="fixed-product">{product_name}'
                  f'<span class="sub">{esc(p["article"] or "Артикул не указан")}</span></td>',
                  f'<td>{display(p["stock"])}</td>', f'<td>{display(p["norm"])}</td>',
                  f'<td class="{"deficit" if p["deviation"] is not None and p["deviation"] < 0 else ""}">{display(p["deviation"], True)}</td>']
@@ -102,7 +106,14 @@ def summary(snapshot, category, query):
     else:
         date = datetime.fromtimestamp(snapshot['checked'] + 3 * 3600, timezone.utc).strftime('%d.%m.%Y %H:%M')
         warning += f'<p class="sub">Последний успешный импорт: {date} (Минск).</p>'
-    return (f'<section><h2>{title} · {len(products)}</h2>{warning}{filters}{pagination}'
+    switch = stock_url(category, archived='' if archived else '1')
+    action = 'inventory_restore_products' if archived else 'inventory_archive_products'
+    label = 'Вернуть выбранные' if archived else 'Удалить выбранные из запаса'
+    form = (f'<form id="stock-selection" method="post"><input type="hidden" name="token" value="{esc(token)}">'
+            f'<input type="hidden" name="category" value="{category}"><button name="action" value="{action}">{label}</button></form>')
+    return (f'<section><h2>{title} · {len(products)}</h2>{warning}'
+            f'<p><a href="{esc(switch)}">{"К текущим товарам" if archived else "Удалённые товары"}</a></p>'
+            f'{filters}{pagination}{form}'
             f'<div class="table watch-scroll" role="region" aria-label="Сводный запас" tabindex="0">'
             f'<table class="stock-summary"><thead><tr>{"".join(headings)}</tr><tr>{"".join(subheadings)}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
             f'{"" if rows else "<p>По выбранным условиям товаров нет.</p>"}{pagination}</section>')

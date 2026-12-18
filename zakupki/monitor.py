@@ -46,7 +46,7 @@ EDITOR_SESSION_SECONDS = 7 * 86400
 EDITOR_ACTIONS = frozenset({"add", "watch", "remove", "model_bind", "model_clear", "model_missing",
                             "stock_bind", "stock_unbind", "stock_norms", "inventory_add", "inventory_bind",
                             "inventory_ignore", "inventory_restore", "inventory_unbind", "inventory_update",
-                            "inventory_norm_save", "check_stock_mail", "stock_region_save",
+                            "inventory_norm_save", "inventory_archive_products", "inventory_restore_products", "check_stock_mail", "stock_region_save",
                             "stock_location_save", "stock_location_alias"})
 IMPORT_LIMIT = 5 * 1024 * 1024
 XLSX_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
@@ -1752,7 +1752,8 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         locations = db.execute("SELECT id,name,region_id,active FROM stock_locations ORDER BY region_id,name").fetchall() if managing_locations else []
         unknown_locations = db.execute("SELECT source_name FROM stock_unknown_locations ORDER BY source_name").fetchall() if managing_locations else []
         location_stale = state(db, "stock_locations_stale") if managing_stock or managing_locations else 0
-        stock_snapshot = inventory_norms.stock_snapshot(db, stock_category, int(OPTIONS.get('stock_max_age_hours') or 72)) if stock_category else None
+        stock_snapshot = inventory_norms.stock_snapshot(db, stock_category, int(OPTIONS.get('stock_max_age_hours') or 72),
+            archived=query.get('archived') == ['1']) if stock_category else None
         inventory_products = db.execute("""SELECT p.id,p.name,p.category,p.watch_item,l.article
             FROM inventory_products p LEFT JOIN inventory_links l ON l.product_id=p.id
             ORDER BY p.name COLLATE NOCASE,p.id""").fetchall() if managing_inventory else []
@@ -2035,6 +2036,11 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
             f'{aliases or "<p>Новых названий нет.</p>"}{alias_add}</section>')
     inventory_page = ""
     if managing_inventory:
+        preferred_category = query.get('category_pref', ['appliances'])[0]
+        if preferred_category not in {'appliances', 'parts'}:
+            preferred_category = 'appliances'
+        category_options = (f'<option value="appliances"{" selected" if preferred_category == "appliances" else ""}>Бытовая техника</option>'
+                            f'<option value="parts"{" selected" if preferred_category == "parts" else ""}>Запчасти</option>')
         filter_kind = query.get("inventory_filter", [""])[0]
         if filter_kind not in {"", "unmatched", "linked", "ignored"}:
             filter_kind = ""
@@ -2073,8 +2079,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
             if stock_search.casefold() in (p["name"] + " " + (p["article"] or "")).casefold())
         manual_add = render_form("inventory_add",
             '<label>Название товара<input name="name" required maxlength="250"></label>'
-            '<label>Раздел<select name="category"><option value="appliances">Бытовая техника</option>'
-            '<option value="parts">Запчасти</option></select></label>'
+            f'<label>Раздел<select name="category">{category_options}</select></label>'
             '<label>Артикул 1С, если известен<input name="article" maxlength="250"></label>'
             '<label>ID товара мониторинга, если связан<input name="watch_item" maxlength="120"></label>'
             '<button>Добавить товар</button>', "fields")
@@ -2105,8 +2110,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                 f'<input type="hidden" name="inventory_filter" value="{esc(filter_kind)}">'
                 f'<input type="hidden" name="stock_page" value="{page_number}">'
                 f'<label>Новый товар<input name="name" required maxlength="250" value="{esc(article["name"])}"></label>'
-                '<label>Раздел<select name="category"><option value="appliances">Бытовая техника</option>'
-                '<option value="parts">Запчасти</option></select></label><button class="quiet">Добавить</button>', "source")
+                f'<label>Раздел<select name="category">{category_options}</select></label><button class="quiet">Добавить</button>', "source")
                 if article["product_id"] is None and not article["ignored"] else "")
             row_html.append(f'<tr><td><input form="inventory-batch" type="checkbox" name="article" '
                 f'value="{esc(article["article"])}" aria-label="Выбрать {esc(article["article"])}"></td>'
@@ -2233,7 +2237,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         selected_product = next((p for p in stock_snapshot['products'] if str(p['id']) == stock_product), None)
         content = ((inventory_views.detail(selected_product, stock_category, render_form)
                     + registry_matches_view(selected_product['name'])) if selected_product else
-                   inventory_views.summary(stock_snapshot, stock_category, query))
+                   inventory_views.summary(stock_snapshot, stock_category, query, csrf_token))
     return f"""<!doctype html><html lang="ru"><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <title>Монитор закупок</title><style>
@@ -2275,7 +2279,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     .stock-summary .location-heading{{text-align:center;white-space:nowrap;max-width:240px;overflow:hidden;text-overflow:ellipsis}}
     .stock-summary thead .stock-subheading{{top:32px}}
     .stock-summary thead th{{position:sticky;top:0;z-index:2;background:#f7faf9}}
-    .stock-summary .fixed-product{{position:sticky;left:0;z-index:1;min-width:200px;background:white}}
+    .stock-summary .fixed-product{{position:sticky;left:40px;z-index:1;min-width:200px;background:white}}
     .stock-summary thead .fixed-product{{z-index:3;background:#f7faf9}}
     .stock-summary .deficit{{color:#9b2828;font-weight:700}}
     .watch-table thead th{{position:sticky;top:0;z-index:1;background:#f7faf9;
@@ -2348,8 +2352,20 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def render(self, query, error="", status=200, addition=None):
+        try:
+            pref = SimpleCookie(self.headers.get('Cookie', '')).get('inventory_category')
+            pref = pref.value if pref else ''
+        except CookieError:
+            pref = ''
+        chosen = getattr(self, 'inventory_category_choice', '')
+        if chosen in {'appliances', 'parts'}:
+            query['category_pref'] = [chosen]
+        elif pref in {'appliances', 'parts'}:
+            query.setdefault('category_pref', [pref])
         content = page(query, error, addition, editor=self.editor, csrf_token=self.csrf_token).encode("utf-8")
         self.send_response(status)
+        if chosen in {'appliances', 'parts'}:
+            self.send_header('Set-Cookie', f'inventory_category={chosen}; Max-Age=31536000; Path=/; SameSite=Lax' + ('; Secure' if self.editor else ''))
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -2430,6 +2446,20 @@ class Handler(BaseHTTPRequestHandler):
                     LOCK.release()
                 self.render({"stocks": ["1"]})
                 return
+            if action in {'inventory_archive_products', 'inventory_restore_products'}:
+                category = data.get('category', '')
+                selected = [value for key, value in pairs if key == 'product_id']
+                if any(not x.isascii() or not x.isdigit() or len(x) > 10 for x in selected):
+                    raise FormError('Выберите товары.')
+                try:
+                    with database() as db:
+                        db.execute('BEGIN IMMEDIATE')
+                        inventory.archive_products(db, [int(x) for x in selected], category,
+                            archived=action == 'inventory_archive_products')
+                except inventory.InventoryError as exc:
+                    raise FormError(str(exc)) from None
+                self.render({'stock_view': [category], 'archived': ['1'] if action == 'inventory_restore_products' else ['0']})
+                return
             if action in {"stock_region_save", "stock_location_save", "stock_location_alias"}:
                 stock_structure_change(data, action)
                 self.render({"locations": ["1"]})
@@ -2472,6 +2502,7 @@ class Handler(BaseHTTPRequestHandler):
                             if requested:
                                 inventory.attach_watch(db, product, requested)
                                 inventory_norms.sync_legacy(db, product)
+                            self.inventory_category_choice = data.get('category', '')
                         elif action == "inventory_update":
                             product = data.get("product_id", "")
                             if not product.isascii() or not product.isdigit() or len(product) > 10:

@@ -190,6 +190,15 @@ def initialize():
             db.execute("INSERT OR REPLACE INTO state VALUES ('stock_locations_seeded',1)")
         db.execute("INSERT OR IGNORE INTO stock_location_aliases(source_name,location_id) "
                    "SELECT name,id FROM stock_locations")
+        if not state(db, 'stock_kind_alias_migrated'):
+            known_types = {name: ('store' if name.startswith('Маг ') else 'warehouse') for name in LOCATIONS}
+            for loc in db.execute("SELECT id,name FROM stock_locations WHERE kind='unknown'").fetchall():
+                names = [loc['name']] + [r['source_name'] for r in db.execute(
+                    'SELECT source_name FROM stock_location_aliases WHERE location_id=?', (loc['id'],))]
+                kinds = {known_types[name] for name in names if name in known_types}
+                if len(kinds) == 1:
+                    db.execute('UPDATE stock_locations SET kind=? WHERE id=? AND kind=\'unknown\'', (kinds.pop(), loc['id']))
+            db.execute("INSERT OR REPLACE INTO state VALUES ('stock_kind_alias_migrated',1)")
         for name, code in (("Минск", "minsk"), ("Гомель", "gomel"), ("Могилёв", "mogilev")):
             db.execute("INSERT OR IGNORE INTO stock_legacy_regions(region_id,code) "
                        "SELECT id,? FROM stock_regions WHERE name=?", (code, name))

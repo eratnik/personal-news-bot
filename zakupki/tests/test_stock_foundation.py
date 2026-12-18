@@ -201,6 +201,17 @@ class StockFoundationTests(unittest.TestCase):
             self.assertEqual(types[next(name for name in LOCATIONS if name.startswith('Маг '))], 'store')
             self.assertEqual(types[next(name for name in LOCATIONS if name.startswith('Склад '))], 'warehouse')
 
+    def test_migration_classifies_renamed_locations_from_original_alias(self):
+        original = next(name for name in LOCATIONS if name.startswith('Маг '))
+        with monitor.database() as db:
+            db.execute("UPDATE stock_locations SET name='Короткое название', kind='unknown' WHERE name=?", (original,))
+            db.execute("DELETE FROM state WHERE key='stock_kind_alias_migrated'")
+            db.execute("INSERT INTO stock_locations(name,region_id,kind) VALUES('Неизвестный объект',1,'unknown')")
+        monitor.initialize()
+        with monitor.database() as db:
+            self.assertEqual(db.execute("SELECT kind FROM stock_locations WHERE name='Короткое название'").fetchone()[0], 'store')
+            self.assertEqual(db.execute("SELECT kind FROM stock_locations WHERE name='Неизвестный объект'").fetchone()[0], 'unknown')
+
     def test_repeat_initialization_preserves_synthetic_links_history_settings_and_alert_state(self):
         monitor.Handler.change(object(), {'item': 'sku', 'name': 'Модель ABC123'}, 'add')
         with monitor.database() as db:

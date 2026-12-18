@@ -1,6 +1,7 @@
 """Per-product regional and location stock targets."""
 
 import time
+import allocation
 
 
 def initialize(db):
@@ -58,6 +59,22 @@ def save_region(db, product_id, region_id, mode, region_value, values):
     sync_legacy(db, product_id)
 
 
+def save_all_regions(db, product_id, regions):
+    """Save all active regions atomically, retaining both modes' values."""
+    expected = {row['id'] for row in db.execute('SELECT id FROM stock_regions WHERE active=1')}
+    if set(regions) != expected:
+        raise ValueError('Список регионов изменился. Обновите карточку товара.')
+    db.execute('SAVEPOINT inventory_all_norms')
+    try:
+        for region_id, region in regions.items():
+            save_region(db, product_id, region_id, region['mode'], region['value'], region['locations'])
+    except Exception:
+        db.execute('ROLLBACK TO inventory_all_norms')
+        db.execute('RELEASE inventory_all_norms')
+        raise
+    db.execute('RELEASE inventory_all_norms')
+
+
 def sync_legacy(db, product_id):
     history = db.execute('SELECT watch_item FROM inventory_watch_history WHERE product_id=?', (product_id,)).fetchone()
     if not history:
@@ -70,7 +87,10 @@ def sync_legacy(db, product_id):
             locations = db.execute('''SELECT n.value FROM stock_locations l LEFT JOIN inventory_location_norms n
                 ON n.location_id=l.id AND n.product_id=? WHERE l.region_id=? AND l.active=1''',
                 (product_id, r['region_id'])).fetchall()
-            value = sum(v['value'] for v in locations) if all(v['value'] is not None for v in locations) else None
+            positive = [v['value'] for v in locations if (v['value'] or 0) > 0]
+            value = sum(positive) if positive else None
+        elif not value:
+            value = None
         values[r['code']] = value
     db.execute('''INSERT INTO stock_norms(item,minsk,gomel,mogilev) VALUES(?,?,?,?)
         ON CONFLICT(item) DO UPDATE SET minsk=excluded.minsk,gomel=excluded.gomel,mogilev=excluded.mogilev''',
@@ -87,11 +107,13 @@ def stock_snapshot(db, category, max_age_hours=72, now=None, archived=False):
     now = time.time() if now is None else now
     expired = bool(checked) and (checked > now or now - checked > max_age_hours * 3600)
     fresh = bool(checked) and not states.get('stock_locations_stale') and not expired
-    detailed = bool(states.get('stock_locations_checked')) and fresh
+    location_checked = states.get('stock_locations_checked', 0)
+    location_expired = bool(location_checked) and (location_checked > now or now - location_checked > max_age_hours * 3600)
+    detailed = bool(location_checked) and not location_expired and fresh
     regions = [dict(r) for r in db.execute('''SELECT r.id,r.name,g.code FROM stock_regions r
         LEFT JOIN stock_legacy_regions g ON g.region_id=r.id WHERE r.active=1 ORDER BY r.id''')]
     locations = {}
-    for row in db.execute('SELECT id,name,region_id FROM stock_locations WHERE active=1 ORDER BY region_id,id'):
+    for row in db.execute('SELECT id,name,region_id,kind FROM stock_locations WHERE active=1 ORDER BY region_id,id'):
         locations.setdefault(row['region_id'], []).append(dict(row))
     norms = {(r['product_id'], r['region_id']): dict(r) for r in db.execute('SELECT * FROM inventory_region_norms')}
     location_norms = {(r['product_id'], r['location_id']): r['value'] for r in db.execute('SELECT * FROM inventory_location_norms')}
@@ -113,32 +135,34 @@ def stock_snapshot(db, category, max_age_hours=72, now=None, archived=False):
             places = []
             for loc in locations.get(region['id'], []):
                 quantity = (quantities.get((row['article'], loc['id']), 0)
-                            if detailed and not (row['watch_item'] and not row['article']) else None)
+                            if detailed and row['article'] else None)
                 target = location_norms.get((row['id'], loc['id']))
-                places.append({**loc, 'stock': quantity, 'norm': target if mode == 'locations' else None,
+                places.append({**loc, 'stock': quantity, 'norm': target if mode == 'locations' and (target or 0) > 0 else None,
                                'stored_norm': target,
-                               'deviation': quantity - target if quantity is not None and target is not None and mode == 'locations' else None})
-            if not fresh or (row['watch_item'] and not row['article']):
+                               'deviation': quantity - target if quantity is not None and (target or 0) > 0 and mode == 'locations' else None})
+            if not fresh or not row['article']:
                 stock = None
             elif detailed:
                 stock = sum(place['stock'] for place in places)
             elif row['article'] and region['code']:
                 stock = legacy.get(row['article'], {}).get(region['code'], 0)
-            elif not row['article']:
-                stock = 0
             else:
                 stock = None
-            target = region_value if mode == 'region' else (
-                sum(place['norm'] for place in places) if all(place['norm'] is not None for place in places) else None)
+            positive = [place['norm'] for place in places if place['norm'] is not None]
+            target = (region_value if (region_value or 0) > 0 else None) if mode == 'region' else (
+                sum(positive) if positive else None)
             product_regions.append({**region, 'stock': stock, 'norm': target, 'mode': mode,
                 'region_value': region_value, 'places': places,
                 'deviation': stock - target if stock is not None and target is not None else None})
         product['regions'] = product_regions
         product['stock'] = sum(r['stock'] for r in product_regions) if fresh and all(r['stock'] is not None for r in product_regions) else None
-        product['norm'] = sum(r['norm'] for r in product_regions) if all(r['norm'] is not None for r in product_regions) else None
+        assigned = [r['norm'] for r in product_regions if r['norm'] is not None]
+        product['norm'] = sum(assigned) if assigned else None
         product['deviation'] = product['stock'] - product['norm'] if product['stock'] is not None and product['norm'] is not None else None
+        product['recommendation'] = allocation.calculate(product, detailed=detailed)
         result.append(product)
     return {'products': result, 'regions': regions, 'checked': checked,
             'stale': bool(states.get('stock_locations_stale')) or expired,
             'structure_stale': bool(states.get('stock_locations_stale')), 'expired': expired,
-            'max_age_hours': max_age_hours, 'detailed': detailed}
+            'max_age_hours': max_age_hours, 'detailed': detailed,
+            'location_checked': location_checked, 'location_expired': location_expired}

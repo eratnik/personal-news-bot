@@ -39,7 +39,10 @@ def summary(snapshot, category, query, token=''):
         if term.casefold() not in (p['name'] + ' ' + (p['article'] or '') + ' ' + (p['watch_item'] or '')).casefold():
             return False
         values = next((r for r in p['regions'] if r['id'] == region_id), p) if region_id else p
-        return state == '' or (state == 'deficit' and values['deviation'] is not None and values['deviation'] < 0) or (state == 'incomplete' and values['norm'] is None)
+        if state == 'deficit':
+            deficits = p['recommendation']['deficits']
+            return any(region_id is None or d['region_id'] == region_id for d in deficits)
+        return state == '' or (state == 'incomplete' and values['norm'] is None)
     products = [p for p in snapshot['products'] if filter_product(p)]
     page_raw = query.get('stock_page', ['1'])[0]
     page = int(page_raw) if page_raw.isascii() and page_raw.isdigit() and len(page_raw) <= 6 else 1
@@ -58,7 +61,7 @@ def summary(snapshot, category, query, token=''):
                f'<option value="deficit"{" selected" if state == "deficit" else ""}>Ниже норматива</option>'
                f'<option value="incomplete"{" selected" if state == "incomplete" else ""}>Норматив не заполнен</option>'
                '</select></label><button>Применить</button></form>')
-    headings = ['<th rowspan="2">Выбор</th>', '<th rowspan="2" class="fixed-product">Товар</th>', '<th rowspan="2">Остаток</th>', '<th rowspan="2">Запас</th>', '<th rowspan="2">Отклонение</th>']
+    headings = ['<th rowspan="2">Выбор</th>', '<th rowspan="2" class="fixed-product">Товар</th>', '<th rowspan="2">Остаток</th>', '<th rowspan="2">Запас</th>', '<th rowspan="2">Отклонение</th>', '<th rowspan="2">Рекомендация</th>']
     subheadings = []
     region_places = {r['id']: [] for r in snapshot['regions']}
     if snapshot['products']:
@@ -83,7 +86,8 @@ def summary(snapshot, category, query, token=''):
                  f'<td class="fixed-product">{product_name}'
                  f'<span class="sub">{esc(p["article"] or "Артикул не указан")}</span></td>',
                  f'<td>{display(p["stock"])}</td>', f'<td>{display(p["norm"])}</td>',
-                 f'<td class="{"deficit" if p["deviation"] is not None and p["deviation"] < 0 else ""}">{display(p["deviation"], True)}</td>']
+                 f'<td class="{"deficit" if p["deviation"] is not None and p["deviation"] < 0 else ""}">{display(p["deviation"], True)}</td>',
+                 f'<td>{esc(p["recommendation"]["status"])}</td>']
         for r in p['regions']:
             if region_id is not None and r['id'] != region_id:
                 continue
@@ -112,6 +116,7 @@ def summary(snapshot, category, query, token=''):
     form = (f'<form id="stock-selection" method="post"><input type="hidden" name="token" value="{esc(token)}">'
             f'<input type="hidden" name="category" value="{category}"><button name="action" value="{action}">{label}</button></form>')
     return (f'<section><h2>{title} · {len(products)}</h2>{warning}'
+            f'<p><a href="?stock_export={category}">Выгрузить рекомендации</a></p>'
             f'<p><a href="{esc(switch)}">{"К текущим товарам" if archived else "Удалённые товары"}</a></p>'
             f'{filters}{pagination}{form}'
             f'<div class="table watch-scroll" role="region" aria-label="Сводный запас" tabindex="0">'
@@ -128,19 +133,47 @@ def detail(product, category, render_form):
         locations = ''.join(f'<label>{esc(loc["name"])} · остаток {display(loc["stock"])}'
             f'<input type="number" min="0" max="100000000" name="loc_{loc["id"]}" value="{text(loc["stored_norm"])}"></label>'
             for loc in r['places'])
-        fields = (f'<input type="hidden" name="product_id" value="{product["id"]}">'
-            f'<input type="hidden" name="region_id" value="{r["id"]}">'
-            f'<input type="hidden" name="category" value="{category}">'
-            f'<label>Режим<select name="mode"><option value="region"{" selected" if mode == "region" else ""}>Норматив региона</option>'
+        fields = (f'<label>Режим<select name="mode_{r["id"]}"><option value="region"{" selected" if mode == "region" else ""}>Норматив региона</option>'
             f'<option value="locations"{" selected" if mode == "locations" else ""}>Нормативы мест хранения</option></select></label>'
-            f'<label>Норматив региона<input type="number" min="0" max="100000000" name="region_value" value="{text(r["region_value"])}"></label>'
-            f'{locations}<button>Сохранить</button>')
+            f'<label>Норматив региона<input type="number" min="0" max="100000000" name="region_value_{r["id"]}" value="{text(r["region_value"])}"></label>'
+            f'{locations}')
         forms.append(f'<details><summary>{esc(r["name"])} · остаток {display(r["stock"])} · '
                      f'норматив {display(r["norm"])} · отклонение {display(r["deviation"], True)}</summary>'
-                     f'{render_form("inventory_norm_save", fields, "fields")}</details>')
+                     f'<div class="fields">{fields}</div></details>')
+    form_content = (f'<input type="hidden" name="product_id" value="{product["id"]}">'
+                    f'<input type="hidden" name="category" value="{category}">'
+                    + ''.join(forms) + '<button>Сохранить все регионы</button>')
+    recommendation = product['recommendation']
+    has_calculation = recommendation['status'] not in ('Нет актуальных остатков', 'Нет расчёта', 'Норматив не задан')
+    price = product.get('price', {})
+    price_text = (f'<p>Закупка с подтверждённым наличием: {esc(price.get("confirmed_price") or "нет")}; '
+                  f'{esc(price.get("confirmed_supplier") or "")} · Без подтверждённого наличия: '
+                  f'{esc(price.get("unconfirmed_price") or "нет")} {esc(price.get("unconfirmed_supplier") or "")}. '
+                  f'Цель: {esc(price.get("target") or "—")} · {esc(price.get("status") or "")}</p>') if category == 'appliances' else ''
+    needs = ''
+    if has_calculation:
+        for region in product['regions']:
+            targets = ([{'name': region['name'], 'location': None, 'region_id': region['id']}]
+                       if region['mode'] == 'region' and region['norm'] is not None else
+                       [dict(p, location=p['id'], region_id=region['id']) for p in region['places'] if p['norm'] is not None])
+            for target in targets:
+                deficit = next((d for d in recommendation['deficits'] if d.get('location') == target['location']
+                                and d['region_id'] == target['region_id']), {})
+                needs += f'<li>{esc(target["name"])}: потребность {deficit.get("need", 0)}, не покрыто {deficit.get("uncovered", 0)}</li>'
+    moves = ''.join(f'<li>{esc(t["source_name"])} → {esc(t["destination_name"])}: {t["quantity"]}; '
+                    f'остаток источника {t["before"]} → {t["after"]}; '
+                    f'норматив источника {display(t["source_norm"])}; '
+                    f'регион источника {t["source_region_before"]} → {t["source_region_after"]}, '
+                    f'норматив региона {display(t["source_region_norm"])}</li>'
+                    for t in recommendation['transfers'])
     return (f'<section><p><a href="{esc(stock_url(category))}">← К сводному запасу</a></p>'
             f'<h2>{esc(product["name"])}</h2><p>Артикул: {esc(product["article"] or "не указан")}</p>'
             f'<p>Остаток: {display(product["stock"])} · Норматив: {display(product["norm"])} · '
             f'Отклонение: {display(product["deviation"], True)}</p>'
-            '<p class="sub">Пустое поле означает, что норматив не задан. Значения другого режима сохраняются.</p>'
-            f'{"".join(forms)}</section>')
+            f'<h3>{esc(recommendation["status"])}</h3><p>{esc(recommendation["reason"])}</p>'
+            f'{price_text}'
+            f'<p>Потребность: {display(recommendation["total_need"] if has_calculation else None)} · Не покрыто: {display(recommendation["uncovered"] if has_calculation else None)}</p>'
+            f'<p>Предложено со складов: {display(sum(t["quantity"] for t in recommendation["transfers"]) if has_calculation else None)}</p>'
+            f'<ul>{needs}</ul><ul>{moves}</ul><p class="sub">Перемещения являются рекомендациями и не оформляются автоматически.</p>'
+            '<p class="sub">Пустое поле и ноль означают, что норматив не задан. Значения другого режима сохраняются.</p>'
+            f'{render_form("inventory_norm_save_all", form_content)}</section>')

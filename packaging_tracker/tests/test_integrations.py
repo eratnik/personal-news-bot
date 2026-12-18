@@ -721,6 +721,12 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual((calculation['daily_payment'],calculation['overdue']),('0.02','0.00'))
             restricted=self.client.get('/api/finance',headers=self.market).json()
             self.assertNotIn('daily_payment',restricted)
+            with app.database() as db:
+                db.execute("UPDATE settings SET value='10.00' WHERE key='opening_debt'")
+            calculation=self.client.get('/api/finance',headers=self.admin).json()
+            self.assertEqual((calculation['daily_payment'],calculation['overdue']),('10.02','10.00'))
+            with app.database() as db:
+                db.execute("UPDATE settings SET value='0' WHERE key='opening_debt'")
         self.assertEqual(self.client.get('/api/prices',headers=self.admin).json(),history_before)
         book=load_workbook(BytesIO(self.client.get('/api/export/deliveries.xlsx',headers=self.admin).content),data_only=True)
         rows=list(book['История приходов'].iter_rows(min_row=2,values_only=True))

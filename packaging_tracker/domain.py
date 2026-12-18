@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP, ROUND_FLOOR
 from typing import Iterable, Sequence
 
@@ -75,6 +75,25 @@ def allocated_delivery_totals(lines: Sequence[tuple[Decimal, Decimal]]) -> list[
 
 def debt(opening: Decimal, deliveries: Iterable[Decimal], payments: Iterable[Decimal]) -> Decimal:
     return money(opening + sum(deliveries, ZERO) - sum(payments, ZERO))
+
+
+def daily_payment(opening: Decimal, deliveries: Iterable[tuple[date, Decimal]], payments: Iterable[tuple[date, Decimal]], today: date) -> tuple[Decimal, Decimal]:
+    """Return overdue and approximate daily payment, allocating payments oldest first."""
+    paid = sum((amount for day, amount in payments if day <= today), ZERO)
+    overdue = max(ZERO, opening - paid)
+    credit = max(ZERO, paid - opening)
+    daily = ZERO
+    for day, amount in sorted((d, a) for d, a in deliveries if d <= today):
+        covered = min(credit, amount)
+        credit -= covered
+        remaining = amount - covered
+        days = (day + timedelta(days=60) - today).days
+        if days < 0:
+            overdue += remaining
+        else:
+            estimated_days = max(Decimal(1), Decimal(days) * Decimal(21) / Decimal(30))
+            daily += remaining / estimated_days
+    return money(overdue), money(daily)
 
 
 def percentile(values: Sequence[Decimal], fraction: Decimal) -> Decimal:

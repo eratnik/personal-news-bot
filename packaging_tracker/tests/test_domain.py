@@ -2,7 +2,7 @@ import unittest
 from datetime import date, datetime, timezone
 from decimal import Decimal as D
 
-from domain import Movement, allocated_delivery_totals, consumption, debt, delivery_total, deviation, forecast, order_remaining
+from domain import Movement, allocated_delivery_totals, consumption, debt, delivery_total, deviation, forecast, order_remaining, daily_payment
 
 
 class DomainTests(unittest.TestCase):
@@ -32,6 +32,19 @@ class DomainTests(unittest.TestCase):
         total = delivery_total([(D(3), D('0.19'))])
         self.assertEqual(total, D('0.68'))
         self.assertEqual(debt(D('10.00'), [total], [D('2.00')]), D('8.68'))
+
+    def test_daily_payment_allocates_oldest_and_keeps_overdue_separate(self):
+        today=date(2026,3,3)
+        deliveries=[(date(2026,1,1),D(100)),(date(2026,2,15),D(420)),(date(2026,1,31),D(210)),(date(2026,4,1),D(999))]
+        payments=[(date(2026,2,1),D(120)),(date(2026,4,1),D(999))]
+        overdue,daily=daily_payment(D(50),deliveries,payments,today)
+        self.assertEqual(overdue,D('30.00'))
+        self.assertEqual(daily,D('23.98'))
+
+    def test_daily_payment_due_today_prepayment_and_opening_credit(self):
+        today=date(2026,3,2)
+        self.assertEqual(daily_payment(D(50),[(date(2026,1,1),D(100))],[],today),(D('50.00'),D('100.00')))
+        self.assertEqual(daily_payment(D(-10),[(date(2026,1,1),D(100))],[(today,D(200))],today),(D('0.00'),D('0.00')))
 
     def test_delivery_line_rounding_matches_document_total(self):
         lines=[(D(1),D('0.005')) for _ in range(100)]

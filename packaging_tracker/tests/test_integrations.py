@@ -380,6 +380,10 @@ class IntegrationTests(unittest.TestCase):
         with patch('urllib.request.urlopen',return_value=FakeResponse()):
             before=self.client.post('/api/import/plans?include_all=true',headers=self.admin).json()
             self.assertEqual(len(before['unmatched']),3)
+            by_sku={row['sku']:row for row in before['unmatched']}
+            self.assertEqual(by_sku['111']['table_packaging_id'],package)
+            self.assertEqual(by_sku['222']['table_packaging_id'],package)
+            self.assertIsNone(by_sku['333']['table_packaging_id'])
             self.assertEqual(self.client.post('/api/products/assign-skus',headers=self.admin,json=batch).status_code,200)
             after=self.client.post('/api/import/plans?include_all=true',headers=self.admin).json()
             self.assertEqual(after['unmatched'],[])
@@ -611,7 +615,25 @@ class IntegrationTests(unittest.TestCase):
         with patch('urllib.request.urlopen',return_value=FakeResponse()):
             row=self.client.post('/api/import/plans',headers=self.admin).json()['unmatched'][0]
         self.assertIsNone(row['suggested_packaging_id'])
+        self.assertIsNone(row['table_packaging_id'])
         self.assertIn('разные позиции',row['message'])
+
+    def test_ambiguous_packaging_names_are_not_auto_suggested(self):
+        self.client.post('/api/packaging',headers=self.admin,json={'name':'Коробка'})
+        self.client.post('/api/packaging',headers=self.admin,json={'name':'коробка'})
+        self.client.put('/api/settings',headers=self.admin,json={'opening_debt':'0','google_url':'https://docs.google.com/spreadsheets/d/example/edit'})
+        book=Workbook(); sheet=book.active; sheet.title='план '
+        sheet.append(['коробка','артикул','название товара','план озон','план вб','итого план'])
+        sheet.append(['КОРОБКА',999,'Новый товар',1,0,1]); data=workbook_bytes(book)
+        class FakeResponse:
+            def __enter__(self): return self
+            def __exit__(self,*args): return False
+            def read(self,*args): return data
+        with patch('urllib.request.urlopen',return_value=FakeResponse()):
+            row=self.client.post('/api/import/plans?include_all=true',headers=self.admin).json()['unmatched'][0]
+        self.assertIsNone(row['table_packaging_id'])
+        self.assertIsNone(row['suggested_packaging_id'])
+        self.assertIn('Несколько активных упаковок',row['message'])
 
     def test_migration_reports_bad_cells_preserves_duplicate_sku_products_and_is_one_time(self):
         book=Workbook();book.remove(book.active)

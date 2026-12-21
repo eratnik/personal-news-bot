@@ -54,6 +54,7 @@ EDITOR_ACTIONS = frozenset({"add", "watch", "remove", "model_bind", "model_clear
 IMPORT_LIMIT = 5 * 1024 * 1024
 XLSX_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 LOCK = threading.Lock()
+NOTIFICATION_SETTINGS_LOCK = threading.Lock()
 OPTIONS = {}
 TARGET_TYPES = {"buy": "Лимит закупки", "gap_amount": "Разница с конкурентом, BYN",
                 "gap_percent": "Разница с конкурентом, %"}
@@ -980,6 +981,14 @@ def state(db, key):
     return row[0] if row else 0
 
 
+def notification_enabled(name):
+    return enabled_value(OPTIONS.get(name, True))
+
+
+def enabled_value(value):
+    return value is not False and str(value).strip().lower() not in {'0', 'false', 'off', 'no'}
+
+
 def reserve_alerts(kind, destination, items):
     """Reserve every item before a network request; unresolved attempts are never resent automatically."""
     now = int(time.time())
@@ -1024,6 +1033,8 @@ def alert_error_outcome(exc):
 
 
 def send_goal_alerts():
+    if not notification_enabled('goal_alerts_enabled'):
+        return
     token = OPTIONS.get("goal_telegram_token")
     chat = str(OPTIONS.get("goal_telegram_chat") or "").strip()
     topic = OPTIONS.get("goal_telegram_topic_id")
@@ -1093,7 +1104,7 @@ def send_goal_alerts():
 
 def send_stock_alerts():
     """Send one stock alert per deficit episode; never repeat an unchanged deficit."""
-    if OPTIONS.get('stock_alerts_enabled', True) is False:
+    if not notification_enabled('stock_alerts_enabled'):
         return
     token = OPTIONS.get('goal_telegram_token')
     chat = str(OPTIONS.get('goal_telegram_chat') or '').strip()
@@ -2586,11 +2597,19 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         goal_ready = bool(OPTIONS.get('goal_telegram_token') and OPTIONS.get('goal_app_url') and
                           (OPTIONS.get('goal_telegram_chat') or OPTIONS.get('goal_telegram_destinations')))
         goal_status = 'настроены' if goal_ready else 'не настроены'
-        stock_status = ('выключены' if OPTIONS.get('stock_alerts_enabled', True) is False else
+        stock_status = ('выключены' if not notification_enabled('stock_alerts_enabled') else
                         'настроены' if goal_ready else 'не настроены')
-        settings_page += (f'<section><h2>Разовые уведомления</h2><p>Достижение цели: {goal_status}. '
-                          f'Новый дефицит запаса: {stock_status}. Параметры задаются в настройках приложения Home Assistant; '
-                          'расписания еженедельных рекомендаций настраиваются отдельно ниже.</p></section>')
+        if not notification_enabled('goal_alerts_enabled'):
+            goal_status = 'выключены'
+        revision = rows_revision([{'goal': int(notification_enabled('goal_alerts_enabled')),
+                                   'stock': int(notification_enabled('stock_alerts_enabled'))}], ('goal', 'stock'))
+        notification_form = render_form('notification_types_save',
+            f'<input type="hidden" name="revision" value="{esc(revision)}">'
+            f'<label><input type="checkbox" name="goal" value="1"{" checked" if notification_enabled("goal_alerts_enabled") else ""}> Достижение цели ({goal_status})</label> '
+            f'<label><input type="checkbox" name="stock" value="1"{" checked" if notification_enabled("stock_alerts_enabled") else ""}> Новый дефицит запаса ({stock_status})</label>'
+            '<p><button>Сохранить уведомления</button></p>')
+        settings_page += ('<section><h2>Разовые уведомления</h2><p>Группы и темы задаются в настройках приложения Home Assistant; '
+                          'расписания еженедельных рекомендаций настраиваются отдельно ниже.</p>' + notification_form + '</section>')
         if uncertain_alerts:
             uncertain_rows = []
             for entry in uncertain_alerts:
@@ -3260,6 +3279,22 @@ class Handler(BaseHTTPRequestHandler):
                 finish_alerts(kind, destination, [alert_item], outcome)
                 self.render({'settings': ['1']})
                 return
+            if action == 'notification_types_save':
+                with NOTIFICATION_SETTINGS_LOCK:
+                    with database() as db:
+                        db.execute('BEGIN IMMEDIATE')
+                        stored = dict(db.execute("SELECT key,value FROM settings WHERE key IN ('goal_alerts_enabled','stock_alerts_enabled')"))
+                        current = [{'goal': int(enabled_value(stored.get('goal_alerts_enabled', OPTIONS.get('goal_alerts_enabled', True)))),
+                                    'stock': int(enabled_value(stored.get('stock_alerts_enabled', OPTIONS.get('stock_alerts_enabled', True))))}]
+                        expected = rows_revision(current, ('goal', 'stock'))
+                        if not hmac.compare_digest(data.get('revision', ''), expected):
+                            raise FormError('Настройки уведомлений изменились в другом окне. Обновите страницу.')
+                        values = {'goal_alerts_enabled': '1' if data.get('goal') == '1' else '0',
+                                  'stock_alerts_enabled': '1' if data.get('stock') == '1' else '0'}
+                        db.executemany('REPLACE INTO settings VALUES(?,?)', values.items())
+                    OPTIONS.update(values)
+                self.render({'settings': ['1']})
+                return
             if action == 'shops_save_all':
                 save_market_shops(data)
                 self.render({'shops': ['1']})
@@ -3578,7 +3613,7 @@ class Handler(BaseHTTPRequestHandler):
             if data.get('action') == 'watch':
                 query['_watch_data'] = data
                 query['return'] = [data.get('return', '')]
-            if data.get('action') in {'stock_report_settings', 'stock_report_retry', 'stock_reports_save_all'}:
+            if data.get('action') in {'stock_report_settings', 'stock_report_retry', 'stock_reports_save_all', 'notification_types_save', 'alert_resolve'}:
                 query['settings'] = ['1']
                 if data.get('action') == 'stock_reports_save_all':
                     query['_reports_data'] = data
@@ -3625,7 +3660,7 @@ class Handler(BaseHTTPRequestHandler):
             elif data.get("action") == "add":
                 query["add_id"] = [data.get("item", "")]
                 query["add_name"] = [data.get("name", "")]
-            elif data.get("item") and data.get("action") not in {"stock_bind", "watch_note_save"}:
+            elif data.get("item") and data.get("action") not in {"stock_bind", "watch_note_save", "alert_resolve"}:
                 query["item"] = [data["item"]]
                 if data.get("action") in {"model_bind", "model_clear", "model_missing"}:
                     query["choose"] = ["1"]

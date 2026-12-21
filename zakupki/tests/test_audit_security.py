@@ -2,9 +2,13 @@ import hashlib
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 import unittest
+import urllib.error
+import urllib.parse
 import urllib.request
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
@@ -111,6 +115,25 @@ class AuditSecurityTests(unittest.TestCase):
                 monitor.finish_alerts('digest', 'configured', ['digest'], 'retry')
                 monitor.send_due()
                 send.assert_called_once()
+
+    def test_notification_settings_are_independent_and_conflict_checked(self):
+        revision = monitor.rows_revision([{'goal':1, 'stock':1}], ('goal', 'stock'))
+        fields = {'token':monitor.TOKEN, 'action':'notification_types_save', 'revision':revision, 'goal':'1'}
+        with ThreadingHTTPServer(('127.0.0.1', 0), monitor.Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                url = f'http://127.0.0.1:{server.server_port}/'
+                with urllib.request.urlopen(url, data=urllib.parse.urlencode(fields).encode(), timeout=5) as response:
+                    self.assertEqual(response.status, 200)
+                self.assertTrue(monitor.notification_enabled('goal_alerts_enabled'))
+                self.assertFalse(monitor.notification_enabled('stock_alerts_enabled'))
+                with self.assertRaises(urllib.error.HTTPError) as error:
+                    urllib.request.urlopen(url, data=urllib.parse.urlencode(fields).encode(), timeout=5)
+                self.assertIn('изменились в другом окне', error.exception.read().decode())
+            finally:
+                server.shutdown()
+                thread.join()
 
 
 if __name__ == '__main__':

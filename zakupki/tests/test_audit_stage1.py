@@ -136,6 +136,8 @@ class AuditStageOneTests(unittest.TestCase):
                 body = error.exception.read().decode()
                 self.assertIn('Комментарий изменился в другом окне', body)
                 self.assertIn('Мой комментарий', body)
+                self.assertIn('<p class="error" role="alert">Комментарий изменился в другом окне',
+                              body.split('class="comment-dialog"', 1)[1])
             finally:
                 server.shutdown()
                 thread.join()

@@ -1,3 +1,4 @@
+import base64
 import csv
 import hashlib
 import hmac
@@ -62,6 +63,45 @@ LAST_ERROR = ""
 MAIL_CHECK = {"checked": 0, "status": "Проверка ещё не проводилась.", "messages": []}
 URL_KEYS = ("competitor_url", "catalog_url")
 MODEL_LETTERS = str.maketrans("авексмнортху", "abekcmhoptxy")
+COMMENT_SCRIPT = r'''(() => {
+  let openDialog = null;
+  function syncDialog() {
+    const target = document.getElementById(location.hash.slice(1));
+    const dialog = (target && target.classList.contains('comment-overlay'))
+      ? target : document.querySelector('.comment-overlay.visible');
+    if (dialog) {
+      openDialog = dialog;
+      const field = dialog.querySelector('textarea');
+      if (field) field.focus({preventScroll: true});
+      return;
+    }
+    openDialog = null;
+    if (target && target.matches('tr[id]')) {
+      const link = target.querySelector('a');
+      if (link) link.focus({preventScroll: true});
+    }
+  }
+  window.addEventListener('hashchange', syncDialog);
+  document.addEventListener('keydown', (event) => {
+    if (!openDialog) return;
+    if (event.key === 'Escape') {
+      const cancel = openDialog.querySelector('[data-comment-cancel]');
+      if (cancel) { event.preventDefault(); cancel.click(); }
+      return;
+    }
+    if (event.key !== 'Tab') return;
+    const controls = Array.from(openDialog.querySelectorAll('textarea:not([disabled]), button:not([disabled]), a[href]'));
+    if (!controls.length) return;
+    const index = controls.indexOf(document.activeElement);
+    if ((!event.shiftKey && (index < 0 || index === controls.length - 1)) ||
+        (event.shiftKey && (index <= 0))) {
+      event.preventDefault();
+      controls[event.shiftKey ? controls.length - 1 : 0].focus();
+    }
+  });
+  syncDialog();
+})();'''
+COMMENT_SCRIPT_HASH = base64.b64encode(hashlib.sha256(COMMENT_SCRIPT.encode('utf-8')).digest()).decode('ascii')
 
 
 class FormError(ValueError):
@@ -2472,15 +2512,16 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         note_is_posted = comment_posted.get('item') == row['item']
         note_version = comment_posted.get('revision', note_revision(row['note'])) if note_is_posted else note_revision(row['note'])
         note_text = comment_posted.get('note', row['note']) if note_is_posted else row['note']
+        note_error = f'<p class="error" role="alert">{esc(error)}</p>' if note_is_posted and error else ''
         comment_form = render_form('watch_note_save',
             f'<input type="hidden" name="item" value="{esc(row["item"])}">'
             f'<input type="hidden" name="return" value="{esc(return_filters)}">'
             f'<input type="hidden" name="revision" value="{esc(note_version)}">'
             f'<label>Комментарий<textarea name="note" maxlength="500" rows="5">{esc(note_text)}</textarea></label>'
-            f'<div class="modal-actions"><button>Сохранить</button><a href="{esc(back_url)}">Отмена</a></div>')
+            f'<div class="modal-actions"><button>Сохранить</button><a href="{esc(back_url)}" data-comment-cancel>Отмена</a></div>')
         comment_modals.append(f'<div class="comment-overlay{" visible" if comment_posted.get("item") == row["item"] else ""}" id="{modal_id}" role="dialog" aria-modal="true" aria-labelledby="{modal_id}-title">'
             f'<div class="comment-dialog"><h2 id="{modal_id}-title">Комментарий · {esc(row["name"])}</h2>'
-            f'{comment_form}</div></div>')
+            f'{note_error}{comment_form}</div></div>')
         stock_link = (inventory_views.stock_url('appliances', stock_item=row['inventory_product_id'])
                       if row['inventory_product_id'] else '')
         stock_value = esc(row["stock_total"] if row["stock_total"] is not None else
@@ -3200,7 +3241,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     <a href="?settings=1" class="quiet settings-link" aria-label="Загрузка и настройки" title="Загрузка и настройки">⚙</a></div></header>
     {navigation}{problem}{form_problem if item else ""}
     {content}
-    </main></html>"""
+    </main><script>{COMMENT_SCRIPT}</script></html>"""
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -3237,6 +3278,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         if self.editor:
             self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; "
+                             f"script-src 'sha256-{COMMENT_SCRIPT_HASH}'; "
                              "form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
         self.send_header("Content-Length", str(len(content)))
         self.end_headers()

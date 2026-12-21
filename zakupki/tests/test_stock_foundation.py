@@ -336,6 +336,22 @@ class StockFoundationTests(unittest.TestCase):
         self.assertEqual(result['ABC123']['locations'], {'Магазин': 2, 'Склад': 3})
         self.assertEqual(result['ABC123']['regions'], {'Минск': 5})
 
+    def test_new_stock_norm_defaults_to_locations_without_changing_saved_mode(self):
+        with monitor.database() as db:
+            appliance = inventory.add_product(db, 'Техника', 'appliances')
+            part = inventory.add_product(db, 'Запчасть', 'parts')
+            region = db.execute('SELECT id FROM stock_regions ORDER BY id').fetchone()[0]
+            stock_norms.save_region(db, part, region, 'region', '7', {})
+            for category, product_id in (('appliances', appliance), ('parts', part)):
+                product = next(p for p in stock_norms.stock_snapshot(db, category)['products'] if p['id'] == product_id)
+                for entry in product['regions']:
+                    expected = 'region' if product_id == part and entry['id'] == region else 'locations'
+                    self.assertEqual(entry['mode'], expected)
+            db.execute("INSERT INTO stock_norms VALUES('test-watch',NULL,NULL,NULL)")
+            db.execute("INSERT INTO inventory_watch_history(product_id,watch_item) VALUES(?, 'test-watch')", (appliance,))
+            stock_norms.migrate_legacy(db)
+            self.assertEqual(db.execute('SELECT count(*) FROM inventory_region_norms WHERE product_id=?', (appliance,)).fetchone()[0], 0)
+
     def test_save_all_locations_is_atomic_and_rejects_stale_form(self):
         html = monitor.page({'locations': ['1']}, editor=True)
         self.assertIn('Сохранить все изменения', html)

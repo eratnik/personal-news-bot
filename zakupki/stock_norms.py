@@ -8,7 +8,7 @@ def initialize(db):
     db.executescript('''
         CREATE TABLE IF NOT EXISTS inventory_region_norms (
             product_id INTEGER NOT NULL, region_id INTEGER NOT NULL,
-            mode TEXT NOT NULL DEFAULT 'region' CHECK(mode IN ('region','locations')),
+            mode TEXT NOT NULL DEFAULT 'locations' CHECK(mode IN ('region','locations')),
             value INTEGER CHECK(value IS NULL OR value >= 0),
             PRIMARY KEY(product_id,region_id)
         );
@@ -26,7 +26,9 @@ def migrate_legacy(db):
         SELECT h.product_id,g.region_id,'region',CASE g.code
             WHEN 'minsk' THEN n.minsk WHEN 'gomel' THEN n.gomel WHEN 'mogilev' THEN n.mogilev END
         FROM inventory_watch_history h JOIN stock_norms n ON n.item=h.watch_item
-        CROSS JOIN stock_legacy_regions g''')
+        CROSS JOIN stock_legacy_regions g
+        WHERE (CASE g.code WHEN 'minsk' THEN n.minsk WHEN 'gomel' THEN n.gomel
+               WHEN 'mogilev' THEN n.mogilev END) > 0''')
 
 
 def parse_value(raw):
@@ -130,7 +132,7 @@ def stock_snapshot(db, category, max_age_hours=72, now=None, archived=False):
         product_regions = []
         for region in regions:
             settings = norms.get((row['id'], region['id']), {})
-            mode = settings.get('mode', 'region')
+            mode = settings.get('mode', 'locations')
             region_value = settings.get('value')
             places = []
             for loc in locations.get(region['id'], []):

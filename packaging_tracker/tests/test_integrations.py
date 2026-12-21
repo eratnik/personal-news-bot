@@ -112,18 +112,16 @@ class IntegrationTests(unittest.TestCase):
         self.assertIn(f'static/app.css?v={app.app.version}',page.text)
         self.assertEqual(self.client.get('/static/app.js?v='+app.app.version).headers['cache-control'],'no-cache')
 
-    def test_shortage_notification_includes_plan_shortage_without_critical_forecast(self):
+    def test_shortage_notification_includes_plan_shortage(self):
         from urllib.parse import parse_qs
         package=self.package_and_product();today=date.today().isoformat()
         self.client.post('/api/stocktakes',headers=self.worker,json={'day':today,'items':[{'packaging_id':package,'quantity':150}]})
-        order=self.client.post('/api/orders',headers=self.admin,json={'packaging_id':package,'quantity':300,'day':today}).json()['id']
-        self.client.post('/api/deliveries',headers=self.worker,json={'day':today,'items':[{'order_id':order,'quantity':300,'price':'1'}]})
         with app.database() as db:
             db.execute('INSERT INTO mp_plans(imported_at,packaging_id,ozon,wb,plan_day) VALUES(?,?,?,?,?)',('2026-01-01',package,'70','150',today))
             db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('telegram_token','fake-token'),('telegram_chat','123'),('telegram_topic_id','42')")
         row=self.client.get('/api/dashboard',headers=self.admin).json()[0]
         self.assertEqual(row['coverage'],'shortage')
-        self.assertFalse(row['critical'])
+        self.assertTrue(row['critical'])
         self.assertEqual(row['orders'],[])
         class FakeResponse:
             def __enter__(self): return self
@@ -132,7 +130,7 @@ class IntegrationTests(unittest.TestCase):
         with patch('urllib.request.urlopen',return_value=FakeResponse()) as send:
             app.check_notifications()
             payload=parse_qs(send.call_args.args[0].data.decode())
-            self.assertIn('Замер: 150 шт. · план: 220 шт.',payload['text'][0])
+            self.assertIn('Расчётный остаток на сегодня: 150 шт. · потребность до конца плана: 220 шт.',payload['text'][0])
             self.assertIn('Заявка: нет.',payload['text'][0])
             self.assertEqual(payload['message_thread_id'],['42'])
             app.check_notifications()
@@ -278,10 +276,10 @@ class IntegrationTests(unittest.TestCase):
         with patch('urllib.request.urlopen',return_value=FakeResponse()):
             preview=self.client.post('/api/import/plans',headers=self.admin).json()
             self.assertEqual(preview['changes'][0]['total'],'11')
-            response=self.client.post('/api/import/plans?apply=true&source_hash='+preview['source_hash'],headers=self.admin)
+            response=self.client.post('/api/import/plans?apply=true&plan_day='+date.today().isoformat()+'&source_hash='+preview['source_hash'],headers=self.admin)
             self.assertEqual(response.status_code,200)
             self.assertEqual(self.client.get('/api/dashboard',headers=self.admin).json()[0]['plan']['total'],'11')
-            self.assertEqual(self.client.post('/api/import/plans?apply=true&source_hash=wrong',headers=self.admin).status_code,409)
+            self.assertEqual(self.client.post('/api/import/plans?apply=true&plan_day='+date.today().isoformat()+'&source_hash=wrong',headers=self.admin).status_code,409)
 
     def test_explicit_sku_assignment_is_atomic_and_improves_plan_matching(self):
         first=self.package_and_product()
@@ -386,7 +384,7 @@ class IntegrationTests(unittest.TestCase):
             after=self.client.post('/api/import/plans?include_all=true',headers=self.admin).json()
             self.assertEqual(after['unmatched'],[])
             self.assertEqual(after['changes'][0]['total'],'16')
-            self.assertEqual(self.client.post('/api/import/plans?apply=true&source_hash='+before['source_hash'],headers=self.admin).status_code,409)
+            self.assertEqual(self.client.post('/api/import/plans?apply=true&plan_day='+date.today().isoformat()+'&source_hash='+before['source_hash'],headers=self.admin).status_code,409)
             unassigned=self.client.get('/api/products/unassigned',headers=self.admin).json()
             no_box=next(p for p in unassigned if p['sku']=='333')
             self.assertEqual(no_box['no_packaging'],1)
@@ -464,12 +462,33 @@ class IntegrationTests(unittest.TestCase):
         self.client.post('/api/stocktakes',headers=self.worker,json={'day':today,'items':[{'packaging_id':package,'quantity':40}]})
         self.client.post('/api/orders',headers=self.admin,json={'packaging_id':package,'quantity':30,'day':today})
         with app.database() as db:
-            db.execute('INSERT INTO mp_plans(imported_at,packaging_id,ozon,wb,plan_day) VALUES(?,?,?,?,?)',('2026-01-01',package,'30','20','2026-01-01'))
+            db.execute('INSERT INTO mp_plans(imported_at,packaging_id,ozon,wb,plan_day) VALUES(?,?,?,?,?)',('2026-01-01',package,'30','20',today))
         row=self.client.get('/api/dashboard',headers=self.admin).json()[0]
         self.assertEqual(row['forecast_before_plans'],'40')
-        self.assertEqual(row['forecast'],'-10')
+        self.assertAlmostEqual(float(row['forecast']),-10)
         self.assertEqual(row['coverage'],'order')
-        self.assertEqual(self.client.get('/api/plan-history',headers=self.worker).json()[0]['plan_day'],'2026-01-01')
+        self.assertEqual(self.client.get('/api/plan-history',headers=self.worker).json()[0]['plan_day'],today)
+
+    def test_plan_projection_deadline_and_export_agree(self):
+        package=self.package_and_product()
+        with patch.object(app,'local_now',return_value=datetime(2026,1,16)):
+            self.client.post('/api/stocktakes',headers=self.worker,json={'day':'2026-01-01','items':[{'packaging_id':package,'quantity':1000}]})
+            order=self.client.post('/api/orders',headers=self.admin,json={'packaging_id':package,'quantity':200,'day':'2026-01-01'}).json()['id']
+            with app.database() as db:
+                db.execute("UPDATE packaging SET monthly_consumption='600' WHERE id=?",(package,))
+                db.execute('INSERT INTO mp_plans(imported_at,packaging_id,ozon,wb,plan_day) VALUES(?,?,?,?,?)',('2026-01-01',package,'1000','350','2026-01-01'))
+            row=self.client.get('/api/dashboard',headers=self.admin).json()[0]
+            self.assertEqual(float(row['forecast_current']),550)
+            self.assertEqual(float(row['forecast']),-350)
+            self.assertEqual(row['forecast_date'],'2026-02-15')
+            self.assertEqual(row['stock_deadline'],'2026-02-03')
+            self.assertEqual(row['coverage'],'shortage')
+            self.assertTrue(row['critical'])
+            export=self.client.post('/api/export/orders-selected.xlsx',headers=self.admin,json={'order_ids':[order],'fields':['forecast','deadline']})
+            rows=list(load_workbook(BytesIO(export.content)).active.values)
+            self.assertEqual(rows[1],(-350,'2026-02-03'))
+            self.assertEqual(self.client.post('/api/import/plans?apply=true',headers=self.admin).status_code,422)
+            self.assertEqual(self.client.post('/api/import/plans?apply=true&plan_day=2026-01-17',headers=self.admin).status_code,422)
 
     def test_invoice_price_applies_by_date_and_rejects_stale_preview(self):
         package=self.package_and_product()
@@ -563,7 +582,7 @@ class IntegrationTests(unittest.TestCase):
             self.assertIn('777',[x['sku'] for x in all_rows])
             assignment=[{'name':'Товар','sku':'999','packaging_id':first}]
             self.assertEqual(self.client.post('/api/products/assign-skus',headers=self.admin,json=assignment).status_code,200)
-            self.assertEqual(self.client.post('/api/import/plans?apply=true&source_hash='+preview['source_hash'],headers=self.admin).status_code,409)
+            self.assertEqual(self.client.post('/api/import/plans?apply=true&plan_day='+date.today().isoformat()+'&source_hash='+preview['source_hash'],headers=self.admin).status_code,409)
             preview=self.client.post('/api/import/plans',headers=self.admin).json()
             self.assertEqual(preview['unmatched'],[])
             self.assertEqual({x['id']:x['total'] for x in preview['changes']}[first],'11')
@@ -571,7 +590,7 @@ class IntegrationTests(unittest.TestCase):
             wrong={**move,'expected_packaging_id':first}
             self.assertEqual(self.client.post('/api/products/assign-skus',headers=self.admin,json=[wrong]).status_code,409)
             self.assertEqual(self.client.post('/api/products/assign-skus',headers=self.admin,json=[move]).status_code,200)
-            self.assertEqual(self.client.post('/api/import/plans?apply=true&source_hash='+preview['source_hash'],headers=self.admin).status_code,409)
+            self.assertEqual(self.client.post('/api/import/plans?apply=true&plan_day='+date.today().isoformat()+'&source_hash='+preview['source_hash'],headers=self.admin).status_code,409)
             updated=self.client.post('/api/import/plans',headers=self.admin).json()
             self.assertEqual(updated['conflicts'],[])
             self.assertEqual({x['id']:x['total'] for x in updated['changes']}[first],'16')

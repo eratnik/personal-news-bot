@@ -2,10 +2,31 @@ import unittest
 from datetime import date, datetime, timezone
 from decimal import Decimal as D
 
-from domain import Movement, allocated_delivery_totals, consumption, debt, delivery_total, deviation, forecast, order_remaining, daily_payment
+from domain import Movement, allocated_delivery_totals, consumption, debt, delivery_total, deviation, forecast, plan_forecast, stock_deadline, order_remaining, daily_payment
 
 
 class DomainTests(unittest.TestCase):
+    def test_plan_forecast_uses_larger_rate_once_over_45_days(self):
+        start=date(2026,1,1); today=date(2026,1,16)
+        result=plan_forecast(D(1000),start,[],D(600),today,start,D(1350))
+        self.assertEqual(result['current'],D(550))
+        self.assertEqual(result['forecast'],D(-350))
+        self.assertEqual(result['target'],date(2026,2,15))
+        self.assertEqual(stock_deadline(result['current'],today,result['daily_rate'],result['plan_end'],D(600)),'2026-02-03')
+        lower=plan_forecast(D(1000),start,[],D(600),today,start,D(720))
+        self.assertEqual(lower['current'],D(700))
+        self.assertEqual(lower['forecast'],D(100))
+
+    def test_plan_forecast_stock_dates_deliveries_expiration_and_missing_plan(self):
+        now=date(2026,2,20)
+        result=plan_forecast(D(2000),date(2025,12,22),[Movement(date(2026,1,10),D(100)),Movement(date(2026,3,1),D(500))],D(300),now,date(2026,1,1),D(900))
+        self.assertEqual(result['current'],D(1050)) # 10 days before, 45 during, 5 after
+        self.assertEqual(result['forecast'],D(1050))
+        self.assertEqual(result['target'],now)
+        unplanned=plan_forecast(D(2000),date(2025,12,22),[],D(300),now,None,D(900))
+        self.assertEqual(unplanned['forecast'],D(1400))
+        self.assertEqual(stock_deadline(D(100),date(2026,2,10),D(20),date(2026,2,15),D(300)),'2026-02-15')
+
     def test_forecast_does_not_count_delivery_on_stock_date_or_future(self):
         movements = [Movement(date(2026, 1, 1), D(100)), Movement(date(2026, 1, 5), D(7)), Movement(date(2026, 2, 1), D(50))]
         self.assertEqual(forecast(D(10), date(2026, 1, 1), movements, D(60), date(2026, 1, 11)), D(-3))

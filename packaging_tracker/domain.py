@@ -36,6 +36,43 @@ def forecast(stock: Decimal, stock_date: date, deliveries: Iterable[Movement], m
     return stock + incoming - monthly * Decimal((today - stock_date).days) / Decimal(30)
 
 
+def plan_forecast(stock: Decimal, stock_date: date, deliveries: Iterable[Movement], monthly: Decimal, today: date, plan_day: date | None, plan_total: Decimal, stock_recorded_at: datetime | None = None) -> dict:
+    """Estimate today's stock and the balance at the end of the current plan."""
+    baseline = monthly / Decimal(30)
+    plan_end = plan_day + timedelta(days=45) if plan_day and plan_day <= today else None
+    rate = max(baseline, plan_total / Decimal(45)) if plan_end else baseline
+    incoming = sum((x.quantity for x in deliveries if x.day <= today and
+                    (x.day > stock_date or (x.day == stock_date and x.recorded_at and stock_recorded_at and x.recorded_at > stock_recorded_at))), ZERO)
+
+    def usage(start: date, end: date) -> Decimal:
+        days = max(0, (end - start).days)
+        overlap = max(0, (min(end, plan_end) - max(start, plan_day)).days) if plan_end else 0
+        return baseline * Decimal(days - overlap) + rate * Decimal(overlap)
+
+    current = stock + incoming - usage(stock_date, today)
+    target = max(today, plan_end) if plan_end else today
+    future_usage = usage(today, target)
+    result = current - future_usage
+    active_rate = rate if plan_end and today < plan_end else baseline
+    return {'current':current, 'forecast':result, 'target':target, 'daily_rate':active_rate, 'future_usage':future_usage, 'plan_end':plan_end}
+
+
+def stock_deadline(current: Decimal, today: date, daily_rate: Decimal, plan_end: date | None, monthly: Decimal) -> str:
+    if current <= 0:
+        return 'Уже не хватает'
+    try:
+        if plan_end and plan_end > today:
+            days = (plan_end - today).days
+            if daily_rate > 0 and current <= daily_rate * days:
+                return (today + timedelta(days=int(current / daily_rate))).isoformat()
+            current -= daily_rate * days
+            today = plan_end
+        baseline = monthly / Decimal(30)
+        return (today + timedelta(days=int(current / baseline))).isoformat() if baseline > 0 else 'Нет расхода'
+    except (OverflowError, ValueError):
+        return 'Не определяется'
+
+
 def deviation(stocktakes: Sequence[Movement], deliveries: Iterable[Movement], monthly: Decimal, today: date) -> Decimal | None:
     from datetime import timedelta
     samples = sorted((s for s in stocktakes if today - timedelta(days=90) <= s.day <= today), key=lambda s: s.day)

@@ -40,7 +40,7 @@ dummy_password_hash = passwords.hash(secrets.token_urlsafe(24))
 login_lock = threading.Lock()
 login_failures = {}
 bearer = HTTPBearer()
-app = FastAPI(title="Учёт упаковки", version="0.1.29",openapi_url=None)
+app = FastAPI(title="Учёт упаковки", version="0.1.30",openapi_url=None)
 app.mount('/static',StaticFiles(directory=Path(__file__).parent / 'static'),name='static')
 app.mount('/swagger-ui',StaticFiles(directory=swagger_ui_path),name='swagger-ui')
 
@@ -358,7 +358,7 @@ def update_package(package_id: int, item: Package, user=Depends(require('packagi
 
 
 from datetime import date
-from domain import Movement, decimal, delivery_total, allocated_delivery_totals, deviation, forecast, order_remaining, debt, daily_payment
+from domain import Movement, decimal, delivery_total, allocated_delivery_totals, deviation, forecast, plan_forecast, stock_deadline, order_remaining, debt, daily_payment
 
 
 class StockItem(BaseModel):
@@ -899,6 +899,8 @@ async def import_migration(file: UploadFile, apply: bool = False, allow_issues: 
 def import_plans(apply: bool = False, source_hash: str | None = None, include_all: bool = False, plan_day: date | None = None, user=Depends(require('plans','processing_view','processing_edit'))):
     if apply and user['role'] != 'admin' and 'plans' not in user['permissions']:
         raise HTTPException(403,'Нет прав на обновление планов')
+    if apply and (plan_day is None or plan_day > local_now().date()):
+        raise HTTPException(422,'Укажите дату плана не позднее сегодняшнего дня')
     import hashlib
     import re
     from urllib.request import Request, urlopen
@@ -1034,13 +1036,8 @@ def export_selected_orders(data: OrderExportInput, user=Depends(require('view'))
     for order_id in data.order_ids:
         order=orders[order_id]; package=packages.get(order['packaging_id']); deadline='Нет данных'
         forecast_value=package.get('forecast') if package else None
-        if forecast_value is not None:
-            value=decimal(forecast_value); monthly=decimal(package['monthly_consumption'])
-            if value <= 0: deadline='Уже не хватает'
-            elif monthly <= 0: deadline='Нет расхода'
-            else:
-                try: deadline=(local_now().date()+timedelta(days=int(value*30/monthly))).isoformat()
-                except (OverflowError,ValueError): deadline='Не определяется'
+        if package:
+            deadline=package.get('stock_deadline') or 'Нет данных'
         values={'packaging':order['packaging_name'],'quantity':float(decimal(order['quantity'])),
                 'day':order['day'],'note':order['note'],'remaining':float(decimal(order['remaining'])),
                 'plan':float(decimal(package['plan']['total'])) if package and package['plan'] else None,
@@ -1165,7 +1162,7 @@ def check_notifications(daily=False):
             name=' '.join(item['name'].split())
             line = f"• {name}\r\nПрогноз: {notification_number(item['forecast'])} шт. · расход: {notification_number(item['monthly_consumption'])} шт./мес."
             if item.get('coverage') == 'shortage':
-                line += f"\r\nЗамер: {notification_number(item['stock']['quantity'])} шт. · план: {notification_number(item['plan']['total'])} шт."
+                line += f"\r\nРасчётный остаток на сегодня: {notification_number(item['forecast_current'])} шт. · потребность до конца плана: {notification_number(item['remaining_demand'])} шт."
             if item['orders']:
                 details=[f"{notification_number(o['remaining'])} шт. от {o['day']}" for o in item['orders'][:5]]
                 if len(item['orders'])>5:
@@ -1370,13 +1367,22 @@ def dashboard(user=Depends(require('view'))):
             item['orders'] = [{**dict(order),'remaining':str(remaining(db,order))} for order in orders if remaining(db,order)>0]
             item['forecast_before_plans'] = item['forecast']
             item['coverage'] = None
-            if stock and plan:
-                demand = decimal(plan['ozon']) + decimal(plan['wb'])
-                item['forecast'] = str(decimal(item['forecast']) - demand)
-                item['critical'] = decimal(item['forecast']) < decimal(package['monthly_consumption']) * Decimal(20) / Decimal(30)
-                measured = decimal(stock['quantity'])
+            item['stock_deadline'] = None
+            if stock:
+                plan_date = date.fromisoformat(plan['plan_day']) if plan and plan['plan_day'] else None
+                total = decimal(item['plan']['total']) if plan else Decimal(0)
+                projection = plan_forecast(decimal(stock['quantity']),date.fromisoformat(stock['day']),movements,monthly,local_now().date(),plan_date,total,datetime.fromisoformat(stock['created_at']) if stock['created_at'] else None)
+                item['forecast_current'] = str(projection['current'])
+                item['forecast'] = str(projection['forecast'])
+                item['forecast_date'] = projection['target'].isoformat()
+                item['critical'] = projection['forecast'] < projection['daily_rate'] * Decimal(20) or projection['forecast'] < 0
+                item['stock_deadline'] = stock_deadline(projection['current'],local_now().date(),projection['daily_rate'],projection['plan_end'],monthly)
+                demand = projection['future_usage']
+                item['remaining_demand'] = str(demand)
+                measured = projection['current']
                 ordered = sum((decimal(o['remaining']) for o in item['orders']),Decimal(0))
-                item['coverage'] = 'stock' if measured >= demand else ('order' if measured + ordered >= demand else 'shortage')
+                if plan_date and projection['plan_end'] and local_now().date() < projection['plan_end']:
+                    item['coverage'] = 'stock' if measured >= demand else ('order' if measured + ordered >= demand else 'shortage')
             item['products'] = [dict(p) for p in db.execute('SELECT id,name,sku,note FROM products WHERE packaging_id=? ORDER BY name',(package['id'],))]
             last_delivery=db.execute('SELECT d.day,di.quantity FROM delivery_items di JOIN deliveries d ON d.id=di.delivery_id WHERE di.packaging_id=? AND d.day<=? ORDER BY d.day DESC,d.id DESC,di.id DESC LIMIT 1',(package['id'],local_now().date().isoformat())).fetchone()
             item['last_delivery']=dict(last_delivery) if last_delivery else None

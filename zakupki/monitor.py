@@ -156,6 +156,14 @@ def initialize():
             CREATE TABLE IF NOT EXISTS editor_sessions (
                 id_hash TEXT PRIMARY KEY, expires INTEGER NOT NULL, csrf TEXT NOT NULL, account_tag BLOB NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS editor_login_failures (
+                account_hash TEXT PRIMARY KEY, failures INTEGER NOT NULL,
+                window_start INTEGER NOT NULL, blocked_until INTEGER NOT NULL, updated INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS editor_login_events (
+                day TEXT NOT NULL, result TEXT NOT NULL, count INTEGER NOT NULL,
+                PRIMARY KEY(day,result)
+            );
             CREATE TABLE IF NOT EXISTS goal_alerts (
                 chat TEXT NOT NULL, item TEXT NOT NULL, target_type TEXT NOT NULL, target INTEGER NOT NULL,
                 PRIMARY KEY(chat,item)
@@ -351,12 +359,23 @@ def ingest(raw):
     return len(offers)
 
 
+def validate_feed_url(url):
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme.lower() != 'https' or not parts.hostname or parts.username is not None or parts.password is not None:
+        raise ValueError('A valid HTTPS feed URL without embedded credentials is required')
+
+
+class FeedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        validate_feed_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def download(url):
-    if urllib.parse.urlsplit(url).scheme != "https":
-        raise ValueError("HTTPS is required")
-    with urllib.request.urlopen(url, timeout=30) as response:
-        if urllib.parse.urlsplit(response.url).scheme != "https":
-            raise ValueError("HTTPS is required")
+    validate_feed_url(url)
+    opener = urllib.request.build_opener(FeedRedirectHandler())
+    with opener.open(url, timeout=30) as response:
+        validate_feed_url(response.url)
         raw = response.read(LIMIT + 1)
     if len(raw) > LIMIT:
         raise ValueError("Feed too large")
@@ -2196,6 +2215,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         if stock_category == 'appliances':
             enrich_stock_prices(db, stock_snapshot, rows)
         report_settings = [dict(r) for r in db.execute('SELECT * FROM stock_report_settings ORDER BY category')] if managing_settings and not editor else []
+        login_events = [dict(r) for r in db.execute('SELECT day,result,count FROM editor_login_events ORDER BY day DESC,result LIMIT 14')] if managing_settings and not editor else []
         report_jobs = [dict(r) for r in db.execute('''SELECT id,category,scheduled,status,error,updated FROM stock_report_outbox
             WHERE id IN (SELECT max(id) FROM stock_report_outbox GROUP BY category)
                OR status IN ('failed','uncertain','pending') ORDER BY id DESC LIMIT 50''')] if managing_settings and not editor else []
@@ -2453,6 +2473,10 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                      '<li><a href="?manage_inventory=1">Товары и сопоставления</a></li>'
                      '<li><a href="?add=1">Добавить товар и импортировать избранное</a></li>'
                      f'{location_settings}</ul></section>{administration}')
+    if managing_settings and not editor:
+        event_rows = ''.join(f'<li>{esc(row["day"])} · {"ограничено" if row["result"] == "blocked" else "ошибка входа"}: {row["count"]}</li>' for row in login_events)
+        settings_page += ('<section><h2>Попытки внешнего входа</h2><p class="sub">Счётчики за 7 дней без паролей и имён пользователей.</p>'
+                          + (f'<ul>{event_rows}</ul>' if event_rows else '<p>Ошибок входа не зарегистрировано.</p>') + '</section>')
     if report_settings:
         labels = ('Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс')
         forms = []
@@ -3683,6 +3707,34 @@ class Handler(BaseHTTPRequestHandler):
             OPTIONS.update(values)
 
 
+def check_editor_login(name, digest, credentials, now=None):
+    """Rate-limit each account independently, including across application restarts."""
+    now = int(time.time()) if now is None else now
+    key = hashlib.sha256(name.encode()).hexdigest()
+    with database() as db:
+        db.execute('BEGIN IMMEDIATE')
+        db.execute('DELETE FROM editor_login_failures WHERE updated<?', (now - 7 * 86400,))
+        today = datetime.fromtimestamp(now, stock_delivery.MINSK).strftime('%Y-%m-%d')
+        oldest = datetime.fromtimestamp(now - 7 * 86400, stock_delivery.MINSK).strftime('%Y-%m-%d')
+        db.execute('DELETE FROM editor_login_events WHERE day<?', (oldest,))
+        row = db.execute('SELECT * FROM editor_login_failures WHERE account_hash=?', (key,)).fetchone()
+        if row and row['blocked_until'] > now:
+            db.execute("INSERT INTO editor_login_events VALUES(?, 'blocked', 1) ON CONFLICT(day,result) DO UPDATE SET count=count+1", (today,))
+            return 'blocked'
+        valid = any(secrets.compare_digest(digest, entry) for entry in credentials)
+        if valid:
+            db.execute('DELETE FROM editor_login_failures WHERE account_hash=?', (key,))
+            return 'ok'
+        count = row['failures'] + 1 if row and now - row['window_start'] < 900 else 1
+        start = row['window_start'] if row and now - row['window_start'] < 900 else now
+        blocked = now + 300 if count >= 5 else 0
+        db.execute('INSERT OR REPLACE INTO editor_login_failures VALUES(?,?,?,?,?)', (key, count, start, blocked, now))
+        db.execute("INSERT INTO editor_login_events VALUES(?, 'invalid', 1) ON CONFLICT(day,result) DO UPDATE SET count=count+1", (today,))
+        db.execute('DELETE FROM editor_login_failures WHERE account_hash IN '
+                   '(SELECT account_hash FROM editor_login_failures ORDER BY updated DESC LIMIT -1 OFFSET 5000)')
+        return 'invalid'
+
+
 class EditorHandler(Handler):
     editor = True
     proxy_ip = None
@@ -3771,7 +3823,11 @@ class EditorHandler(Handler):
         except (ValueError, OSError):
             self.login_page("Проверьте данные и попробуйте снова.", 400)
             return
-        if not any(secrets.compare_digest(digest, entry) for entry in self.credentials):
+        login_result = check_editor_login(name, digest, self.credentials)
+        if login_result == 'blocked':
+            self.login_page("Слишком много попыток для этого пользователя. Повторите через несколько минут.", 429)
+            return
+        if login_result != 'ok':
             self.login_page("Неверный логин или пароль.", 401)
             return
         session_id = secrets.token_urlsafe(32)

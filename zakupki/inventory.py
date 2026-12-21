@@ -75,11 +75,7 @@ def add_product(db, name, category, watch_item=None, article=None):
             db.execute('INSERT INTO inventory_watch_history(watch_item,product_id) VALUES(?,?)',
                        (watch_item, product_id))
         if article:
-            if db.execute('SELECT 1 FROM inventory_links WHERE article=?', (article,)).fetchone():
-                raise InventoryError('Артикул уже связан с другим товаром.')
-            db.execute('INSERT INTO inventory_links(article,product_id) VALUES(?,?)', (article, product_id))
-            if watch_item:
-                db.execute('INSERT INTO stock_bindings(article,item) VALUES(?,?)', (article, watch_item))
+            bind_article(db, article, product_id)
         return product_id
     except sqlite3.IntegrityError:
         raise InventoryError('Товар мониторинга уже связан с другой позицией.') from None

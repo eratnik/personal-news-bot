@@ -336,6 +336,40 @@ class StockFoundationTests(unittest.TestCase):
         self.assertEqual(result['ABC123']['locations'], {'Магазин': 2, 'Склад': 3})
         self.assertEqual(result['ABC123']['regions'], {'Минск': 5})
 
+    def test_manual_1c_id_survives_absent_then_present_reports(self):
+        article = '000123456'
+        with monitor.database() as db:
+            product_id = inventory.add_product(db, 'Новая запчасть', 'parts', article=article)
+            region = db.execute('SELECT id FROM stock_regions ORDER BY id').fetchone()[0]
+            stock_norms.save_region(db, product_id, region, 'region', '4', {})
+        monitor.import_stock(workbook([{'A': name} for name in LOCATIONS]))
+        with monitor.database() as db:
+            product = stock_norms.stock_snapshot(db, 'parts')['products'][0]
+            self.assertEqual((product['article'], product['stock'], product['norm']), (article, 0, 4))
+        awaiting = monitor.page({'manage_inventory': ['1'], 'stock_q': [article], 'inventory_added': [str(product_id)]})
+        self.assertIn('Ожидает появления в отчёте 1С', awaiting)
+        self.assertIn('сохранён, в том числе для будущих отчётов', awaiting)
+        rows = []
+        for i, name in enumerate(LOCATIONS):
+            rows.append({'A': name})
+            if i == 0:
+                rows.append({'A': article, 'D': 'Новая запчасть', 'R': '3'})
+        monitor.import_stock(workbook(rows))
+        with monitor.database() as db:
+            product = stock_norms.stock_snapshot(db, 'parts')['products'][0]
+            self.assertEqual((product['article'], product['stock'], product['norm']), (article, 3, 4))
+        page = monitor.page({'manage_inventory': ['1'], 'stock_q': [article]})
+        self.assertIn(article, page)
+        self.assertIn(f'name="product_article_{product_id}"', page)
+        self.assertNotIn('Ожидает появления в отчёте 1С', page)
+
+    def test_explicit_manual_add_restores_previously_ignored_article(self):
+        with monitor.database() as db:
+            db.execute("INSERT INTO inventory_ignored VALUES('FUTURE-ID')")
+            product_id = inventory.add_product(db, 'Товар', 'parts', article='FUTURE-ID')
+            self.assertIsNone(db.execute("SELECT 1 FROM inventory_ignored WHERE article='FUTURE-ID'").fetchone())
+            self.assertEqual(db.execute("SELECT product_id FROM inventory_links WHERE article='FUTURE-ID'").fetchone()[0], product_id)
+
     def test_new_stock_norm_defaults_to_locations_without_changing_saved_mode(self):
         with monitor.database() as db:
             appliance = inventory.add_product(db, 'Техника', 'appliances')
@@ -461,6 +495,7 @@ class StockFoundationTests(unittest.TestCase):
             fields[f'product_name_{row["id"]}'] = 'Новое ' + row['name']
             fields[f'product_category_{row["id"]}'] = 'parts'
             fields[f'product_watch_{row["id"]}'] = ''
+            fields[f'product_article_{row["id"]}'] = 'FUTURE-ID' if row['id'] == a else ''
         invalid = dict(fields)
         invalid[f'product_category_{b}'] = 'invalid'
         with ThreadingHTTPServer(('127.0.0.1', 0), monitor.Handler) as server:
@@ -475,12 +510,26 @@ class StockFoundationTests(unittest.TestCase):
                     self.assertEqual(db.execute('SELECT name FROM inventory_products WHERE id=?', (a,)).fetchone()[0], 'Первый')
                 with urllib.request.urlopen(url, data=urllib.parse.urlencode(fields).encode(), timeout=5) as response:
                     self.assertEqual(response.status, 200)
+                with monitor.database() as db:
+                    updated = db.execute('''SELECT p.id,p.name,p.category,p.watch_item,l.article FROM inventory_products p
+                        LEFT JOIN inventory_links l ON l.product_id=p.id ORDER BY p.name COLLATE NOCASE,p.id''').fetchall()
+                duplicate = {'token': monitor.TOKEN, 'action': 'inventory_update_all', 'stock_q': '',
+                             'revision': monitor.rows_revision(updated, ('id', 'name', 'category', 'watch_item', 'article'))}
+                for row in updated:
+                    duplicate[f'product_name_{row["id"]}'] = row['name']
+                    duplicate[f'product_category_{row["id"]}'] = row['category']
+                    duplicate[f'product_watch_{row["id"]}'] = ''
+                    duplicate[f'product_article_{row["id"]}'] = 'FUTURE-ID'
+                with self.assertRaises(urllib.error.HTTPError) as error:
+                    urllib.request.urlopen(url, data=urllib.parse.urlencode(duplicate).encode(), timeout=5)
+                self.assertIn('уже связан с другим товаром', error.exception.read().decode())
             finally:
                 server.shutdown()
                 thread.join()
         with monitor.database() as db:
             self.assertEqual(db.execute('SELECT name FROM inventory_products WHERE id=?', (a,)).fetchone()[0], 'Новое Первый')
             self.assertEqual(db.execute('SELECT name FROM inventory_products WHERE id=?', (b,)).fetchone()[0], 'Новое Второй')
+            self.assertEqual(db.execute("SELECT product_id FROM inventory_links WHERE article='FUTURE-ID'").fetchone()[0], a)
 
     def test_inventory_state_filter_distinguishes_product_categories(self):
         with monitor.database() as db:

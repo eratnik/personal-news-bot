@@ -1007,8 +1007,10 @@ def finish_alerts(kind, destination, items, outcome):
                 if kind == 'goal':
                     db.execute('REPLACE INTO stock_goal_alerts VALUES(?,?,?,?)',
                                (destination, item, row['target_type'], row['target']))
-                else:
+                elif kind == 'stock':
                     db.execute('INSERT OR IGNORE INTO stock_deficit_alerts VALUES(?,?)', (destination, int(item)))
+                elif kind == 'digest':
+                    db.execute("REPLACE INTO state VALUES('digest',?)", (row['target'],))
             if outcome in {'sent', 'retry'}:
                 db.execute('DELETE FROM alert_delivery_attempts WHERE kind=? AND destination=? AND item=?',
                            (kind, destination, item))
@@ -1205,7 +1207,14 @@ def send_due():
             lines.append(block)
         if len(lines) - 1 < len(candidates):
             lines.append(footer)
-        deliver("\n\n".join(lines))
+        if not reserve_alerts('digest', 'configured', [('digest', '', now)]):
+            return
+        try:
+            deliver("\n\n".join(lines))
+        except Exception as exc:
+            finish_alerts('digest', 'configured', ['digest'], alert_error_outcome(exc))
+            raise
+        finish_alerts('digest', 'configured', ['digest'], 'sent')
     with database() as db:
         db.execute("REPLACE INTO state VALUES('digest',?)", (now,))
 
@@ -2590,7 +2599,10 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                           f'<input type="hidden" name="item" value="{esc(entry["item"])}">')
                 buttons = (render_form('alert_resolve', fields + '<input type="hidden" name="outcome" value="sent"><button class="quiet">Отметить доставленным</button>')
                            + render_form('alert_resolve', fields + '<input type="hidden" name="outcome" value="retry"><button class="quiet">Повторить отправку</button>'))
-                uncertain_rows.append(f'<li>{"Цель" if entry["kind"] == "goal" else "Запас"} · {esc(entry["product_name"])} · группа/тема {esc(entry["destination"])} {buttons}</li>')
+                kind_label = {'goal': 'Цель', 'stock': 'Запас', 'digest': 'Периодическая сводка'}.get(entry['kind'], 'Уведомление')
+                details = (f' · {esc(entry["product_name"])} · группа/тема {esc(entry["destination"])}'
+                           if entry['kind'] != 'digest' else '')
+                uncertain_rows.append(f'<li>{kind_label}{details} {buttons}</li>')
             settings_page += ('<section><h2>Неизвестный результат уведомлений</h2><p>Проверьте группу: сообщение могло прийти. '
                               'Только после проверки отметьте доставку или разрешите повтор.</p><ul>' + ''.join(uncertain_rows) + '</ul></section>')
     if report_settings:
@@ -3238,7 +3250,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if action == 'alert_resolve':
                 kind, destination, alert_item, outcome = (data.get(key, '') for key in ('kind', 'destination', 'item', 'outcome'))
-                if kind not in {'goal', 'stock'} or outcome not in {'sent', 'retry'} or not destination or not alert_item:
+                if kind not in {'goal', 'stock', 'digest'} or outcome not in {'sent', 'retry'} or not destination or not alert_item:
                     raise FormError('Уведомление не найдено.')
                 with database() as db:
                     exists = db.execute("SELECT 1 FROM alert_delivery_attempts WHERE kind=? AND destination=? AND item=? AND status='uncertain'",

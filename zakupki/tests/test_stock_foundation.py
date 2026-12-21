@@ -669,6 +669,48 @@ class StockFoundationTests(unittest.TestCase):
             self.assertEqual((row['filename'], row['status'], row['imported']),
                              ('stock.xlsx', 'Импортировано артикулов: 1', 1))
 
+    def test_mail_rescan_keeps_import_result_and_distinguishes_uidvalidity(self):
+        rows = []
+        for location in LOCATIONS:
+            rows.extend([{'A': location}, {'A': 'ABC123', 'D': 'Товар', 'R': '1'}])
+        message = EmailMessage()
+        message['From'] = 'sender@example.test'
+        message['Subject'] = 'report'
+        message.set_content('report')
+        message.add_attachment(workbook(rows), maintype='application', subtype='octet-stream', filename='stock.xlsx')
+        raw = message.as_bytes()
+        class FakeMailbox:
+            validity = b'10'
+            body_reads = 0
+            def login(self, *args): pass
+            def select(self, *args, **kwargs): return 'OK', []
+            def response(self, name): return 'UIDVALIDITY', [self.validity]
+            def uid(self, operation, uid, query=None):
+                if operation == 'search': return 'OK', [b'7']
+                if 'HEADER.FIELDS' in query:
+                    return 'OK', [(f'RFC822.SIZE {len(raw)}'.encode(), b'From: sender@example.test\r\nSubject: report\r\n\r\n')]
+                self.body_reads += 1
+                return 'OK', [(b'body', raw)]
+            def logout(self): pass
+        mailbox = FakeMailbox()
+        received = int(time.time()) - 20
+        options = {'stock_imap_host': 'example.test', 'stock_imap_user': 'user',
+                   'stock_imap_password': 'test', 'stock_mail_sender': 'sender@example.test'}
+        with patch.dict(monitor.OPTIONS, options, clear=True), \
+             patch.object(monitor.imaplib, 'IMAP4_SSL', return_value=mailbox), \
+             patch.object(monitor.imaplib, 'Internaldate2tuple', return_value=time.localtime(received)):
+            monitor.poll_stock_mail()
+            monitor.initialize()
+            monitor.poll_stock_mail()
+            self.assertEqual(mailbox.body_reads, 1)
+            self.assertEqual(monitor.MAIL_CHECK['messages'][0]['status'], 'Уже загружено')
+            mailbox.validity = b'11'
+            monitor.poll_stock_mail()
+        with monitor.database() as db:
+            events = db.execute('SELECT validity,imported,filename FROM stock_mail_events ORDER BY validity').fetchall()
+            self.assertEqual([(r['validity'], r['imported']) for r in events], [('10', 1), ('11', 0)])
+            self.assertEqual(events[0]['filename'], 'stock.xlsx')
+
     def test_large_zeroing_is_visible_without_rejecting_full_report(self):
         rows = []
         for location in LOCATIONS:

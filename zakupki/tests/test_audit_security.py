@@ -2,6 +2,7 @@ import hashlib
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 import urllib.request
 from pathlib import Path
@@ -90,6 +91,26 @@ class AuditSecurityTests(unittest.TestCase):
                 self.assertEqual(target.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
             finally:
                 target.close()
+
+    def test_digest_timeout_is_not_resent_without_review(self):
+        now = int(time.time())
+        with monitor.database() as db:
+            db.execute("INSERT OR REPLACE INTO state VALUES('digest',?)", (now - 4*86400,))
+            db.execute("INSERT OR REPLACE INTO state VALUES('checked',?)", (now,))
+        row = {'item':'SKU', 'name':'Товар', 'buy':100, 'market':None, 'target':None,
+               'target_type':'buy', 'buy_supplier':'supplier', 'previous_buy':None, 'low_90':None}
+        with patch.dict(monitor.OPTIONS, {'telegram_token':'test', 'telegram_chat':'-1'}, clear=True), \
+             patch.object(monitor, 'results', return_value=[row]), \
+             patch.object(monitor, 'decision', return_value=('Сигнал', 1)):
+            with patch.object(monitor, 'deliver', side_effect=TimeoutError()):
+                with self.assertRaises(TimeoutError):
+                    monitor.send_due()
+            with patch.object(monitor, 'deliver') as send:
+                monitor.send_due()
+                send.assert_not_called()
+                monitor.finish_alerts('digest', 'configured', ['digest'], 'retry')
+                monitor.send_due()
+                send.assert_called_once()
 
 
 if __name__ == '__main__':

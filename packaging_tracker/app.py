@@ -40,7 +40,7 @@ dummy_password_hash = passwords.hash(secrets.token_urlsafe(24))
 login_lock = threading.Lock()
 login_failures = {}
 bearer = HTTPBearer()
-app = FastAPI(title="Учёт упаковки", version="0.1.30",openapi_url=None)
+app = FastAPI(title="Учёт упаковки", version="0.1.31",openapi_url=None)
 app.mount('/static',StaticFiles(directory=Path(__file__).parent / 'static'),name='static')
 app.mount('/swagger-ui',StaticFiles(directory=swagger_ui_path),name='swagger-ui')
 
@@ -939,7 +939,9 @@ def import_plans(apply: bool = False, source_hash: str | None = None, include_al
         by_name = {}
         for product in products:
             by_name.setdefault(key(product['name']),set()).add(product['packaging_id'])
-        by_package = {key(p['name']):p['id'] for p in packages}
+        by_package = {}
+        for package in packages:
+            by_package.setdefault(key(package['name']),set()).add(package['id'])
         totals = {p['id']:[Decimal(0),Decimal(0)] for p in packages}
         package_names = {p['id']:p['name'] for p in packages}
         unmatched = []
@@ -953,6 +955,7 @@ def import_plans(apply: bool = False, source_hash: str | None = None, include_al
                 if row['ozon'] or row['wb'] or include_all:
                     suggestion = None
                     suggestion_source = None
+                    table_suggestion = None
                     if package_id is not None:
                         reason = 'Артикул найден, но упаковка находится в архиве'
                     elif row['sku'] and key(row['sku']) in by_sku:
@@ -965,7 +968,8 @@ def import_plans(apply: bool = False, source_hash: str | None = None, include_al
                         reason = 'Артикул не найден; такой упаковки нет среди активных'
                     if package_id is None and row['sku']:
                         names = {p for p in by_name.get(key(row['name']),set()) if p in totals}
-                        box_id = by_package.get(key(row['packaging']))
+                        matches = by_package.get(key(row['packaging']),set())
+                        box_id = next(iter(matches)) if len(matches) == 1 else None
                         if names and box_id is not None and box_id not in names:
                             reason = 'Название товара и упаковка в таблице указывают на разные позиции'
                         elif len(names) == 1:
@@ -977,10 +981,15 @@ def import_plans(apply: bool = False, source_hash: str | None = None, include_al
                         if suggestion is not None:
                             reason = 'Проверьте предложенную упаковку для товара'
                             matching['suggested_'+suggestion_source] += 1
+                            if suggestion == box_id:
+                                table_suggestion = box_id
+                        elif len(matches) > 1:
+                            reason = 'Несколько активных упаковок с таким названием; выберите упаковку вручную'
                     unmatched.append({'row':row['row'],'sku':row['sku'],'name':row['name'],'packaging':row['packaging'],
                                       'ozon':str(row['ozon']),'wb':str(row['wb']),'message':reason,
                                       'linkable':bool(row['sku'] and row['name'] and package_id is None),
-                                      'suggested_packaging_id':suggestion,'suggestion_source':suggestion_source})
+                                      'suggested_packaging_id':suggestion,'suggestion_source':suggestion_source,
+                                      'table_packaging_id':table_suggestion})
                 continue
             if row['ozon'] or row['wb']:
                 matching['sku'] += 1

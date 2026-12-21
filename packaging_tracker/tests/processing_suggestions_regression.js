@@ -29,6 +29,7 @@ vm.createContext(context);vm.runInContext(source.slice(start,end),context);
 (async()=>{
   await context.renderProcessing();
   assert(node('#workspace').innerHTML.includes('Предложение из таблицы'));
+  assert(node('#workspace').innerHTML.includes('После сохранения связей обновите планы'));
   assert(node('#workspace').innerHTML.includes('value="10" selected'));
   await node('#processing-save').onclick();
   assert.strictEqual(calls.length,0); // Untouched proposals must never be saved implicitly.

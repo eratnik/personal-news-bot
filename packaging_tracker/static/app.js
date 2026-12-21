@@ -223,24 +223,43 @@ async function renderProcessing(){
     const data=await json('api/import/plans?include_all=true',{method:'POST'});state.processing=data.unmatched||[];
     const options=(chosen='')=>`<option value="" ${chosen===''?'selected':''}>Не привязывать</option><option value="none" ${chosen==='none'?'selected':''}>Без упаковки</option>`+state.dashboard.map(p=>`<option value="${p.id}" ${String(p.id)===String(chosen)?'selected':''}>${esc(p.name)}</option>`).join('');
     const editable=can('processing_edit'),modified=new Set();let saving=false;
-    const rows=state.processing.map((x,i)=>{const suggestion=x.table_packaging_id&&state.dashboard.find(p=>p.id===x.table_packaging_id),chosen=suggestion?String(suggestion.id):'';return `<tr data-scroll-key="processing-${esc(x.row)}"><td>${x.linkable&&editable?`<input type="checkbox" data-select-processing="${i}" aria-label="Выбрать ${esc(x.name)}">`:'—'}</td><td>${esc(x.sku||'—')}</td><td>${esc(x.name||'—')}</td><td>${esc(x.packaging||'—')}</td><td>${esc(x.message)}</td><td>${x.linkable&&editable?`<div class="processing-choice"><select data-processing="${i}" aria-label="Упаковка для ${esc(x.name)}">${options(chosen)}</select><button type="button" class="processing-confirm" data-confirm-processing="${i}" title="Подтвердить выбранную упаковку" aria-label="Подтвердить упаковку для ${esc(x.name)}">✓</button></div>${suggestion?'<span class="muted small">Предложение из таблицы — ожидает подтверждения</span>':''}`:suggestion?`${esc(suggestion.name)} <span class="muted small">(предложение)</span>`:'—'}</td></tr>`;}).join('');
-    $('#workspace').innerHTML=`<p>Строк для обработки: ${state.processing.length}. Предложенные связи сохраняются после подтверждения.</p><div class="actions processing-batch" ${editable?'':'hidden'}><label class="checkbox-label"><input type="checkbox" id="processing-select-all"> Выбрать все доступные</label><button id="processing-confirm-selected" class="primary" type="button">Подтвердить привязку выбранных</button><label>Привязать выбранные к упаковке<select id="processing-batch-target">${options()}</select></label><button id="processing-apply-batch" type="button">Применить к выбранным</button><button id="processing-save" type="button">Сохранить изменённые связи</button>${can('plans')?'<button data-action="plans-preview">Обновить планы</button>':''}</div>${table(['Выбор','Артикул','Товар','Упаковка в таблице','Причина','Упаковка'],rows)}`;
-    if(!editable)return;
+    const rows=state.processing.map((x,i)=>{const suggestion=x.table_packaging_id&&state.dashboard.find(p=>p.id===x.table_packaging_id),chosen=suggestion?String(suggestion.id):'';return `<tr data-processing-row="${i}" data-scroll-key="processing-${esc(x.row)}"><td>${x.linkable&&editable?`<input type="checkbox" data-select-processing="${i}" aria-label="Выбрать ${esc(x.name)}">`:'—'}</td><td>${esc(x.sku||'—')}</td><td>${esc(x.name||'—')}</td><td>${esc(x.packaging||'—')}</td><td>${esc(x.message)}</td><td>${x.linkable&&editable?`<div class="processing-choice"><select data-processing="${i}" aria-label="Упаковка для ${esc(x.name)}">${options(chosen)}</select><button type="button" class="processing-confirm" data-confirm-processing="${i}" title="Подтвердить выбранную упаковку" aria-label="Подтвердить упаковку для ${esc(x.name)}">✓</button></div>${suggestion?'<span class="muted small">Предложение из таблицы — ожидает подтверждения</span>':''}`:suggestion?`${esc(suggestion.name)} <span class="muted small">(предложение)</span>`:'—'}</td></tr>`;}).join('');
+    $('#workspace').innerHTML=`<p>Строк для обработки: ${state.processing.length}. Предложенные связи сохраняются после подтверждения.</p><div class="actions processing-batch" ${editable?'':'hidden'}><label class="checkbox-label"><input type="checkbox" id="processing-select-all"> Выбрать все видимые</label><button id="processing-confirm-selected" class="primary" type="button">Подтвердить привязку выбранных</button><label>Привязать выбранные к упаковке<select id="processing-batch-target">${options()}</select></label><button id="processing-apply-batch" type="button">Применить к выбранным</button><button id="processing-save" type="button">Сохранить изменённые связи</button>${can('plans')?'<button data-action="plans-preview">Обновить планы</button>':''}</div><div class="processing-filters" aria-label="Фильтры по столбцам">${[['sku','Артикул'],['name','Товар'],['packaging','Упаковка в таблице'],['message','Причина'],['chosen','Упаковка']].map(([key,label])=>`<label>${label}<input type="search" data-processing-filter="${key}" value="${esc(state.processingFilters?.[key]||'')}" placeholder="Поиск"></label>`).join('')}<button id="processing-filter-reset" type="button">Сбросить фильтры</button></div><p class="muted small" id="processing-filter-count" aria-live="polite"></p>${table(['Выбор','Артикул','Товар','Упаковка в таблице','Причина','Упаковка'],rows)}`;
+    state.processingFilters=state.processingFilters||{};
     const selectFor=i=>document.querySelector(`[data-processing="${i}"]`);
-    const checked=()=>[...document.querySelectorAll('[data-select-processing]:checked')].map(el=>Number(el.dataset.selectProcessing));
+    const rowFor=i=>document.querySelector(`[data-processing-row="${i}"]`);
+    const filteredRows=()=>[...document.querySelectorAll('[data-processing-row]')];
+    const applyFilters=()=>{
+      let shown=0;
+      filteredRows().forEach(row=>{const i=Number(row.dataset.processingRow),x=state.processing[i],select=selectFor(i),value=select?.value;
+        const chosen=value==='none'?'Без упаковки':value?state.dashboard.find(p=>String(p.id)===value)?.name||'':select?'Не привязывать':!editable&&x.table_packaging_id?state.dashboard.find(p=>p.id===x.table_packaging_id)?.name||'':'';
+        const values={sku:x.sku,name:x.name,packaging:x.packaging,message:x.message,chosen};
+        row.hidden=Object.entries(state.processingFilters).some(([key,filter])=>!String(values[key]??'').toLocaleLowerCase('ru').includes(String(filter).trim().toLocaleLowerCase('ru')));
+        if(row.hidden){const box=row.querySelector('[data-select-processing]');if(box)box.checked=false;}else shown++;
+      });
+      $('#processing-filter-count').textContent=`Показано ${shown} из ${state.processing.length}. Пакетные действия применяются к отмеченным видимым строкам.`;
+      if(editable)$('#processing-select-all').checked=false;
+    };
+    document.querySelectorAll('[data-processing-filter]').forEach(el=>{el.oninput=()=>{state.processingFilters[el.dataset.processingFilter]=el.value;applyFilters();};});
+    $('#processing-filter-reset').onclick=()=>{state.processingFilters={};document.querySelectorAll('[data-processing-filter]').forEach(el=>{el.value='';});applyFilters();};
+    applyFilters();
+    if(!editable)return;
+    const checked=()=>[...document.querySelectorAll('[data-select-processing]:checked')].map(el=>Number(el.dataset.selectProcessing)).filter(i=>!rowFor(i)?.hidden);
     const save=async indices=>{
       if(saving)return;
       if(!indices.length){toast('Выберите товары или измените упаковку');return;}
+      if(indices.some(i=>rowFor(i)?.hidden)){toast('Есть изменённые скрытые строки. Сбросьте фильтры и проверьте их перед сохранением.');return;}
+      if([...modified].some(i=>!indices.includes(i))){toast('Есть другие несохранённые изменения. Сначала сохраните изменённые связи.');return;}
       const assignments=[];
       for(const i of indices){const x=state.processing[i],value=selectFor(i)?.value;if(!value){toast(`Выберите упаковку для товара «${x.name}»`);return;}assignments.push({sku:x.sku,name:x.name,packaging_id:value==='none'?null:Number(value),no_packaging:value==='none',expected_packaging_id:x.expected_packaging_id??null});}
       saving=true;
       try{await api('api/products/assign-skus',{method:'POST',body:assignments});await refresh();await render();toast('Связи сохранены. Для пересчёта обновите планы.');}catch(err){toast(err.message);}finally{saving=false;}
     };
-    document.querySelectorAll('[data-processing]').forEach(el=>{el.onchange=()=>modified.add(Number(el.dataset.processing));});
+    document.querySelectorAll('[data-processing]').forEach(el=>{el.onchange=()=>{modified.add(Number(el.dataset.processing));applyFilters();};});
     document.querySelectorAll('[data-confirm-processing]').forEach(el=>{el.onclick=()=>save([Number(el.dataset.confirmProcessing)]);});
-    $('#processing-select-all').onchange=e=>document.querySelectorAll('[data-select-processing]').forEach(el=>{el.checked=e.target.checked;});
+    $('#processing-select-all').onchange=e=>document.querySelectorAll('[data-select-processing]').forEach(el=>{el.checked=!rowFor(Number(el.dataset.selectProcessing))?.hidden&&e.target.checked;});
     $('#processing-confirm-selected').onclick=()=>{const indices=checked();if(!indices.length){toast('Отметьте товары с предложенными упаковками');return;}if(indices.some(i=>!state.processing[i].table_packaging_id||String(state.processing[i].table_packaging_id)!==selectFor(i)?.value)){toast('Для каждой выбранной строки нужно неизменённое предложение из таблицы. Проверьте выбор.');return;}return save(indices);};
-    $('#processing-apply-batch').onclick=()=>{const target=$('#processing-batch-target').value,indices=checked();if(!target||!indices.length){toast('Выберите товары и упаковку');return;}indices.forEach(i=>{selectFor(i).value=target;modified.add(i);});toast('Выбор применён; нажмите «Сохранить изменённые связи»');};
+    $('#processing-apply-batch').onclick=()=>{const target=$('#processing-batch-target').value,indices=checked();if(!target||!indices.length){toast('Выберите товары и упаковку');return;}indices.forEach(i=>{selectFor(i).value=target;modified.add(i);});applyFilters();toast('Выбор применён; нажмите «Сохранить изменённые связи»');};
     $('#processing-save').onclick=()=>save([...modified]);
   }catch(err){$('#workspace').innerHTML=`<p class="notice warn">${esc(err.message)}</p>`;}
 }

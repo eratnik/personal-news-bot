@@ -3,6 +3,7 @@
 import html
 import urllib.parse
 from datetime import datetime, timezone
+import stock_norms
 
 
 def esc(value):
@@ -134,24 +135,26 @@ def summary(snapshot, category, query, token=''):
             f'{"" if rows else "<p>По выбранным условиям товаров нет.</p>"}{pagination}</section>')
 
 
-def detail(product, category, render_form):
+def detail(product, category, render_form, submitted=None):
+    submitted = submitted or {}
     def text(value):
         return '' if value is None else str(value)
     forms = []
     for r in product['regions']:
-        mode = r['mode']
+        mode = submitted.get(f'mode_{r["id"]}', r['mode'])
         locations = ''.join(f'<label>{esc(loc["name"])} · остаток {display(loc["stock"])}'
-            f'<input type="number" min="0" max="100000000" name="loc_{loc["id"]}" value="{text(loc["stored_norm"])}"></label>'
+            f'<input type="number" min="0" max="100000000" name="loc_{loc["id"]}" value="{esc(submitted.get(f"loc_{loc["id"]}", text(loc["stored_norm"])))}"></label>'
             for loc in r['places'])
         fields = (f'<label>Режим<select name="mode_{r["id"]}"><option value="region"{" selected" if mode == "region" else ""}>Норматив региона</option>'
             f'<option value="locations"{" selected" if mode == "locations" else ""}>Нормативы мест хранения</option></select></label>'
-            f'<label>Норматив региона<input type="number" min="0" max="100000000" name="region_value_{r["id"]}" value="{text(r["region_value"])}"></label>'
+            f'<label>Норматив региона<input type="number" min="0" max="100000000" name="region_value_{r["id"]}" value="{esc(submitted.get(f"region_value_{r["id"]}", text(r["region_value"])))}"></label>'
             f'{locations}')
-        forms.append(f'<details><summary>{esc(r["name"])} · остаток {display(r["stock"])} · '
+        forms.append(f'<details{" open" if submitted else ""}><summary>{esc(r["name"])} · остаток {display(r["stock"])} · '
                      f'норматив {display(r["norm"])} · отклонение {display(r["deviation"], True)}</summary>'
                      f'<div class="fields">{fields}</div></details>')
     form_content = (f'<input type="hidden" name="product_id" value="{product["id"]}">'
                     f'<input type="hidden" name="category" value="{category}">'
+                    f'<input type="hidden" name="revision" value="{esc(submitted.get("revision", stock_norms.norm_revision(product)))}">'
                     + ''.join(forms) + '<button>Сохранить все регионы</button>')
     recommendation = product['recommendation']
     has_calculation = recommendation['status'] not in ('Нет актуальных остатков', 'Нет расчёта', 'Норматив не задан')

@@ -358,7 +358,7 @@ class StockFoundationTests(unittest.TestCase):
             try:
                 base = f'http://127.0.0.1:{server.server_port}/'
                 fields = {'token': monitor.TOKEN, 'action': 'watch_note_save', 'item': 'ID-321',
-                          'note': 'Нужен товар', 'return': return_filters}
+                          'note': 'Нужен товар', 'return': return_filters, 'revision': monitor.note_revision('')}
                 with urllib.request.urlopen(base, data=urllib.parse.urlencode(fields).encode(), timeout=5) as response:
                     result = response.read().decode()
                     self.assertIn('Нужен товар', result)
@@ -1018,6 +1018,7 @@ class StockFoundationTests(unittest.TestCase):
         with monitor.database() as db:
             product = inventory.add_product(db, 'Деталь', 'parts', article='ABC123')
             regions = [r['id'] for r in db.execute('SELECT id FROM stock_regions WHERE active=1')]
+            snapshot_product = stock_norms.stock_snapshot(db, 'parts')['products'][0]
         html = monitor.page({'stock_view': ['parts'], 'stock_item': [str(product)]}, csrf_token='test')
         self.assertIn('inventory_norm_save_all', html)
         self.assertEqual(html.count('Сохранить все регионы'), 1)
@@ -1026,10 +1027,14 @@ class StockFoundationTests(unittest.TestCase):
             thread.start()
             try:
                 fields = {'token': monitor.TOKEN, 'action': 'inventory_norm_save_all',
-                          'product_id': str(product), 'category': 'parts'}
+                          'product_id': str(product), 'category': 'parts',
+                          'revision': stock_norms.norm_revision(snapshot_product)}
                 for region in regions:
                     fields[f'mode_{region}'] = 'region'
                     fields[f'region_value_{region}'] = str(region + 1)
+                for region in snapshot_product['regions']:
+                    for place in region['places']:
+                        fields[f'loc_{place["id"]}'] = ''
                 payload = urllib.parse.urlencode(fields).encode()
                 with urllib.request.urlopen(f'http://127.0.0.1:{server.server_port}/', data=payload, timeout=5) as response:
                     self.assertEqual(response.status, 200)

@@ -1,7 +1,18 @@
 """Per-product regional and location stock targets."""
 
 import time
+import hashlib
+import json
 import allocation
+
+
+def norm_revision(product):
+    """Version editable settings and their structure, independent of live stock."""
+    data = [product['id'], product['category'], product['article'], [
+        [r['id'], r['name'], r['mode'], r['region_value'],
+         [[p['id'], p['name'], p['stored_norm']] for p in r['places']]]
+        for r in product['regions']]]
+    return hashlib.sha256(json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
 
 
 def initialize(db):

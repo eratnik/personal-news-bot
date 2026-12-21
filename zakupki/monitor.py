@@ -426,9 +426,12 @@ def match_model(name, market):
 
 
 def results(db):
-    fresh = bool(OPTIONS.get("competitor_url")) and (
-        time.time() - state(db, "market_checked") <= 2 * int(OPTIONS.get("poll_hours", 6)) * 3600
-    )
+    now = time.time()
+    threshold = 2 * int(OPTIONS.get("poll_hours", 6)) * 3600
+    market_checked = state(db, 'market_checked')
+    fresh = bool(OPTIONS.get("competitor_url") and market_checked and 0 <= now - market_checked <= threshold)
+    price_checked = state(db, 'checked')
+    price_fresh = bool(price_checked and 0 <= now - price_checked <= threshold)
     rows = db.execute("""
         WITH recent AS (SELECT max(id) AS id FROM snapshots),
         suppliers AS (
@@ -519,6 +522,8 @@ def results(db):
     results = []
     for row in rows:
         entry = dict(row)
+        entry['price_checked'] = price_checked
+        entry['price_fresh'] = price_fresh
         title = row["manual_market_title"] or match_model(row["name"], market)
         entry["market_title"] = title
         entry["market"] = prices.get(title) if fresh else None
@@ -563,7 +568,7 @@ def results(db):
 
 
 def decision(row):
-    if row["buy"] is None:
+    if row["buy"] is None or not row.get('price_fresh', True):
         return "", 0
     target, mode = row["target"], row["target_type"]
     if target is not None:
@@ -658,7 +663,7 @@ def target_label(row):
 
 def competitor_gap(row):
     buy, market = row["buy"], row["market"]
-    if buy is None or market is None or market <= 0:
+    if not row.get('price_fresh', True) or buy is None or market is None or market <= 0:
         return ""
     difference = market - buy
     if not difference:
@@ -1712,21 +1717,15 @@ def poll_stock_mail():
 def stock_table(row, form):
     cells = []
     region_names = row.get("stock_region_names", ["Минск", "Гомель", "Могилёв"])
-    region_values = ([(r['name'], r['stock'], r['norm']) for r in row['stock_summary_regions']]
+    region_values = ([(r['name'], r['stock'], r['norm'], r['deviation']) for r in row['stock_summary_regions']]
                      if 'stock_summary_regions' in row else
-                     list(zip(region_names, row['stock_regions'], row['stock_norms'])))
-    for label, amount_stock, norm in region_values:
-        diff = amount_stock - norm if amount_stock is not None and norm is not None else None
+                     [(label, stock, norm, stock - norm if stock is not None and norm is not None else None)
+                      for label, stock, norm in zip(region_names, row['stock_regions'], row['stock_norms'])])
+    for label, amount_stock, norm, diff in region_values:
         cells.append(f'<tr><th scope="row">{esc(label)}</th>'
                      f'<td>{esc(amount_stock if amount_stock is not None else "—")}</td>'
                      f'<td>{esc(norm if norm is not None else "—")}</td>'
                      f'<td>{f"{diff:+d}" if diff is not None else "—"}</td></tr>')
-    fields = "".join(f'<label>{esc(region)}<input name="{key}" type="number" min="0" step="1" '
-                     f'value="{norm if norm is not None else ""}"></label>'
-                     for key, region, norm in zip(("minsk", "gomel", "mogilev"),
-                                                  region_names, row["stock_norms"]))
-    edit = form("stock_norms", f'<input type="hidden" name="item" value="{esc(row["item"])}">'
-                f'{fields}<button>Сохранить нормативы</button>', "fields")
     match_url = ('?' + urllib.parse.urlencode({'match_item': row['inventory_product_id']})) if row.get('inventory_product_id') else '?manage_inventory=1&inventory_filter=unmatched'
     binding = (form("stock_unbind", f'<input type="hidden" name="item" value="{esc(row["item"])}">'
                     '<button class="quiet">Снять сопоставление</button>') if row["stock_article"] else
@@ -1742,7 +1741,7 @@ def stock_table(row, form):
             f'<p class="sub">{article}. Незаполненный норматив не участвует в общем отклонении.</p>'
             '<div class="table"><table><thead><tr><th>Город</th><th>Остаток</th>'
             '<th>Норматив</th><th>Отклонение</th></tr></thead>'
-            f'<tbody>{"".join(cells)}</tbody></table></div>{edit}{all_norms}{binding}')
+            f'<tbody>{"".join(cells)}</tbody></table></div>{all_norms}{binding}')
 
 
 def model_chooser(selected, models, term, checked, form):
@@ -1787,7 +1786,7 @@ def model_chooser(selected, models, term, checked, form):
 
 
 WATCH_STOCK = {"": "Любое", "available": "В наличии", "unconfirmed": "Остаток не подтверждён",
-               "no_price": "Нет закупочной цены", "unmatched_1c": "Нет сопоставления"}
+               "no_price": "Нет закупочной цены", "stale": "Цена неактуальна", "unmatched_1c": "Нет сопоставления"}
 WATCH_MARKET = {"": "Любая", "priced": "Есть цена", "no_market": "Нет цены",
                 "unlinked": "Модель не сопоставлена"}
 WATCH_SIGNALS = {"": "Любой", "signal": "Есть сигнал", "none": "Без сигнала"}
@@ -1803,6 +1802,15 @@ WATCH_FILTER_KEYS = ('watch_q', 'order', 'brand', 'category', 'stock', 'market_f
 
 def watch_row_id(item):
     return 'watch-row-' + hashlib.sha256(item.encode('utf-8')).hexdigest()[:20]
+
+
+def watch_revision(item, name, target, target_type, note):
+    raw = json.dumps([item, name, target, target_type, note or ''], ensure_ascii=False, separators=(',', ':'))
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def note_revision(note):
+    return hashlib.sha256((note or '').encode()).hexdigest()
 
 
 def watch_return_url(raw, item):
@@ -1842,6 +1850,10 @@ def watch_view(rows, query):
         if filters["signal_filter"] and bool(decision(row)[1]) != (filters["signal_filter"] == "signal"):
             continue
         stock = filters["stock"]
+        if stock in {'available', 'unconfirmed'} and not row.get('price_fresh', True):
+            continue
+        if stock == 'stale' and (row.get('price_fresh', True) or (row['buy'] is None and row['unavailable_buy'] is None)):
+            continue
         if stock == "available" and row["buy"] is None:
             continue
         if stock == "unconfirmed" and (row["buy"] is not None or row["unavailable_buy"] is None):
@@ -1897,7 +1909,8 @@ def watch_workbook(rows):
 
     def values(row):
         buy = row["buy"] if row["buy"] is not None else row["unavailable_buy"]
-        stock = ("В наличии" if row["buy"] is not None else
+        stock = ("Цена неактуальна" if not row.get('price_fresh', True) and buy is not None else
+                 "В наличии" if row["buy"] is not None else
                  "Остаток не подтверждён" if buy is not None else "Нет закупочной цены")
         return (row["item"], row["name"], row["brand"], row["category"], price(buy),
                 row["buy_supplier"], stock, price(row["low_90"]), price(row["market"]),
@@ -1979,19 +1992,24 @@ def watch_controls(rows, filters):
 
 def watch_metrics(row):
     reason, signal = decision(row)
-    buy = amount(row["buy"]) + purchase_trend(row["buy"], row["previous_buy"])
+    fresh = row.get('price_fresh', True)
+    buy = amount(row["buy"]) + (purchase_trend(row["buy"], row["previous_buy"]) if fresh else '')
     if row["buy"] is None and row["unavailable_buy"] is not None:
         buy = amount(row["unavailable_buy"]) + '<span class="sub">Остаток не подтверждён</span>'
     elif row["buy"] is None:
         buy = '<span class="sub">Нет закупочной цены</span>'
     if row["buy_supplier"]:
         buy += f'<span class="sub">{esc(row["buy_supplier"])}</span>'
+    if not fresh and (row['buy'] is not None or row['unavailable_buy'] is not None):
+        checked = row.get('price_checked')
+        stamp = datetime.fromtimestamp(checked, stock_delivery.MINSK).strftime('%d.%m.%Y %H:%M') if checked else 'неизвестно'
+        buy += f'<span class="sub">Цена неактуальна · последняя проверка {stamp}</span>'
     low = amount(row["low_90"])
     if row["low_90"] is not None:
         context = f'{low_price_date(row)} · {row["low_supplier"]}'
-        if row["buy"] == row["low_90"]:
+        if fresh and row["buy"] == row["low_90"]:
             context = f'Сейчас на минимуме · {context}'
-        elif row["buy"] is not None:
+        elif fresh and row["buy"] is not None:
             context += f' · сейчас +{amount(row["buy"] - row["low_90"])}'
         low += f'<span class="sub">{esc(context)}</span>'
     if row["market"] is not None:
@@ -2163,6 +2181,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     on_dashboard = not (item or managing_shops or adding_product or managing_stock or managing_locations or managing_inventory or managing_settings or stock_category or matching)
     visible_rows, watch_filters = watch_view(rows, query) if on_dashboard else ([], {})
     controls = watch_controls(rows, watch_filters) if rows and watch_filters else ""
+    comment_posted = query.get('_comment_data', {})
     for row in visible_rows:
         action = render_form("remove", f'<input type="hidden" name="item" value="{esc(row["item"])}">'
                       f'<button class="remove-icon" title="Убрать из списка наблюдения" aria-label="Убрать из списка: {esc(row["name"])}">⊘</button>')
@@ -2175,12 +2194,16 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         subtitle = f'<span class="sub">{esc(identifier)}</span>'
         buy, low, market, target, status = watch_metrics(row)
         note = f'<a href="#{modal_id}">{esc(row["note"] or "Добавить комментарий")}</a>'
+        note_is_posted = comment_posted.get('item') == row['item']
+        note_version = comment_posted.get('revision', note_revision(row['note'])) if note_is_posted else note_revision(row['note'])
+        note_text = comment_posted.get('note', row['note']) if note_is_posted else row['note']
         comment_form = render_form('watch_note_save',
             f'<input type="hidden" name="item" value="{esc(row["item"])}">'
             f'<input type="hidden" name="return" value="{esc(return_filters)}">'
-            f'<label>Комментарий<textarea name="note" maxlength="500" rows="5">{esc(row["note"])}</textarea></label>'
+            f'<input type="hidden" name="revision" value="{esc(note_version)}">'
+            f'<label>Комментарий<textarea name="note" maxlength="500" rows="5">{esc(note_text)}</textarea></label>'
             f'<div class="modal-actions"><button>Сохранить</button><a href="{esc(back_url)}">Отмена</a></div>')
-        comment_modals.append(f'<div class="comment-overlay" id="{modal_id}" role="dialog" aria-modal="true" aria-labelledby="{modal_id}-title">'
+        comment_modals.append(f'<div class="comment-overlay{" visible" if comment_posted.get("item") == row["item"] else ""}" id="{modal_id}" role="dialog" aria-modal="true" aria-labelledby="{modal_id}-title">'
             f'<div class="comment-dialog"><h2 id="{modal_id}-title">Комментарий · {esc(row["name"])}</h2>'
             f'{comment_form}</div></div>')
         stock_link = (inventory_views.stock_url('appliances', stock_item=row['inventory_product_id'])
@@ -2241,18 +2264,24 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         '<button>Сохранить источники</button>', "fields")
     edit = ""
     if selected:
-        target = amount(selected["target"]) if selected["target"] is not None else ""
+        watch_posted = query.get('_watch_data', {})
+        target = watch_posted.get('target', amount(selected["target"]) if selected["target"] is not None else "")
+        selected_type = watch_posted.get('target_type', selected['target_type'])
         target_options = "".join(
-            f'<option value="{mode}"{" selected" if mode == selected["target_type"] else ""}>{label}</option>'
+            f'<option value="{mode}"{" selected" if mode == selected_type else ""}>{label}</option>'
             for mode, label in TARGET_TYPES.items())
         name = selected["custom_name"]
         if name == f"ID {item}":
             name = ""
+        revision = watch_posted.get('revision', watch_revision(item, selected['custom_name'], selected['target'], selected['target_type'], selected['note']))
+        name = watch_posted.get('name', name)
         edit = render_form("watch", f'<input type="hidden" name="item" value="{esc(item)}">'
+                    f'<input type="hidden" name="revision" value="{esc(revision)}">'
+                    f'<input type="hidden" name="return" value="{esc(query.get("return", [""])[0])}">'
                     f'<label>Название<input name="name" maxlength="120" value="{esc(name)}"></label>'
                     f'<label>Тип цели<select name="target_type">{target_options}</select></label>'
-                    f'<label>Значение цели<input name="target" inputmode="decimal" value="{target}"></label>'
-                    f'<label>Комментарий<textarea name="note" maxlength="500" rows="2">{esc(selected["note"])}</textarea></label>'
+                    f'<label>Значение цели<input name="target" inputmode="decimal" value="{esc(target)}"></label>'
+                    f'<label>Комментарий<textarea name="note" maxlength="500" rows="2">{esc(watch_posted.get("note", selected["note"]))}</textarea></label>'
                     '<button>Сохранить изменения</button>', "fields")
         model_link = esc("?" + urllib.parse.urlencode({"item": item, "choose": "1"}) + "#market-model")
         model_title = selected["market_title"] or (
@@ -2691,7 +2720,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         if preview_id:
             content = norm_preview_view(preview_id, csrf_token, stock_category, csrf_token)
         elif selected_product:
-            content = inventory_views.detail(selected_product, stock_category, render_form) + registry_matches_view(selected_product['name'])
+            content = inventory_views.detail(selected_product, stock_category, render_form, query.get('_norm_submitted')) + registry_matches_view(selected_product['name'])
         else:
             content = inventory_views.summary(stock_snapshot, stock_category, query, csrf_token)
     return f"""<!doctype html><html lang="ru"><meta charset="utf-8">
@@ -2747,7 +2776,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     .watch-table tr[id]{{scroll-margin-top:55px}}
     .comment-overlay{{display:none;position:fixed;inset:0;z-index:1000;background:rgba(0,0,0,.52);
       padding:20px;align-items:center;justify-content:center;overflow:auto}}
-    .comment-overlay:target{{display:flex}}
+    .comment-overlay:target,.comment-overlay.visible{{display:flex}}
     .comment-dialog{{width:min(100%,560px);background:white;border-radius:14px;padding:24px;
       box-shadow:0 12px 40px rgba(0,0,0,.25)}}
     .comment-dialog textarea{{min-height:120px}}
@@ -2923,8 +2952,13 @@ class Handler(BaseHTTPRequestHandler):
                 if not item_id or len(item_id) > 120 or len(note) > 500:
                     raise FormError('Проверьте товар и комментарий: не более 500 символов.')
                 with database() as db:
-                    if not db.execute('SELECT 1 FROM watch WHERE item=?', (item_id,)).fetchone():
+                    db.execute('BEGIN IMMEDIATE')
+                    current = db.execute('SELECT coalesce(n.note,\'\') AS note FROM watch w LEFT JOIN watch_notes n ON n.item=w.item WHERE w.item=?', (item_id,)).fetchone()
+                    if not current:
                         raise FormError('Товар больше не находится в списке наблюдения.')
+                    revision = data.get('revision', '')
+                    if not re.fullmatch(r'[0-9a-f]{64}', revision) or not hmac.compare_digest(revision, note_revision(current['note'])):
+                        raise FormError('Комментарий изменился в другом окне. Ваш текст сохранён в форме: скопируйте его, обновите страницу и сравните изменения.')
                     db.execute('REPLACE INTO watch_notes(item,note) VALUES(?,?)', (item_id, note))
                 self.send_response(303)
                 self.send_header('Location', watch_return_url(data.get('return', ''), item_id))
@@ -3151,6 +3185,11 @@ class Handler(BaseHTTPRequestHandler):
                         db.execute('BEGIN IMMEDIATE')
                         if not db.execute('SELECT 1 FROM inventory_products WHERE id=? AND category=?', (int(product), category)).fetchone():
                             raise ValueError('Товар не найден.')
+                        current = next((p for p in inventory_norms.stock_snapshot(db, category, int(OPTIONS.get('stock_max_age_hours') or 72))['products']
+                                        if p['id'] == int(product)), None)
+                        revision = data.get('revision', '')
+                        if current is None or not re.fullmatch(r'[0-9a-f]{64}', revision) or not hmac.compare_digest(revision, inventory_norms.norm_revision(current)):
+                            raise ValueError('Нормативы или места хранения изменились в другом окне. Ваш ввод показан ниже: скопируйте его, обновите карточку и проверьте перед сохранением.')
                         regions = {}
                         for row in db.execute('SELECT id FROM stock_regions WHERE active=1'):
                             ident = row['id']
@@ -3159,6 +3198,9 @@ class Handler(BaseHTTPRequestHandler):
                             locations = {r['id']: data[f'loc_{r["id"]}'] for r in db.execute(
                                 'SELECT id FROM stock_locations WHERE region_id=? AND active=1', (ident,))
                                 if f'loc_{r["id"]}' in data}
+                            expected = {r['id'] for r in db.execute('SELECT id FROM stock_locations WHERE region_id=? AND active=1', (ident,))}
+                            if set(locations) != expected:
+                                raise ValueError('Список мест хранения изменился. Обновите карточку товара.')
                             regions[ident] = {'mode': data[f'mode_{ident}'], 'value': data[f'region_value_{ident}'], 'locations': locations}
                         inventory_norms.save_all_regions(db, int(product), regions)
                 except ValueError as exc:
@@ -3241,7 +3283,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.render(query, addition=(data["item"].strip(), created))
             elif action == "watch":
                 self.send_response(303)
-                self.send_header("Location", "?")
+                self.send_header("Location", watch_return_url(data.get('return', ''), data.get('item', '')) if data.get('return') else '?')
                 self.end_headers()
             elif action in {"model_bind", "model_clear", "model_missing"}:
                 self.render({"item": [data["item"].strip()], "choose": ["1"],
@@ -3257,6 +3299,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.render({})
         except FormError as exc:
             query = {}
+            if data.get('action') == 'watch_note_save':
+                safe = watch_return_url(data.get('return', ''), data.get('item', ''))
+                query.update(urllib.parse.parse_qs(urllib.parse.urlsplit(safe).query, keep_blank_values=True))
+                query['_comment_data'] = data
+            if data.get('action') == 'watch':
+                query['_watch_data'] = data
+                query['return'] = [data.get('return', '')]
             if data.get('action') in {'stock_report_settings', 'stock_report_retry', 'stock_reports_save_all'}:
                 query['settings'] = ['1']
                 if data.get('action') == 'stock_reports_save_all':
@@ -3289,6 +3338,8 @@ class Handler(BaseHTTPRequestHandler):
             if data.get('action') in {'inventory_norm_save', 'inventory_norm_save_all'}:
                 query['stock_view'] = [data.get('category', '')]
                 query['stock_item'] = [data.get('product_id', '')]
+                if data.get('action') == 'inventory_norm_save_all':
+                    query['_norm_submitted'] = data
             if data.get('action') == 'norm_import_apply':
                 query['stock_view'] = [data.get('category', '')]
             if data.get("action") == "stock_bind":
@@ -3302,7 +3353,7 @@ class Handler(BaseHTTPRequestHandler):
             elif data.get("action") == "add":
                 query["add_id"] = [data.get("item", "")]
                 query["add_name"] = [data.get("name", "")]
-            elif data.get("item") and data.get("action") != "stock_bind":
+            elif data.get("item") and data.get("action") not in {"stock_bind", "watch_note_save"}:
                 query["item"] = [data["item"]]
                 if data.get("action") in {"model_bind", "model_clear", "model_missing"}:
                     query["choose"] = ["1"]
@@ -3430,10 +3481,13 @@ class Handler(BaseHTTPRequestHandler):
                 current = next((p for p in inventory_norms.stock_snapshot(db, 'appliances')['products']
                                 if p['id'] == product['id']), None)
                 by_code = {r['code']: r['norm'] for r in current['regions'] if r['code']} if current else {}
+                modes = {r['code']: r['mode'] for r in current['regions'] if r['code']} if current else {}
                 previous = [by_code.get(code) for code in ('minsk', 'gomel', 'mogilev')]
                 for code, value, old in zip(("minsk", "gomel", "mogilev"), values, previous):
                     if (int(value) if value else None) == old:
                         continue
+                    if modes.get(code) == 'locations':
+                        raise FormError('Для региона выбраны нормативы мест хранения. Откройте общий редактор нормативов и выберите режим явно.')
                     region = db.execute("SELECT region_id FROM stock_legacy_regions WHERE code=?", (code,)).fetchone()
                     if region:
                         inventory_norms.save_region(db, product["id"], region["region_id"], 'region', value, {})
@@ -3477,6 +3531,13 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         db.execute("DELETE FROM market_missing WHERE item=?", (item,))
             elif action == "watch":
+                db.execute('BEGIN IMMEDIATE')
+                current = db.execute('''SELECT w.name,w.target,w.target_type,coalesce(n.note,'') AS note
+                    FROM watch w LEFT JOIN watch_notes n ON n.item=w.item WHERE w.item=?''', (item,)).fetchone()
+                revision = data.get('revision', '')
+                if not current or not re.fullmatch(r'[0-9a-f]{64}', revision) or not hmac.compare_digest(
+                        revision, watch_revision(item, current['name'], current['target'], current['target_type'], current['note'])):
+                    raise FormError('Карточка изменилась в другом окне. Ваш ввод показан ниже: скопируйте его, обновите карточку и сравните изменения.')
                 name = data.get("name", "").strip()
                 target = data.get("target", "").strip()
                 target_type = data.get("target_type", "buy")

@@ -138,13 +138,19 @@ def attach_watch(db, product_id, watch_item):
         old_article = db.execute('SELECT article FROM inventory_links WHERE product_id=?', (other_id,)).fetchone()
         if new_article and old_article and new_article['article'] != old_article['article']:
             raise InventoryError('У товаров разные артикулы 1С. Сначала снимите лишнюю связь.')
+        def region_is_empty(ident, region_id, value):
+            if value and value > 0:
+                return False
+            return not db.execute('''SELECT 1 FROM inventory_location_norms n
+                JOIN stock_locations l ON l.id=n.location_id
+                WHERE n.product_id=? AND l.region_id=? AND n.value>0 LIMIT 1''', (ident, region_id)).fetchone()
         for row in db.execute('SELECT region_id,mode,value FROM inventory_region_norms WHERE product_id=?', (other_id,)):
             current = db.execute('SELECT mode,value FROM inventory_region_norms WHERE product_id=? AND region_id=?',
                                  (product_id, row['region_id'])).fetchone()
             if current and (current['mode'], current['value']) != (row['mode'], row['value']):
-                if row['mode'] == 'region' and row['value'] is None:
+                if region_is_empty(other_id, row['region_id'], row['value']):
                     pass  # An unset placeholder does not override the chosen product.
-                elif current['mode'] == 'region' and current['value'] is None:
+                elif region_is_empty(product_id, row['region_id'], current['value']):
                     db.execute('UPDATE inventory_region_norms SET mode=?,value=? WHERE product_id=? AND region_id=?',
                                (row['mode'], row['value'], product_id, row['region_id']))
                 else:
@@ -153,10 +159,10 @@ def attach_watch(db, product_id, watch_item):
             current = db.execute('SELECT value FROM inventory_location_norms WHERE product_id=? AND location_id=?',
                                  (product_id, row['location_id'])).fetchone()
             if current and current['value'] != row['value']:
-                if current['value'] is None:
+                if not current['value']:
                     db.execute('UPDATE inventory_location_norms SET value=? WHERE product_id=? AND location_id=?',
                                (row['value'], product_id, row['location_id']))
-                elif row['value'] is not None:
+                elif row['value']:
                     raise InventoryError('У товаров разные нормативы мест хранения. Сначала согласуйте их.')
         db.execute('''INSERT OR IGNORE INTO inventory_region_norms(product_id,region_id,mode,value)
             SELECT ?,region_id,mode,value FROM inventory_region_norms WHERE product_id=?''', (product_id, other_id))

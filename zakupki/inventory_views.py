@@ -113,10 +113,20 @@ def summary(snapshot, category, query, token=''):
     switch = stock_url(category, archived='' if archived else '1')
     action = 'inventory_restore_products' if archived else 'inventory_archive_products'
     label = 'Вернуть выбранные' if archived else 'Удалить выбранные из запаса'
+    imported = query.get('norm_imported', [''])[0]
+    feedback = f'<p>Нормативы сохранены. Изменено регионов: {esc(imported)}.</p>' if imported.isascii() and imported.isdigit() else ''
     form = (f'<form id="stock-selection" method="post"><input type="hidden" name="token" value="{esc(token)}">'
             f'<input type="hidden" name="category" value="{category}"><button name="action" value="{action}">{label}</button></form>')
-    return (f'<section><h2>{title} · {len(products)}</h2>{warning}'
+    return (f'<section><h2>{title} · {len(products)}</h2>{warning}{feedback}'
             f'<p><a href="?stock_export={category}">Выгрузить рекомендации</a></p>'
+            f'<p><a href="?norm_template={category}">Скачать шаблон нормативов</a></p>'
+            '<p class="sub">Заполните нормативы в скачанном файле: пустое поле и 0 означают, что норматив не задан. '
+            'После загрузки проверьте изменения и подтвердите сохранение. Шаблон действует 90 дней.</p>'
+            f'<form method="post" enctype="multipart/form-data" class="fields">'
+            f'<input type="hidden" name="token" value="{esc(token)}"><input type="hidden" name="action" value="norm_import_preview">'
+            f'<input type="hidden" name="category" value="{category}">'
+            '<label>Файл нормативов (.xlsx)<input type="file" name="workbook" accept=".xlsx" required></label>'
+            '<button>Проверить нормативы</button></form>'
             f'<p><a href="{esc(switch)}">{"К текущим товарам" if archived else "Удалённые товары"}</a></p>'
             f'{filters}{pagination}{form}'
             f'<div class="table watch-scroll" role="region" aria-label="Сводный запас" tabindex="0">'

@@ -36,6 +36,7 @@ import stock_norms as inventory_norms
 import inventory_views
 import registry_match
 import stock_export
+import norm_excel
 import stock_delivery
 
 LIMIT = 32 * 1024 * 1024
@@ -49,7 +50,7 @@ EDITOR_ACTIONS = frozenset({"add", "watch", "remove", "model_bind", "model_clear
                             "stock_bind", "stock_unbind", "stock_norms", "inventory_add", "inventory_bind",
                             "inventory_ignore", "inventory_restore", "inventory_unbind", "inventory_update",
                             "inventory_norm_save", "inventory_norm_save_all", "inventory_archive_products", "inventory_restore_products", "match_bind", "check_stock_mail", "stock_region_save",
-                            "stock_location_save", "stock_location_alias", "stock_structure_save_all", "inventory_update_all", "stock_aliases_save_all"})
+                            "stock_location_save", "stock_location_alias", "stock_structure_save_all", "inventory_update_all", "stock_aliases_save_all", "norm_import_apply"})
 IMPORT_LIMIT = 5 * 1024 * 1024
 XLSX_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 LOCK = threading.Lock()
@@ -166,6 +167,13 @@ def initialize():
                 FROM market m LEFT JOIN hidden_market_shops h ON h.shop=m.shop
                 GROUP BY m.title;
             CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS norm_excel_templates (
+                id TEXT PRIMARY KEY, category TEXT NOT NULL, baseline TEXT NOT NULL, created INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS norm_excel_previews (
+                id TEXT PRIMARY KEY, owner TEXT NOT NULL, category TEXT NOT NULL,
+                baseline TEXT NOT NULL, changes TEXT NOT NULL, created INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS product_names (item TEXT PRIMARY KEY, name TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS watch_notes (item TEXT PRIMARY KEY, note TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS watch_metadata (
@@ -1401,6 +1409,43 @@ def rows_revision(rows, keys):
     return hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode()).hexdigest()
 
 
+def norm_preview_view(preview_id, owner, category, token):
+    if not re.fullmatch(r'[0-9a-f]{48}', preview_id):
+        return '<section><p>Предпросмотр не найден.</p></section>'
+    with database() as db:
+        preview = db.execute('SELECT * FROM norm_excel_previews WHERE id=? AND owner=? AND category=? AND created>=?',
+            (preview_id, hashlib.sha256(owner.encode()).hexdigest(), category, int(time.time()) - 3600)).fetchone()
+    if not preview:
+        return '<section><p>Предпросмотр истёк или недоступен. Загрузите файл ещё раз.</p></section>'
+    baseline, changes = json.loads(preview['baseline']), json.loads(preview['changes'])
+    regions = {r['id']: r for r in baseline['regions']}
+    lines = []
+    def display(value):
+        return 'не задан' if value is None or value == 0 else str(value)
+    for change in changes:
+        old, new = change['old'], change['new']
+        details = []
+        if old['mode'] != new['mode']:
+            details.append(f'Режим: {norm_excel.MODE_LABELS[old["mode"]]} → {norm_excel.MODE_LABELS[new["mode"]]}')
+        if old['value'] != new['value']:
+            details.append(f'Норматив региона: {display(old["value"])} → {display(new["value"])}')
+        for place in regions[change['region_id']]['places']:
+            key = str(place['id'])
+            if old['locations'][key] != new['locations'][key]:
+                details.append(f'{place["name"]}: {display(old["locations"][key])} → {display(new["locations"][key])}')
+        lines.append(f'<tr><td>{esc(change["name"])}<span class="sub">ID 1С: {esc(change["article"] or "не указан")}</span></td>'
+                     f'<td>{esc(change["region"])}</td><td>{"<br>".join(esc(d) for d in details)}</td></tr>')
+    count = len({c['id'] for c in changes})
+    buttons = (form('norm_import_apply', f'<input type="hidden" name="preview" value="{esc(preview_id)}">'
+                    f'<input type="hidden" name="category" value="{category}"><button>Применить изменения</button>', token=token)
+               if changes else '<p>Изменений нет.</p>')
+    back = esc(inventory_views.stock_url(category))
+    return (f'<section><h2>Проверка нормативов</h2><p>Товаров с изменениями: {count}; регионов: {len(changes)}. '
+            'Данные будут проверены ещё раз перед сохранением.</p><div class="table"><table>'
+            f'<thead><tr><th>Товар</th><th>Регион</th><th>Изменения</th></tr></thead><tbody>{"".join(lines)}</tbody></table></div>'
+            f'{buttons}<p><a href="{back}">Отменить и вернуться</a></p></section>')
+
+
 def save_source_roles(data):
     with database() as db:
         db.execute('BEGIN IMMEDIATE')
@@ -2597,9 +2642,13 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         content = match_page
     elif stock_category:
         selected_product = next((p for p in stock_snapshot['products'] if str(p['id']) == stock_product), None)
-        content = ((inventory_views.detail(selected_product, stock_category, render_form)
-                    + registry_matches_view(selected_product['name'])) if selected_product else
-                   inventory_views.summary(stock_snapshot, stock_category, query, csrf_token))
+        preview_id = query.get('norm_preview', [''])[0]
+        if preview_id:
+            content = norm_preview_view(preview_id, csrf_token, stock_category, csrf_token)
+        elif selected_product:
+            content = inventory_views.detail(selected_product, stock_category, render_form) + registry_matches_view(selected_product['name'])
+        else:
+            content = inventory_views.summary(stock_snapshot, stock_category, query, csrf_token)
     return f"""<!doctype html><html lang="ru"><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <title>Монитор закупок</title><style>
@@ -2742,6 +2791,23 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.verify_request():
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            if query.get('norm_template') in (['appliances'], ['parts']):
+                category = query['norm_template'][0]
+                template_id = secrets.token_hex(24)
+                with database() as db:
+                    db.execute('DELETE FROM norm_excel_templates WHERE created<?', (int(time.time()) - 90 * 86400,))
+                    baseline = norm_excel.snapshot(db, category)
+                    content = norm_excel.workbook(baseline, template_id)
+                    db.execute('INSERT INTO norm_excel_templates VALUES(?,?,?,?)',
+                        (template_id, category, json.dumps(baseline, ensure_ascii=False), int(time.time())))
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+                self.send_header('Content-Disposition', f'attachment; filename="stock-norms-{category}.xlsx"')
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Content-Length', str(len(content)))
+                self.end_headers()
+                self.wfile.write(content)
+                return
             if query.get('stock_export') in (['appliances'], ['parts']):
                 category = query['stock_export'][0]
                 with database() as db:
@@ -2797,6 +2863,25 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.editor and action not in EDITOR_ACTIONS:
                 self.send_error(403)
+                return
+            if action == 'norm_import_apply':
+                category, preview_id = data.get('category', ''), data.get('preview', '')
+                if category not in {'appliances', 'parts'} or not re.fullmatch(r'[0-9a-f]{48}', preview_id):
+                    raise FormError('Предпросмотр не найден.')
+                try:
+                    with database() as db:
+                        db.execute('BEGIN IMMEDIATE')
+                        preview = db.execute('SELECT * FROM norm_excel_previews WHERE id=? AND owner=? AND category=? AND created>=?',
+                            (preview_id, hashlib.sha256(self.csrf_token.encode()).hexdigest(), category,
+                             int(time.time()) - 3600)).fetchone()
+                        if not preview:
+                            raise FormError('Предпросмотр истёк или уже применён. Загрузите файл ещё раз.')
+                        baseline, changes = json.loads(preview['baseline']), json.loads(preview['changes'])
+                        norm_excel.apply(db, baseline, changes)
+                        db.execute('DELETE FROM norm_excel_previews WHERE id=?', (preview_id,))
+                except ValueError as exc:
+                    raise FormError(str(exc)) from None
+                self.render({'stock_view': [category], 'norm_imported': [str(len(changes))]})
                 return
             if action == 'roles_save_all':
                 save_source_roles(data)
@@ -3125,6 +3210,8 @@ class Handler(BaseHTTPRequestHandler):
             if data.get('action') in {'inventory_norm_save', 'inventory_norm_save_all'}:
                 query['stock_view'] = [data.get('category', '')]
                 query['stock_item'] = [data.get('product_id', '')]
+            if data.get('action') == 'norm_import_apply':
+                query['stock_view'] = [data.get('category', '')]
             if data.get("action") == "stock_bind":
                 query["stocks"] = ["1"]
                 query["stock_q"] = [data.get("stock_q", "")]
@@ -3164,7 +3251,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(403)
                 return
             action = payload.get("action")
-            if action not in (b"import_xlsx", b"import_stock"):
+            if action not in (b"import_xlsx", b"import_stock", b'norm_import_preview'):
                 self.send_error(400)
                 return
             entry = fields.get("workbook")
@@ -3173,15 +3260,40 @@ class Handler(BaseHTTPRequestHandler):
                 raise FormError("Выберите выгрузку ShopManager в формате .xlsx.")
             if len(raw) > IMPORT_LIMIT:
                 raise FormError("Размер файла Excel должен быть не больше 5 МБ.")
-            if action == b"import_stock":
+            if action == b'norm_import_preview':
+                category = (payload.get('category') or b'').decode('utf-8', 'replace')
+                if category not in {'appliances', 'parts'}:
+                    raise FormError('Выберите раздел запаса.')
+                try:
+                    with database() as db:
+                        def lookup(ident):
+                            row = db.execute('SELECT baseline FROM norm_excel_templates WHERE id=? AND category=? AND created>=?',
+                                (ident, category, int(time.time()) - 90 * 86400)).fetchone()
+                            return json.loads(row['baseline']) if row else None
+                        _, baseline, changes = norm_excel.parse(raw, lookup)
+                        if baseline['category'] != category:
+                            raise ValueError('Этот файл относится к другому разделу запаса.')
+                        conflicts = norm_excel.check_current(db, baseline, changes)
+                        if conflicts:
+                            raise ValueError('Нормативы изменились после выгрузки: ' + '; '.join(conflicts[:20]) + '. Скачайте новый шаблон.')
+                        db.execute('DELETE FROM norm_excel_previews WHERE created<?', (int(time.time()) - 3600,))
+                        preview_id = secrets.token_hex(24)
+                        db.execute('INSERT INTO norm_excel_previews VALUES(?,?,?,?,?,?)',
+                            (preview_id, hashlib.sha256(self.csrf_token.encode()).hexdigest(), category,
+                             json.dumps(baseline, ensure_ascii=False), json.dumps(changes, ensure_ascii=False), int(time.time())))
+                except ValueError as exc:
+                    raise FormError(str(exc)) from None
+                self.render({'stock_view': [category], 'norm_preview': [preview_id]})
+            elif action == b"import_stock":
                 count = import_stock(raw)
                 self.render({"stocks": ["1"], "stock_imported": [str(count)]})
             else:
                 counts = import_xlsx(raw)
                 self.render({"import_result": counts})
         except FormError as exc:
-            self.render({"stocks": ["1"]} if locals().get("action") == b"import_stock"
-                        else {"add_error": ["1"]}, str(exc), 400)
+            view = ({'stock_view': [locals().get('category', 'parts')]} if locals().get('action') == b'norm_import_preview'
+                    else {"stocks": ["1"]} if locals().get("action") == b"import_stock" else {"add_error": ["1"]})
+            self.render(view, str(exc), 400)
 
     def change(self, data, action):
         if action == "settings":

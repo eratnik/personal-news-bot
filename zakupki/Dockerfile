@@ -7,6 +7,7 @@ COPY inventory.py .
 COPY stock_norms.py .
 COPY allocation.py .
 COPY stock_export.py .
+COPY norm_excel.py .
 COPY stock_delivery.py .
 COPY inventory_views.py .
 COPY registry_match.py .

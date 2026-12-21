@@ -7,6 +7,7 @@ from registry_export import FIELDS, FIELDS_IN_RUSSIAN, product_title
 
 
 HEADERS = ("Номер записи", *FIELDS_IN_RUSSIAN, "Ссылка на поиск записи")
+TABLE_COLUMNS = (0, 1, 4, 9)
 PAGE_SIZE = 50
 RECORD_ORDER = "first_seen DESC, record DESC"
 
@@ -50,17 +51,26 @@ def table(db, page):
         f"SELECT payload FROM registry_records ORDER BY {RECORD_ORDER} LIMIT ? OFFSET ?",
         (PAGE_SIZE, (page - 1) * PAGE_SIZE),
     )
-    headings = "".join(f'<th scope="col">{escape(heading)}</th>' for heading in HEADERS)
+    headings = "".join(f'<th scope="col">{escape(HEADERS[index])}</th>' for index in TABLE_COLUMNS)
     body = []
     for row in rows:
         *fields, url = values(row["payload"])
-        cells = "".join(f"<td>{escape(field)}</td>" for field in fields)
         target = urlsplit(url)
         link = (
             f'<a href="{escape(url)}" target="_blank" rel="noopener noreferrer">Открыть запись</a>'
             if target.scheme == "https" and target.netloc == "danger.gskp.by" else escape(url)
         )
-        body.append(f"<tr>{cells}<td>{link}</td></tr>")
+        details = "".join(
+            f"<dt>{escape(label)}</dt><dd>{escape(value)}</dd>"
+            for index, (label, value) in enumerate(zip(HEADERS, fields))
+            if index not in TABLE_COLUMNS and value and value != "-"
+        )
+        details_html = f'<details><summary>Подробности</summary><dl>{details}</dl>{link}</details>'
+        cells = "".join(
+            f"<td>{escape(fields[index])}{details_html if index == 1 else ''}</td>"
+            for index in TABLE_COLUMNS
+        )
+        body.append(f"<tr>{cells}</tr>")
     previous = f'<a href="?page={page - 1}">Назад</a>' if page > 1 else ""
     following = f'<a href="?page={page + 1}">Далее</a>' if page < pages else ""
     return f"""<!doctype html>
@@ -72,19 +82,27 @@ def table(db, page):
 :root {{ color-scheme: light dark; }}
 body {{ font: 1rem/1.45 system-ui, sans-serif; margin: 0; padding: 1.25rem; }}
 nav {{ display: flex; flex-wrap: wrap; gap: .75rem 1.25rem; margin-bottom: 1rem; }}
-.table {{ overflow: auto; max-height: 70vh; border: 1px solid GrayText; }}
+.table {{ border: 1px solid GrayText; }}
 table {{ border-collapse: separate; border-spacing: 0; width: 100%; }}
 th, td {{ text-align: left; vertical-align: top; padding: .5rem .65rem; border-bottom: 1px solid GrayText; }}
 th {{ background: Canvas; position: sticky; top: 0; }}
-td {{ min-width: 8rem; overflow-wrap: anywhere; }}
-td:nth-child(2), td:nth-last-child(2) {{ min-width: 24rem; }}
+th, td {{ overflow-wrap: anywhere; }}
+td:first-child, td:nth-child(3) {{ white-space: nowrap; }}
+details {{ margin-top: .35rem; }}
+summary {{ cursor: pointer; }}
+dd {{ margin: 0 0 .45rem; }}
+dt {{ font-weight: 600; }}
+@media (max-width: 36rem) {{
+  th, td {{ padding: .4rem; }}
+  td:first-child, td:nth-child(3) {{ white-space: normal; }}
+}}
 </style>
 <main>
 <h1>База реестра</h1>
 <nav aria-label="База реестра">
   <a href="./">К панели</a>
   <a href="./registry.xlsx">Скачать Excel</a>
-  <span>Записей {total} · Страница {page} из {pages}</span>
+  <span>{f'Показано {(page - 1) * PAGE_SIZE + 1}–{(page - 1) * PAGE_SIZE + len(body)} из {total}' if body else 'Записей пока нет'} · Страница {page} из {pages}</span>
   {previous}
   {following}
 </nav>

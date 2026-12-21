@@ -18,6 +18,7 @@ from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_ope
 from catalog_match import CATALOG_URL, compare
 from registry_export import collect, csv_bytes
 import registry_store
+import registry_view
 
 URL = "https://danger.gskp.by/products-registry"
 INGRESS_IP = "172.30.32.2"
@@ -87,11 +88,11 @@ def deliver_pending(send=None):
     token = str(OPTIONS.get('registry_telegram_token') or '').strip()
     chat = str(OPTIONS.get('registry_telegram_chat') or '').strip()
     topic = OPTIONS.get('registry_telegram_topic_id')
-    if not token or not chat:
+    if not token or not chat or topic is None:
         return 0
-    if not re.fullmatch(r'\d+:[A-Za-z0-9_-]{20,}', token) or not re.fullmatch(r'-?\d{1,20}', chat):
+    if not re.fullmatch(r'\d+:[A-Za-z0-9_-]{20,}', token) or not re.fullmatch(r'-\d{1,20}', chat):
         raise ValueError('Проверьте параметры бота и ID группы Telegram')
-    if topic is not None and (not isinstance(topic, int) or topic <= 0):
+    if type(topic) is not int or topic <= 0:
         raise ValueError('ID темы Telegram должен быть положительным числом')
     if not DELIVERY_LOCK.acquire(blocking=False):
         return 0
@@ -106,10 +107,8 @@ def deliver_pending(send=None):
             if send:
                 send(token, chat, topic, message)
             else:
-                payload = {'chat_id': chat, 'text': message,
+                payload = {'chat_id': chat, 'message_thread_id': topic, 'text': message,
                            'link_preview_options': {'is_disabled': True}}
-                if topic is not None:
-                    payload['message_thread_id'] = topic
                 request = Request(f'https://api.telegram.org/bot{token}/sendMessage',
                                   data=json.dumps(payload).encode('utf-8'),
                                   headers={'Content-Type': 'application/json'}, method='POST')
@@ -269,20 +268,23 @@ def start_batch(*, compare_only=False):
 
 def scheduler():
     """Periodically check the registry and retry previously failed notifications."""
-    last_attempt = 0
+    next_attempt = 0
     while True:
         now = time.time()
+        try:
+            with registry_store.database(DATABASE) as db:
+                complete = db.execute("SELECT value FROM registry_state WHERE key='last_complete'").fetchone()
+            interval = int(OPTIONS.get('registry_poll_hours') or 24) * 3600
+            due = int(complete['value']) + interval if complete else 0
+            if now >= max(due, next_attempt) and not batch_running:
+                next_attempt = now + 900
+                start_batch()
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            logging.warning('Проверка реестра: %s', exc)
         try:
             deliver_pending()
         except Exception as exc:
             logging.warning('Очередь Telegram: %s', str(exc) if isinstance(exc, ValueError) else type(exc).__name__)
-        interval = int(OPTIONS.get('registry_poll_hours') or 24) * 3600
-        if now - last_attempt >= interval:
-            last_attempt = now
-            try:
-                start_batch()
-            except (OSError, ValueError) as exc:
-                logging.warning('Проверка реестра: %s', exc)
         time.sleep(300)
 
 
@@ -369,6 +371,7 @@ select, input:not([type="hidden"]), textarea {{ display: block; width: 100%; mar
 <section class="block" aria-labelledby="batch-heading">
 <h2 id="batch-heading">Общая выгрузка и сверка</h2>
 <p>{escape(database_status)}</p>
+<p><a href="./registry">Открыть базу реестра</a> · <a href="./registry.xlsx">Скачать Excel</a></p>
 <form method="post" action="./batch">
   <input type="hidden" name="token" value="{TOKEN}">
   <button{batch_disabled}>Выгрузить все фильтры</button>
@@ -438,6 +441,20 @@ select, input:not([type="hidden"]), textarea {{ display: block; width: 100%; mar
             return self.send_error(403)
         if self.path == "/":
             return self.show_page()
+        target = urlsplit(self.path)
+        if target.path == "/registry":
+            raw_page = parse_qs(target.query).get("page", ["1"])[0]
+            page = max(1, int(raw_page)) if re.fullmatch(r"[0-9]{1,9}", raw_page) else 1
+            with registry_store.database(DATABASE) as db:
+                html = registry_view.table(db, page)
+            return self.send_content(200, html.encode(), "text/html; charset=utf-8")
+        if self.path == "/registry.xlsx":
+            with registry_store.database(DATABASE) as db:
+                workbook = registry_view.excel(db)
+            return self.send_content(
+                200, workbook, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "domis-registry.xlsx",
+            )
         if self.path == "/snapshot" and SNAPSHOT.exists():
             return self.send_content(200, SNAPSHOT.read_bytes(), "application/octet-stream", SNAPSHOT.name)
         if self.path == "/csv" and EXPORT.exists():

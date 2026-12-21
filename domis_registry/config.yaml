@@ -1,12 +1,12 @@
 name: "Domis Registry"
 description: "Выгрузка записей реестра опасной продукции"
-version: "0.6.0"
+version: "0.6.1"
 slug: domis_registry
 arch:
   - amd64
   - aarch64
 startup: application
-boot: manual
+boot: auto
 init: true
 ingress: true
 ingress_port: 8099

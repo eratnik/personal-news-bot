@@ -77,7 +77,8 @@ class RegistryIntegrationTests(unittest.TestCase):
         with registry_store.database(app.DATABASE) as db:
             registry_store.store_complete(db, [item('1')], now=10)
             registry_store.store_complete(db, [item('1'), item('2'), item('3')], now=20)
-        app.OPTIONS.update(registry_telegram_token='123:' + 'a'*25, registry_telegram_chat='-100123')
+        app.OPTIONS.update(registry_telegram_token='123:' + 'a'*25, registry_telegram_chat='-100123',
+                           registry_telegram_topic_id=42)
         delivered = []
         def partial_send(token, chat, topic, message):
             if 'year_number=3' in message:
@@ -91,6 +92,35 @@ class RegistryIntegrationTests(unittest.TestCase):
         self.assertEqual(len(delivered), 2)
         self.assertIn('year_number=2', delivered[0])
         self.assertIn('year_number=3', delivered[1])
+
+    def test_missing_topic_keeps_pending_notifications(self):
+        with registry_store.database(app.DATABASE) as db:
+            registry_store.store_complete(db, [item('1')], now=10)
+            registry_store.store_complete(db, [item('2')], now=20)
+        app.OPTIONS.update(registry_telegram_token='123:' + 'a'*25, registry_telegram_chat='-100123')
+        self.assertEqual(app.deliver_pending(send=lambda *_: self.fail('unexpected delivery')), 0)
+        with registry_store.database(app.DATABASE) as db:
+            self.assertEqual([entry['record'] for entry in registry_store.pending(db)], ['2'])
+
+    def test_scheduler_uses_last_success_across_restarts(self):
+        with patch.object(app, 'start_batch') as start, patch.object(app.time, 'time', return_value=100000):
+            with patch.object(app.time, 'sleep', side_effect=InterruptedError):
+                with self.assertRaises(InterruptedError):
+                    app.scheduler()
+            start.assert_called_once_with()
+            start.reset_mock()
+            with registry_store.database(app.DATABASE) as db:
+                registry_store.store_complete(db, [item('1')], now=99000)
+            with patch.object(app.time, 'sleep', side_effect=InterruptedError):
+                with self.assertRaises(InterruptedError):
+                    app.scheduler()
+            start.assert_not_called()
+            with registry_store.database(app.DATABASE) as db:
+                registry_store.store_complete(db, [item('1')], now=10000)
+            with patch.object(app.time, 'sleep', side_effect=InterruptedError):
+                with self.assertRaises(InterruptedError):
+                    app.scheduler()
+            start.assert_called_once_with()
 
     def test_empty_result_requires_registry_grid(self):
         header = '<input id="searchProduct" name="name" value="missing">'

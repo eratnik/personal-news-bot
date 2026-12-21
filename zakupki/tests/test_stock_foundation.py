@@ -336,6 +336,42 @@ class StockFoundationTests(unittest.TestCase):
         self.assertEqual(result['ABC123']['locations'], {'Магазин': 2, 'Склад': 3})
         self.assertEqual(result['ABC123']['regions'], {'Минск': 5})
 
+    def test_watch_comment_overlay_and_return_to_filtered_row(self):
+        monitor.Handler.change(object(), {'item': 'ID-321', 'name': 'Тест'}, 'add')
+        filters = {'watch_q': ['Тест'], 'order': ['cost'], 'stock': ['no_price']}
+        html = monitor.page(filters, editor=True)
+        row_id = monitor.watch_row_id('ID-321')
+        self.assertIn(f'id="{row_id}"', html)
+        self.assertIn(f'id="comment-{row_id}"', html)
+        self.assertIn('role="dialog"', html)
+        self.assertIn('name="action" value="watch_note_save"', html)
+        self.assertIn('name="note"', html)
+        return_filters = urllib.parse.urlencode({'watch_q': 'Тест', 'order': 'cost', 'stock': 'no_price'})
+        card = monitor.page({'item': ['ID-321'], 'return': [return_filters]}, editor=True)
+        self.assertIn(monitor.esc(monitor.watch_return_url(return_filters, 'ID-321')), card)
+        self.assertNotIn('https://evil.example', monitor.watch_return_url('https://evil.example/', 'ID-321'))
+        with monitor.database() as db:
+            db.execute("UPDATE watch SET target=50000,target_type='buy' WHERE item='ID-321'")
+        with ThreadingHTTPServer(('127.0.0.1', 0), monitor.Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base = f'http://127.0.0.1:{server.server_port}/'
+                fields = {'token': monitor.TOKEN, 'action': 'watch_note_save', 'item': 'ID-321',
+                          'note': 'Нужен товар', 'return': return_filters}
+                with urllib.request.urlopen(base, data=urllib.parse.urlencode(fields).encode(), timeout=5) as response:
+                    result = response.read().decode()
+                    self.assertIn('Нужен товар', result)
+                    self.assertIn(f'id="{row_id}"', result)
+                    self.assertIn('value="Тест"', result)
+                    self.assertTrue(response.geturl().endswith('#' + row_id))
+            finally:
+                server.shutdown()
+                thread.join()
+        with monitor.database() as db:
+            self.assertEqual(db.execute("SELECT target FROM watch WHERE item='ID-321'").fetchone()[0], 50000)
+            self.assertEqual(db.execute("SELECT note FROM watch_notes WHERE item='ID-321'").fetchone()[0], 'Нужен товар')
+
     def test_manual_1c_id_survives_absent_then_present_reports(self):
         article = '000123456'
         with monitor.database() as db:

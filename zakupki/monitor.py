@@ -50,7 +50,7 @@ EDITOR_ACTIONS = frozenset({"add", "watch", "remove", "model_bind", "model_clear
                             "stock_bind", "stock_unbind", "stock_norms", "inventory_add", "inventory_bind",
                             "inventory_ignore", "inventory_restore", "inventory_unbind", "inventory_update",
                             "inventory_norm_save", "inventory_norm_save_all", "inventory_archive_products", "inventory_restore_products", "match_bind", "check_stock_mail", "stock_region_save",
-                            "stock_location_save", "stock_location_alias", "stock_structure_save_all", "inventory_update_all", "stock_aliases_save_all", "norm_import_apply"})
+                            "stock_location_save", "stock_location_alias", "stock_structure_save_all", "inventory_update_all", "stock_aliases_save_all", "norm_import_apply", "watch_note_save"})
 IMPORT_LIMIT = 5 * 1024 * 1024
 XLSX_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 LOCK = threading.Lock()
@@ -1797,6 +1797,26 @@ WATCH_ORDERS = {
     "near_low": "Ближе к минимуму за 90 дней",
 }
 
+WATCH_FILTER_KEYS = ('watch_q', 'order', 'brand', 'category', 'stock', 'market_filter',
+                     'signal_filter', 'price_from', 'price_to')
+
+
+def watch_row_id(item):
+    return 'watch-row-' + hashlib.sha256(item.encode('utf-8')).hexdigest()[:20]
+
+
+def watch_return_url(raw, item):
+    """Rebuild an internal-only link from recognised filters, never redirect to a supplied URL."""
+    try:
+        if len(raw) > 5000:
+            raise ValueError()
+        pairs = urllib.parse.parse_qsl(raw, keep_blank_values=True, max_num_fields=30)
+    except ValueError:
+        pairs = []
+    safe = {key: value[:120] for key, value in pairs if key in WATCH_FILTER_KEYS}
+    query = urllib.parse.urlencode(safe)
+    return ('?' + query if query else '?') + '#' + watch_row_id(item)
+
 
 def watch_view(rows, query):
     keys = {"watch_q": "", "order": "signal", "brand": "", "category": "",
@@ -2139,17 +2159,30 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
             add_feedback = (f'<p class="add-feedback" role="status"><strong>{label}.</strong> '
                             f'<a href="{esc(link)}">{esc(added["name"])} · ID {esc(added_item)}</a></p>')
     cards = []
+    comment_modals = []
     on_dashboard = not (item or managing_shops or adding_product or managing_stock or managing_locations or managing_inventory or managing_settings or stock_category or matching)
     visible_rows, watch_filters = watch_view(rows, query) if on_dashboard else ([], {})
     controls = watch_controls(rows, watch_filters) if rows and watch_filters else ""
     for row in visible_rows:
         action = render_form("remove", f'<input type="hidden" name="item" value="{esc(row["item"])}">'
                       f'<button class="remove-icon" title="Убрать из списка наблюдения" aria-label="Убрать из списка: {esc(row["name"])}">⊘</button>')
-        detail = "?" + urllib.parse.urlencode({"item": row["item"]})
+        return_filters = urllib.parse.urlencode(watch_filters)
+        detail = "?" + urllib.parse.urlencode({"item": row["item"], "return": return_filters})
+        row_id = watch_row_id(row['item'])
+        modal_id = 'comment-' + row_id
+        back_url = watch_return_url(return_filters, row['item'])
         identifier = f'ID {row["item"]}'
         subtitle = f'<span class="sub">{esc(identifier)}</span>'
         buy, low, market, target, status = watch_metrics(row)
-        note = f'<a href="{esc(detail)}#product-details">{esc(row["note"] or "Добавить комментарий")}</a>'
+        note = f'<a href="#{modal_id}">{esc(row["note"] or "Добавить комментарий")}</a>'
+        comment_form = render_form('watch_note_save',
+            f'<input type="hidden" name="item" value="{esc(row["item"])}">'
+            f'<input type="hidden" name="return" value="{esc(return_filters)}">'
+            f'<label>Комментарий<textarea name="note" maxlength="500" rows="5">{esc(row["note"])}</textarea></label>'
+            f'<div class="modal-actions"><button>Сохранить</button><a href="{esc(back_url)}">Отмена</a></div>')
+        comment_modals.append(f'<div class="comment-overlay" id="{modal_id}" role="dialog" aria-modal="true" aria-labelledby="{modal_id}-title">'
+            f'<div class="comment-dialog"><h2 id="{modal_id}-title">Комментарий · {esc(row["name"])}</h2>'
+            f'{comment_form}</div></div>')
         stock_link = (inventory_views.stock_url('appliances', stock_item=row['inventory_product_id'])
                       if row['inventory_product_id'] else '')
         stock_value = esc(row["stock_total"] if row["stock_total"] is not None else
@@ -2159,7 +2192,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
             value_link = ('?' + urllib.parse.urlencode({'match_item': row['inventory_product_id']})) if row['stock_checked'] and not row['stock_article'] else stock_link
             stock_value = f'<a href="{esc(value_link)}">{stock_value}</a>'
             deviation = f'<a href="{esc(stock_link)}">{deviation}</a>'
-        cards.append(f'<tr><td><a href="{esc(detail)}#product-details">{esc(row["name"])}</a>'
+        cards.append(f'<tr id="{row_id}"><td><a href="{esc(detail)}#product-details">{esc(row["name"])}</a>'
                      f'{subtitle}</td>'
                      f'<td>{buy}</td><td>{low}</td><td>{market}</td>'
                      f'<td>{stock_value}</td>'
@@ -2286,7 +2319,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                          + (shop_form if shop_forms else "<p>Список появится после загрузки CSV конкурентов.</p>")
                          + "</section>")
     dashboard = (f'<section id="watchlist"><h2>Список наблюдения · {len(visible_rows)} из {len(rows)}</h2>'
-                 f'{controls}{table}</section>')
+                 f'{controls}{table}</section>{"".join(comment_modals)}')
     location_settings = '<li><a href="?locations=1">Регионы, магазины и склады</a></li>'
     settings_page = ('<section><h2>Загрузка и настройки</h2><ul>'
                      '<li><a href="?stocks=1">Загрузить остатки 1С и проверить почту</a></li>'
@@ -2628,7 +2661,8 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         stock_page = (f'<section><h2>Остатки 1С</h2>{feedback}{structure_link}{stale_notice}'
                       '<p>Загрузите полный отчёт. Для сопоставленных товаров, отсутствующих в нём, остаток считается нулевым.</p>'
                       f'{upload_stock}{mail_panel}</section>')
-    navigation = "" if on_dashboard else '<p><a href="?#watchlist">← К списку наблюдения</a></p>'
+    back_url = watch_return_url(query.get('return', [''])[0], item) if item and 'return' in query else '?#watchlist'
+    navigation = "" if on_dashboard else f'<p><a href="{esc(back_url)}">← К списку наблюдения</a></p>'
     if choosing and selected:
         card_url = esc("?" + urllib.parse.urlencode({"item": item}) + "#product-details")
         navigation = f'<p><a href="{card_url}">← К карточке товара</a></p>'
@@ -2710,6 +2744,14 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     .watch-table th:first-child{{min-width:185px}}
     .watch-table tr:hover td{{background:#f7faf9}}
     .watch-table td.note{{white-space:pre-wrap}}
+    .watch-table tr[id]{{scroll-margin-top:55px}}
+    .comment-overlay{{display:none;position:fixed;inset:0;z-index:1000;background:rgba(0,0,0,.52);
+      padding:20px;align-items:center;justify-content:center;overflow:auto}}
+    .comment-overlay:target{{display:flex}}
+    .comment-dialog{{width:min(100%,560px);background:white;border-radius:14px;padding:24px;
+      box-shadow:0 12px 40px rgba(0,0,0,.25)}}
+    .comment-dialog textarea{{min-height:120px}}
+    .modal-actions{{display:flex;align-items:center;gap:16px;margin-top:16px}}
     .watch-table td:last-child button{{padding:5px 6px;font-size:14px}}
     .watch-table td:last-child .remove-icon{{background:transparent;color:#aa2929;border:0;font-size:22px;line-height:1}}
     .mapping-table td,.mapping-table th{{padding:5px 8px;white-space:normal;vertical-align:middle}}
@@ -2874,6 +2916,20 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.editor and action not in EDITOR_ACTIONS:
                 self.send_error(403)
+                return
+            if action == 'watch_note_save':
+                item_id = data.get('item', '').strip()
+                note = data.get('note', '').strip()
+                if not item_id or len(item_id) > 120 or len(note) > 500:
+                    raise FormError('Проверьте товар и комментарий: не более 500 символов.')
+                with database() as db:
+                    if not db.execute('SELECT 1 FROM watch WHERE item=?', (item_id,)).fetchone():
+                        raise FormError('Товар больше не находится в списке наблюдения.')
+                    db.execute('REPLACE INTO watch_notes(item,note) VALUES(?,?)', (item_id, note))
+                self.send_response(303)
+                self.send_header('Location', watch_return_url(data.get('return', ''), item_id))
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
                 return
             if action == 'norm_import_apply':
                 category, preview_id = data.get('category', ''), data.get('preview', '')

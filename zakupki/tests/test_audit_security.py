@@ -1,4 +1,5 @@
 import hashlib
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -52,6 +53,43 @@ class AuditSecurityTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 monitor.download('http://example.test/feed')
             opener.assert_not_called()
+
+    def test_maintenance_and_wal_backup_preserve_essential_data(self):
+        now = 1760000000
+        old = now - 100 * 86400
+        with monitor.database() as db:
+            db.execute("INSERT INTO watch VALUES('SKU','Товар',NULL,'buy')")
+            db.execute("INSERT INTO settings VALUES('test_setting','value')")
+            product = db.execute("INSERT INTO inventory_products(name,category,watch_item) VALUES('Товар','appliances','SKU')").lastrowid
+            db.execute("INSERT INTO inventory_links VALUES('ARTICLE',?)", (product,))
+            region = db.execute('SELECT id FROM stock_regions LIMIT 1').fetchone()[0]
+            db.execute("INSERT INTO inventory_region_norms VALUES(?,?,'region',5)", (product, region))
+            db.execute("INSERT INTO snapshots VALUES(1,'digest',?,'')", (now,))
+            db.execute("INSERT INTO price_observations VALUES('2025-10-09',1,?)", (now,))
+            db.execute("INSERT INTO norm_excel_templates VALUES('old','parts','{}',?)", (old,))
+            db.execute("INSERT INTO norm_excel_templates VALUES('new','parts','{}',?)", (now,))
+            for i, status in enumerate(('sent', 'pending', 'failed', 'uncertain', 'sending')):
+                db.execute('''INSERT INTO stock_report_outbox
+                    (category,scheduled,chat,message,workbook,status,updated)
+                    VALUES('parts',?,'-1','text',?,?,?)''', (i, b'file', status, old))
+        monitor.maintain_database(now)
+        with monitor.database() as db:
+            rows = {r['status']: r['workbook'] for r in db.execute('SELECT status,workbook FROM stock_report_outbox')}
+            self.assertIsNone(rows.pop('sent'))
+            self.assertTrue(all(v == b'file' for v in rows.values()))
+            self.assertEqual([r[0] for r in db.execute('SELECT id FROM norm_excel_templates')], ['new'])
+            target = sqlite3.connect(Path(self.tmp.name) / 'restore-test.sqlite3')
+            try:
+                db.backup(target)
+                self.assertEqual(target.execute('SELECT name FROM watch WHERE item=?', ('SKU',)).fetchone()[0], 'Товар')
+                self.assertEqual(target.execute('SELECT count(*) FROM stock_report_outbox').fetchone()[0], 5)
+                self.assertEqual(target.execute("SELECT value FROM settings WHERE key='test_setting'").fetchone()[0], 'value')
+                self.assertEqual(target.execute('SELECT article FROM inventory_links').fetchone()[0], 'ARTICLE')
+                self.assertEqual(target.execute('SELECT value FROM inventory_region_norms').fetchone()[0], 5)
+                self.assertEqual(target.execute('SELECT snapshot FROM price_observations').fetchone()[0], 1)
+                self.assertEqual(target.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
+            finally:
+                target.close()
 
 
 if __name__ == '__main__':

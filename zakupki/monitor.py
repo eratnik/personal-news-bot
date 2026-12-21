@@ -1240,12 +1240,26 @@ def process_stock_reports(now=None):
     stock_delivery.attempt(database, send_stock_report, token, now)
 
 
+def maintain_database(now=None):
+    now = int(time.time() if now is None else now)
+    with database() as db:
+        db.execute('BEGIN IMMEDIATE')
+        db.execute('DELETE FROM norm_excel_previews WHERE created<?', (now - 3600,))
+        db.execute('DELETE FROM norm_excel_templates WHERE created<?', (now - 90 * 86400,))
+        db.execute("UPDATE stock_report_outbox SET workbook=NULL WHERE status='sent' AND updated<? AND workbook IS NOT NULL",
+                   (now - 90 * 86400,))
+        db.execute('DELETE FROM stock_mail_events WHERE updated<?', (now - 90 * 86400,))
+        db.execute("REPLACE INTO state VALUES('maintenance_checked',?)", (now,))
+        db.execute("REPLACE INTO state VALUES('maintenance_error',0)")
+
+
 def worker():
     global LAST_ERROR
     last_attempt = 0
     last_alert_failure = 0
     last_stock_alert_failure = 0
     last_stock_mail_attempt = 0
+    last_maintenance_attempt = 0
     while True:
         try:
             with LOCK:
@@ -1255,6 +1269,17 @@ def worker():
                                 ("catalog_url", "catalog_checked"))
                                if OPTIONS.get(option)]
                 now = time.time()
+                if now - last_maintenance_attempt >= 6 * 3600:
+                    last_maintenance_attempt = now
+                    try:
+                        maintain_database(now)
+                    except (sqlite3.Error, OSError) as exc:
+                        print(f"Обслуживание базы: {type(exc).__name__}", flush=True)
+                        try:
+                            with database() as db:
+                                db.execute("REPLACE INTO state VALUES('maintenance_error',1)")
+                        except sqlite3.Error:
+                            pass
                 if (checked and now - last_attempt >= 300
                         and now - min(checked) >= int(OPTIONS.get("poll_hours", 6)) * 3600):
                     last_attempt = now
@@ -1448,6 +1473,12 @@ def import_stock(raw, received=None, mail_event=None):
                 if code:
                     totals[code] += quantity
             return totals
+        previous_nonzero = {row['article'] for row in db.execute('''SELECT v.article FROM stock_location_values v
+            JOIN stock_locations l ON l.id=v.location_id JOIN stock_regions r ON r.id=l.region_id
+            WHERE l.active=1 AND r.active=1 GROUP BY v.article HAVING sum(v.quantity)>0''')}
+        now_nonzero = {article for article, product in products.items() if sum(product['locations'].values()) > 0}
+        zeroed = len(previous_nonzero - now_nonzero)
+        unusual_zeroing = zeroed if len(previous_nonzero) >= 10 and zeroed >= 10 and zeroed * 2 >= len(previous_nonzero) else 0
         db.execute("DELETE FROM stock_articles")
         db.execute("DELETE FROM stock_location_values WHERE location_id IN "
                    "(SELECT id FROM stock_locations WHERE active=1)")
@@ -1490,6 +1521,7 @@ def import_stock(raw, received=None, mail_event=None):
         imported_at = int(time.time())
         db.execute("REPLACE INTO state VALUES('stock_checked',?)", (imported_at,))
         db.execute("REPLACE INTO state VALUES('stock_source_received',?)", (received if received is not None else imported_at,))
+        db.execute("REPLACE INTO state VALUES('stock_zeroed_warning',?)", (unusual_zeroing,))
         if mail_event is not None:
             mail_event['status'] = f'Импортировано артикулов: {len(products)}'
             record_mail_event(db, mail_event, imported=True)
@@ -2198,6 +2230,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         checked = state(db, "checked")
         market_checked = state(db, "market_checked")
         stock_checked = state(db, "stock_checked")
+        stock_zeroed_warning = state(db, 'stock_zeroed_warning')
         latest = db.execute("SELECT max(id) FROM snapshots").fetchone()[0]
         rows = results(db)
         unmatched = db.execute("""SELECT a.article,a.name FROM stock_articles a
@@ -2216,6 +2249,9 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
             enrich_stock_prices(db, stock_snapshot, rows)
         report_settings = [dict(r) for r in db.execute('SELECT * FROM stock_report_settings ORDER BY category')] if managing_settings and not editor else []
         login_events = [dict(r) for r in db.execute('SELECT day,result,count FROM editor_login_events ORDER BY day DESC,result LIMIT 14')] if managing_settings and not editor else []
+        db_size = ((db.execute('PRAGMA page_count').fetchone()[0] * db.execute('PRAGMA page_size').fetchone()[0])
+                   if managing_settings and not editor else 0)
+        maintenance_error = state(db, 'maintenance_error') if managing_settings and not editor else 0
         report_jobs = [dict(r) for r in db.execute('''SELECT id,category,scheduled,status,error,updated FROM stock_report_outbox
             WHERE id IN (SELECT max(id) FROM stock_report_outbox GROUP BY category)
                OR status IN ('failed','uncertain','pending') ORDER BY id DESC LIMIT 50''')] if managing_settings and not editor else []
@@ -2477,6 +2513,10 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         event_rows = ''.join(f'<li>{esc(row["day"])} · {"ограничено" if row["result"] == "blocked" else "ошибка входа"}: {row["count"]}</li>' for row in login_events)
         settings_page += ('<section><h2>Попытки внешнего входа</h2><p class="sub">Счётчики за 7 дней без паролей и имён пользователей.</p>'
                           + (f'<ul>{event_rows}</ul>' if event_rows else '<p>Ошибок входа не зарегистрировано.</p>') + '</section>')
+        warning = '<p class="error">Ошибка обслуживания базы. Проверьте журнал приложения.</p>' if maintenance_error else ''
+        settings_page += (f'<section><h2>База данных</h2><p>Размер базы: {db_size / 1048576:.1f} МБ '
+                          '(без временного журнала SQLite). Старые предпросмотры и отправленные файлы очищаются автоматически; '
+                          'ожидающие отправки и история цен сохраняются.</p>{warning}</section>')
     if report_settings:
         labels = ('Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс')
         forms = []
@@ -2817,7 +2857,9 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                           ' · <a href="?locations=1">Регионы, магазины и склады</a></p>')
         stale_notice = ('<p class="error">Состав мест хранения изменён. Загрузите полный отчёт заново.</p>'
                         if location_stale else "")
-        stock_page = (f'<section><h2>Остатки 1С</h2>{feedback}{structure_link}{stale_notice}'
+        zero_notice = (f'<p class="error">В последнем отчёте остаток стал нулевым у {stock_zeroed_warning} ранее ненулевых артикулов. '
+                       'Проверьте полноту отчёта 1С.</p>' if stock_zeroed_warning else '')
+        stock_page = (f'<section><h2>Остатки 1С</h2>{feedback}{structure_link}{stale_notice}{zero_notice}'
                       '<p>Загрузите полный отчёт. Для сопоставленных товаров, отсутствующих в нём, остаток считается нулевым.</p>'
                       f'{upload_stock}{mail_panel}</section>')
     back_url = watch_return_url(query.get('return', [''])[0], item) if item and 'return' in query else '?#watchlist'

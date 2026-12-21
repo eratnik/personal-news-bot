@@ -669,6 +669,20 @@ class StockFoundationTests(unittest.TestCase):
             self.assertEqual((row['filename'], row['status'], row['imported']),
                              ('stock.xlsx', 'Импортировано артикулов: 1', 1))
 
+    def test_large_zeroing_is_visible_without_rejecting_full_report(self):
+        rows = []
+        for location in LOCATIONS:
+            rows.append({'A': location})
+            rows.extend({'A': f'ART{i}', 'D': f'Товар {i}', 'R': '1'} for i in range(12))
+        self.assertEqual(monitor.import_stock(workbook(rows)), 12)
+        empty_rows = []
+        for location in LOCATIONS:
+            empty_rows.extend([{'A': location}, {'A': 'NEW', 'D': 'Новый товар', 'R': '1'}])
+        self.assertEqual(monitor.import_stock(workbook(empty_rows)), 1)
+        with monitor.database() as db:
+            self.assertEqual(monitor.state(db, 'stock_zeroed_warning'), 12)
+            self.assertEqual(db.execute('SELECT count(*) FROM stock_articles').fetchone()[0], 1)
+
     def test_full_import_and_incomplete_file_preserves_existing_data(self):
         locations = list(LOCATIONS)
         rows = []

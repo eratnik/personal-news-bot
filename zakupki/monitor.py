@@ -49,7 +49,7 @@ EDITOR_ACTIONS = frozenset({"add", "watch", "remove", "model_bind", "model_clear
                             "stock_bind", "stock_unbind", "stock_norms", "inventory_add", "inventory_bind",
                             "inventory_ignore", "inventory_restore", "inventory_unbind", "inventory_update",
                             "inventory_norm_save", "inventory_norm_save_all", "inventory_archive_products", "inventory_restore_products", "match_bind", "check_stock_mail", "stock_region_save",
-                            "stock_location_save", "stock_location_alias"})
+                            "stock_location_save", "stock_location_alias", "stock_structure_save_all", "inventory_update_all", "stock_aliases_save_all"})
 IMPORT_LIMIT = 5 * 1024 * 1024
 XLSX_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 LOCK = threading.Lock()
@@ -1389,6 +1389,105 @@ def import_stock(raw, received=None):
     return len(products)
 
 
+def stock_structure_revision(regions, locations):
+    payload = [[(r['id'], r['name'], r['active']) for r in sorted(regions, key=lambda x: x['id'])],
+               [(l['id'], l['name'], l['region_id'], l['active'], l['kind'])
+                for l in sorted(locations, key=lambda x: x['id'])]]
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode()).hexdigest()
+
+
+def rows_revision(rows, keys):
+    payload = [[row[key] for key in keys] for row in rows]
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode()).hexdigest()
+
+
+def save_source_roles(data):
+    with database() as db:
+        db.execute('BEGIN IMMEDIATE')
+        sources = db.execute('SELECT * FROM sources ORDER BY name').fetchall()
+        revision = data.get('revision', '')
+        if not re.fullmatch(r'[0-9a-f]{64}', revision) or not hmac.compare_digest(revision, rows_revision(sources, ('id', 'name', 'role'))):
+            raise FormError('Список источников изменился в другом окне. Обновите страницу.')
+        for source in sources:
+            if source['role'] == 'parser':
+                continue
+            role = data.get(f'role_{source["id"]}', '')
+            if role not in {'unassigned', 'supplier', 'ignored'}:
+                raise FormError('Выберите роль каждого источника.')
+            if source['role'] == 'competitor' and role == 'ignored':
+                continue
+            db.execute('UPDATE sources SET role=? WHERE id=?', (role, source['id']))
+
+
+def save_market_shops(data):
+    with database() as db:
+        db.execute('BEGIN IMMEDIATE')
+        shops = db.execute('''SELECT m.shop, h.shop IS NOT NULL AS hidden
+            FROM (SELECT shop FROM market UNION SELECT shop FROM hidden_market_shops) m
+            LEFT JOIN hidden_market_shops h ON h.shop=m.shop ORDER BY m.shop COLLATE NOCASE''').fetchall()
+        revision = data.get('revision', '')
+        if not re.fullmatch(r'[0-9a-f]{64}', revision) or not hmac.compare_digest(revision, rows_revision(shops, ('shop', 'hidden'))):
+            raise FormError('Список магазинов изменился в другом окне. Обновите страницу.')
+        for i, shop in enumerate(shops):
+            hidden = data.get(f'shop_{i}', '')
+            if hidden not in {'0', '1'}:
+                raise FormError('Выберите состояние каждого магазина.')
+            if hidden == '1':
+                db.execute('INSERT OR IGNORE INTO hidden_market_shops VALUES(?)', (shop['shop'],))
+            else:
+                db.execute('DELETE FROM hidden_market_shops WHERE shop=?', (shop['shop'],))
+
+
+def stock_structure_save_all(data):
+    """Validate the complete directory and commit all edits together."""
+    with database() as db:
+        db.execute('BEGIN IMMEDIATE')
+        regions = db.execute('SELECT id,name,active FROM stock_regions ORDER BY id').fetchall()
+        locations = db.execute('SELECT id,name,region_id,active,kind FROM stock_locations ORDER BY id').fetchall()
+        revision = data.get('revision', '')
+        if not re.fullmatch(r'[0-9a-f]{64}', revision) or not hmac.compare_digest(revision, stock_structure_revision(regions, locations)):
+            raise FormError('Справочник изменился в другом окне. Обновите страницу и повторите изменения.')
+        region_values, location_values = [], []
+        active_regions = {r['id'] for r in regions if r['active']}
+        for r in regions:
+            name = data.get(f'region_name_{r["id"]}', '').strip()
+            if not name or len(name) > 250:
+                raise FormError('Укажите название каждого региона (до 250 символов).')
+            region_values.append((r, name))
+        if len({name for _, name in region_values}) != len(region_values):
+            raise FormError('Названия регионов не должны повторяться.')
+        for loc in locations:
+            ident = loc['id']
+            name = data.get(f'location_name_{ident}', '').strip()
+            region = data.get(f'location_region_{ident}', '')
+            kind = data.get(f'location_kind_{ident}', '')
+            active = data.get(f'location_active_{ident}', '')
+            if not name or len(name) > 250 or not region.isascii() or not region.isdigit() or len(region) > 10:
+                raise FormError('Проверьте название и регион каждого места хранения.')
+            if (int(region) not in active_regions and int(region) != loc['region_id']) or kind not in {'unknown', 'store', 'warehouse'} or active not in {'0', '1'}:
+                raise FormError('Проверьте регион, тип и состояние каждого места хранения.')
+            alias = db.execute('SELECT location_id FROM stock_location_aliases WHERE source_name=?', (name,)).fetchone()
+            if alias and alias['location_id'] != ident:
+                raise FormError('Название места уже связано с другим местом хранения.')
+            location_values.append((loc, name, int(region), kind, int(active)))
+        if len({item[1] for item in location_values}) != len(location_values):
+            raise FormError('Названия мест хранения не должны повторяться.')
+        changed = any(r['name'] != name for r, name in region_values)
+        changed |= any((loc['name'], loc['region_id'], loc['active']) != (name, region, active)
+                       for loc, name, region, kind, active in location_values)
+        try:
+            for r, name in region_values:
+                db.execute('UPDATE stock_regions SET name=? WHERE id=?', (name, r['id']))
+            for loc, name, region, kind, active in location_values:
+                db.execute('UPDATE stock_locations SET name=?,region_id=?,kind=?,active=? WHERE id=?',
+                           (name, region, kind, active, loc['id']))
+                db.execute('INSERT OR IGNORE INTO stock_location_aliases VALUES (?,?)', (name, loc['id']))
+        except sqlite3.IntegrityError:
+            raise FormError('Название уже используется.') from None
+        if changed and state(db, 'stock_checked'):
+            db.execute("INSERT OR REPLACE INTO state VALUES ('stock_locations_stale',1)")
+
+
 def stock_structure_change(data, action):
     """Change the location directory without deleting historical measurements."""
     name = data.get("name", "").strip()
@@ -2023,17 +2122,18 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                      f'<td>{target}</td><td>{status}</td><td class="note">{note}</td><td>{action}</td></tr>')
     roles = {"unassigned": "Автоматически", "supplier": "Поставщик", "ignored": "Не учитывать"}
     source_forms = []
+    roles_posted = query.get('_roles_data', {})
     for source in sources:
         if source["role"] == "parser":
             source_forms.append(f'<p>{esc(source["name"])} <span class="sub">Парсер цен · исключён</span></p>')
             continue
-        role = "ignored" if source["role"] == "competitor" else source["role"]
+        role = roles_posted.get(f'role_{source["id"]}', "ignored" if source["role"] == "competitor" else source["role"])
         choices = "".join(f'<option value="{key}" {"selected" if key == role else ""}>{label}</option>'
                           for key, label in roles.items())
-        source_forms.append(render_form("role",
-            f'<input type="hidden" name="source" value="{esc(source["id"])}">'
+        source_forms.append(
+            '<div class="source">'
             f'<label>{esc(source["name"])}<span class="sub">ID {esc(source["id"])}</span></label>'
-            f'<select name="role" aria-label="Роль источника">{choices}</select><button>Сохранить</button>', "source"))
+            f'<select name="role_{source["id"]}" aria-label="Роль источника">{choices}</select></div>')
     watched = {row["item"] for row in rows}
     name_input = '<label>Название товара<input name="name" maxlength="120"></label>'
     search_results = []
@@ -2105,11 +2205,14 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     sync_button = (render_form("logout", '<button class="quiet">Выйти</button>') if editor
                    else render_form("sync", sync_context + '<button class="quiet">Обновить цены</button>'))
     chooser = model_chooser(selected, market_models, model_term, market_checked, render_form) if choosing and selected else ""
+    roles_revision = roles_posted.get('revision', rows_revision(sources, ('id', 'name', 'role')))
+    roles_form = render_form('roles_save_all', f'<input type="hidden" name="revision" value="{esc(roles_revision)}">'
+                             + ''.join(source_forms) + '<p><button>Сохранить все роли</button></p>')
     administration = "" if editor else (
         f'<section><h2>Источники данных</h2>{settings}</section>'
-        f'<details><summary>Роли источников · {len(sources)}</summary>'
+        f'<details{" open" if roles_posted else ""}><summary>Роли источников · {len(sources)}</summary>'
         f'<p>Оптовые цены ShopManager учитываются автоматически. Ненужный прайс можно исключить.</p>'
-        f'{"".join(source_forms)}</details>')
+        f'{roles_form}</details>')
     add_error = error if query.get("add_error") else ""
     problem_text = (error if not add_error else "") or LAST_ERROR
     problem = f'<p class="error" role="alert">{esc(problem_text)}</p>' if problem_text else ""
@@ -2123,17 +2226,18 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     shop_settings = ""
     if managing_shops:
         shop_forms = []
-        for shop in shops:
-            action = "Показывать" if shop["hidden"] else "Скрыть"
-            status = "Скрыт" if shop["hidden"] else "Учитывается"
-            shop_forms.append(render_form("market_shop",
-                f'<input type="hidden" name="shop" value="{esc(shop["shop"])}">'
-                f'<input type="hidden" name="hidden" value="{int(not shop["hidden"])}">'
-                f'<label>{esc(shop["shop"])}<span class="sub">{status}</span></label>'
-                f'<button class="quiet" aria-label="{action} {esc(shop["shop"])}">{action}</button>', "source"))
+        shops_posted = query.get('_shops_data', {})
+        for i, shop in enumerate(shops):
+            hidden = shops_posted.get(f'shop_{i}', str(int(shop['hidden'])))
+            shop_forms.append(f'<div class="source"><label>{esc(shop["shop"])}'
+                f'<select name="shop_{i}"><option value="0"{" selected" if hidden == "0" else ""}>Учитывается</option>'
+                f'<option value="1"{" selected" if hidden == "1" else ""}>Скрыт</option></select></label></div>')
+        shop_revision = shops_posted.get('revision', rows_revision(shops, ('shop', 'hidden')))
+        shop_form = render_form('shops_save_all', f'<input type="hidden" name="revision" value="{esc(shop_revision)}">'
+                                + ''.join(shop_forms) + '<p><button>Сохранить все изменения</button></p>')
         shop_settings = ('<section><h2>Магазины конкурентов</h2>'
                          '<p>Скрытые магазины исключаются из сравнения, истории в карточках и сводок.</p>'
-                         + ("".join(shop_forms) or "<p>Список появится после загрузки CSV конкурентов.</p>")
+                         + (shop_form if shop_forms else "<p>Список появится после загрузки CSV конкурентов.</p>")
                          + "</section>")
     dashboard = (f'<section id="watchlist"><h2>Список наблюдения · {len(visible_rows)} из {len(rows)}</h2>'
                  f'{controls}{table}</section>')
@@ -2146,18 +2250,25 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     if report_settings:
         labels = ('Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс')
         forms = []
+        reports_posted = query.get('_reports_data', {})
+        report_pairs = query.get('_reports_pairs', [])
         for setting in report_settings:
-            selected = set(json.loads(setting['days']))
-            days = ''.join(f'<label><input type="checkbox" name="day" value="{i}"'
+            category = setting['category']
+            selected = ({int(value) for key, value in report_pairs if key == f'day_{category}' and value in '0123456' and len(value) == 1}
+                        if reports_posted else set(json.loads(setting['days'])))
+            enabled = reports_posted.get(f'enabled_{category}') == '1' if reports_posted else setting['enabled']
+            days = ''.join(f'<label><input type="checkbox" name="day_{category}" value="{i}"'
                            f'{" checked" if i in selected else ""}>{label}</label>' for i, label in enumerate(labels))
             title = 'Бытовая техника' if setting['category'] == 'appliances' else 'Запчасти'
-            forms.append(f'<h3>{title}</h3>' + render_form('stock_report_settings',
-                f'<input type="hidden" name="category" value="{setting["category"]}">'
-                f'<label><input type="checkbox" name="enabled" value="1"{" checked" if setting["enabled"] else ""}> Включить</label>'
-                f'{days}<label>Время<input type="time" name="time" value="{esc(setting["at_time"])}" required></label>'
-                f'<label>Группа Telegram<input name="chat" value="{esc(setting["chat"])}" maxlength="80"></label>'
-                f'<label>Номер темы<input type="number" min="1" name="topic" value="{esc(setting["topic"] or "")}"></label>'
-                '<button>Сохранить расписание</button>', 'fields'))
+            forms.append(f'<h3>{title}</h3><div class="fields">'
+                f'<label><input type="checkbox" name="enabled_{category}" value="1"{" checked" if enabled else ""}> Включить</label>'
+                f'{days}<label>Время<input type="time" name="time_{category}" value="{esc(reports_posted.get(f"time_{category}", setting["at_time"]))}" required></label>'
+                f'<label>Группа Telegram<input name="chat_{category}" value="{esc(reports_posted.get(f"chat_{category}", setting["chat"]))}" maxlength="80"></label>'
+                f'<label>Номер темы<input type="number" min="1" name="topic_{category}" value="{esc(reports_posted.get(f"topic_{category}", setting["topic"] or ""))}"></label></div>')
+        schedule_revision = reports_posted.get('revision', rows_revision(report_settings, ('category', 'enabled', 'days', 'at_time', 'chat', 'topic')))
+        schedule_form = render_form('stock_reports_save_all',
+            f'<input type="hidden" name="revision" value="{esc(schedule_revision)}">' + ''.join(forms)
+            + '<p><button>Сохранить все расписания</button></p>')
         job_rows = []
         statuses = {'pending': 'ожидает', 'sending': 'отправляется', 'sent': 'отправлено',
                     'failed': 'ошибка, будет повтор', 'uncertain': 'результат неизвестен'}
@@ -2169,7 +2280,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                             f'{esc(statuses.get(job["status"], job["status"]))} · {esc(job["error"])}{retry}</li>')
         settings_page += ('<section><h2>Рассылка рекомендаций</h2><p>Используется настроенный токен Telegram. '
                           'Если результат отправки неизвестен, проверьте группу до повтора: сообщение могло прийти.</p>'
-                          + ''.join(forms) + '<h3>Результаты отправки</h3><ul>' + ''.join(job_rows) + '</ul></section>')
+                          + schedule_form + '<h3>Результаты отправки</h3><ul>' + ''.join(job_rows) + '</ul></section>')
     registry_url = (OPTIONS.get('registry_app_url') or '').strip()
     if registry_url:
         try:
@@ -2194,41 +2305,49 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     {upload}</section>"""
     location_page = ""
     if managing_locations:
-        region_forms = "".join(render_form("stock_region_save",
-            f'<input type="hidden" name="id" value="{region["id"]}">'
-            f'<label>Регион<input name="name" required maxlength="250" value="{esc(region["name"])}"></label>'
-            '<button class="quiet">Сохранить</button>', "source") for region in regions)
+        posted = query.get('_structure_data', {})
+        def field(name, fallback):
+            return posted.get(name, str(fallback))
+        def region_value(loc):
+            value = field(f'location_region_{loc["id"]}', loc['region_id'])
+            return int(value) if value.isascii() and value.isdigit() and len(value) <= 10 else loc['region_id']
+        region_forms = "".join(f'<div class="source"><label>Регион<input name="region_name_{region["id"]}" '
+            f'required maxlength="250" value="{esc(field(f"region_name_{region["id"]}", region["name"]))}"></label></div>' for region in regions)
         region_add = render_form("stock_region_save",
             '<label>Новый регион<input name="name" required maxlength="250"></label>'
             '<button>Добавить регион</button>', "fields")
         def region_options(selected=None):
             return "".join(f'<option value="{region["id"]}"'
-                           f'{" selected" if selected == region["id"] else ""}>{esc(region["name"])}</option>'
-                           for region in regions if region["active"])
+                           f'{" selected" if selected == region["id"] else ""}>{esc(region["name"])}'
+                           f'{" (неактивен)" if not region["active"] else ""}</option>'
+                           for region in regions if region["active"] or selected == region["id"])
         def location_options():
             return '<option value="">Выберите место хранения</option>' + "".join(
                 f'<option value="{loc["id"]}">{esc(loc["name"])}</option>' for loc in locations)
         def kind_options(selected='unknown'):
             return ''.join(f'<option value="{key}"{" selected" if selected == key else ""}>{label}</option>'
                            for key, label in (('unknown', 'Не указан'), ('store', 'Магазин'), ('warehouse', 'Склад')))
-        location_forms = "".join(render_form("stock_location_save",
-            f'<input type="hidden" name="id" value="{loc["id"]}">'
-            f'<label>Короткое название<input name="name" required maxlength="250" value="{esc(loc["name"])}"></label>'
-            f'<label>Регион<select name="region">{region_options(loc["region_id"])}</select></label>'
-            f'<label>Тип<select name="kind">{kind_options(loc["kind"])}</select></label>'
-            f'<label>Состояние<select name="active"><option value="1"{" selected" if loc["active"] else ""}>'
-            f'Учитывается</option><option value="0"{" selected" if not loc["active"] else ""}>'
-            'Не учитывается</option></select></label><button class="quiet">Сохранить</button>', "source")
+        location_forms = "".join(
+            f'<div class="source"><label>Короткое название<input name="location_name_{loc["id"]}" required maxlength="250" value="{esc(field(f"location_name_{loc["id"]}", loc["name"]))}"></label>'
+            f'<label>Регион<select name="location_region_{loc["id"]}">{region_options(region_value(loc))}</select></label>'
+            f'<label>Тип<select name="location_kind_{loc["id"]}">{kind_options(field(f"location_kind_{loc["id"]}", loc["kind"]))}</select></label>'
+            f'<label>Состояние<select name="location_active_{loc["id"]}"><option value="1"{" selected" if field(f"location_active_{loc["id"]}", loc["active"]) == "1" else ""}>'
+            f'Учитывается</option><option value="0"{" selected" if field(f"location_active_{loc["id"]}", loc["active"]) == "0" else ""}>'
+            'Не учитывается</option></select></label></div>'
             for loc in locations)
+        structure_fields = (f'<input type="hidden" name="revision" value="{esc(field("revision", stock_structure_revision(regions, locations)))}">'
+                            f'<h3>Регионы</h3>{region_forms}<h3>Магазины и склады</h3>{location_forms}'
+                            '<p><button>Сохранить все изменения</button></p>')
         location_add = render_form("stock_location_save",
             '<label>Новое место хранения<input name="name" required maxlength="250"></label>'
             f'<label>Регион<select name="region">{region_options()}</select></label>'
             f'<label>Тип<select name="kind">{kind_options()}</select></label>'
             '<input type="hidden" name="active" value="1"><button>Добавить место</button>', "fields")
-        aliases = "".join(render_form("stock_location_alias",
-            f'<input type="hidden" name="name" value="{esc(entry["source_name"])}">'
-            f'<label>{esc(entry["source_name"])}<select name="location" required>{location_options()}</select></label>'
-            '<button class="quiet">Связать</button>', "source") for entry in unknown_locations)
+        alias_rows = ''.join(f'<div class="source"><label>{esc(entry["source_name"])}'
+            f'<select name="alias_{i}">{location_options()}</select></label></div>' for i, entry in enumerate(unknown_locations))
+        alias_revision = rows_revision(unknown_locations, ('source_name',))
+        aliases = render_form('stock_aliases_save_all', f'<input type="hidden" name="revision" value="{alias_revision}">'
+                              + alias_rows + '<p><button>Связать выбранные названия</button></p>') if alias_rows else ''
         alias_add = render_form("stock_location_alias",
             '<label>Название из файла 1С<input name="name" required maxlength="250"></label>'
             f'<label>Место хранения<select name="location" required>{location_options()}</select></label>'
@@ -2237,7 +2356,8 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
             '<p>Здесь можно добавить магазин или склад, изменить его регион и короткое название. '
             'Исходное название из 1С сохраняется для сопоставления. После изменения загрузите новый полный отчёт.</p>'
             f'{"<p class=error>Состав мест изменён. Требуется новый полный отчёт.</p>" if location_stale else ""}'
-            f'<h3>Регионы</h3>{region_forms}{region_add}<h3>Магазины и склады</h3>{location_forms}{location_add}'
+            f'{render_form("stock_structure_save_all", structure_fields)}'
+            f'<h3>Добавить регион</h3>{region_add}<h3>Добавить место хранения</h3>{location_add}'
             '<h3>Неизвестные названия в отчёте</h3>'
             '<p>Свяжите название из 1С с существующим местом или добавьте новое выше. '
             'Неиспользуемые склады можно оставить без связи.</p>'
@@ -2269,6 +2389,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                 f'{"<p>Показаны первые 40 результатов. Уточните поиск.</p>" if len(match_rows) > 40 else ""}'
                 f'{"<p>Совпадений нет. Проверьте поиск или дождитесь полного отчёта 1С.</p>" if not items else ""}</section>')
     if managing_inventory:
+        product_posted = query.get('_inventory_data', {})
         preferred_category = query.get('category_pref', ['appliances'])[0]
         if preferred_category not in {'appliances', 'parts'}:
             preferred_category = 'appliances'
@@ -2300,18 +2421,21 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         unlinked_products = "".join(f'<li>{esc(p["name"])} · '
             f'{"Бытовая техника" if p["category"] == "appliances" else "Запчасти"}'
             f'{" · ID " + esc(p["watch_item"]) if p["watch_item"] else ""}</li>' for p in no_article)
-        product_editors = "".join(render_form("inventory_update",
-            f'<input type="hidden" name="product_id" value="{p["id"]}">'
-            f'<input type="hidden" name="stock_q" value="{esc(stock_search)}">'
-            f'<label>Товар<input name="name" required maxlength="250" value="{esc(p["name"])}"></label>'
-            f'<label>Раздел<select name="category"><option value="appliances"'
-            f'{" selected" if p["category"] == "appliances" else ""}>Бытовая техника</option>'
-            f'<option value="parts"{" selected" if p["category"] == "parts" else ""}>Запчасти</option></select></label>'
-            f'<label>ID в мониторинге цен<input name="watch_item" maxlength="120" value="{esc(p["watch_item"] or "")}" '
+        editable_products = [p for p in inventory_products if stock_search.casefold() in (p['name'] + ' ' + (p['article'] or '')).casefold()]
+        product_editors = "".join(
+            f'<div class="source"><label>Товар<input name="product_name_{p["id"]}" required maxlength="250" value="{esc(product_posted.get(f"product_name_{p["id"]}", p["name"]))}"></label>'
+            f'<label>Раздел<select name="product_category_{p["id"]}"><option value="appliances"'
+            f'{" selected" if product_posted.get(f"product_category_{p["id"]}", p["category"]) == "appliances" else ""}>Бытовая техника</option>'
+            f'<option value="parts"{" selected" if product_posted.get(f"product_category_{p["id"]}", p["category"]) == "parts" else ""}>Запчасти</option></select></label>'
+            f'<label>ID в мониторинге цен<input name="product_watch_{p["id"]}" maxlength="120" value="{esc(product_posted.get(f"product_watch_{p["id"]}", p["watch_item"] or ""))}" '
             f'{"readonly " if p["watch_item"] else ""}placeholder="Для связи с техникой"></label>'
             f'<span class="sub">{esc(p["article"] or "Без артикула")}</span>'
-            '<button class="quiet">Сохранить</button>', "source") for p in inventory_products
-            if stock_search.casefold() in (p["name"] + " " + (p["article"] or "")).casefold())
+            '</div>' for p in editable_products)
+        products_revision = rows_revision(editable_products, ('id', 'name', 'category', 'watch_item', 'article'))
+        products_form = render_form('inventory_update_all',
+            f'<input type="hidden" name="stock_q" value="{esc(stock_search)}">'
+            f'<input type="hidden" name="revision" value="{esc(product_posted.get("revision", products_revision))}">{product_editors}'
+            '<p><button>Сохранить все товары</button></p>') if product_editors else '<p>Товаров нет.</p>'
         manual_add = render_form("inventory_add",
             '<label>Название товара<input name="name" required maxlength="250"></label>'
             f'<label>Раздел<select name="category">{category_options}</select></label>'
@@ -2375,7 +2499,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
             '<p class="sub">Товар можно добавить без остатка и без связи с мониторингом цен.</p>'
             f'<details><summary>Товары без артикула · {len(no_article)}</summary>'
             f'<ul>{unlinked_products or "<li>Таких товаров нет.</li>"}</ul></details>'
-            f'<details><summary>Редактировать товары</summary>{product_editors or "<p>Товаров нет.</p>"}</details>'
+            f'<details{" open" if product_posted else ""}><summary>Редактировать товары</summary>{products_form}</details>'
             f'<h3>Товары из 1С · {len(selected_articles)}</h3>'
             '<p class="sub">Свяжите ID 1С и название из отчёта с товаром рабочего места. '
             'Для техники товар рабочего места может быть связан с ID ShopManager; у запчастей такая связь не нужна.</p>'
@@ -2657,11 +2781,11 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get_content_type() == "multipart/form-data":
                 self.upload_workbook(length)
                 return
-            if not 0 < length <= 65536:
+            if not 0 < length <= 2 * 1024 * 1024:
                 self.send_error(413)
                 return
             pairs = urllib.parse.parse_qsl(self.rfile.read(length).decode(),
-                                          keep_blank_values=True, max_num_fields=1000)
+                                          keep_blank_values=True, max_num_fields=10000)
             data = dict(pairs)
             token = data.get("token", "").encode("utf-8")
             if not secrets.compare_digest(token, self.csrf_token.encode("ascii")):
@@ -2673,6 +2797,40 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.editor and action not in EDITOR_ACTIONS:
                 self.send_error(403)
+                return
+            if action == 'roles_save_all':
+                save_source_roles(data)
+                self.render({'settings': ['1']})
+                return
+            if action == 'shops_save_all':
+                save_market_shops(data)
+                self.render({'shops': ['1']})
+                return
+            if action == 'stock_reports_save_all':
+                try:
+                    with database() as db:
+                        db.execute('BEGIN IMMEDIATE')
+                        settings_rows = db.execute('SELECT * FROM stock_report_settings ORDER BY category').fetchall()
+                        revision = data.get('revision', '')
+                        keys = ('category', 'enabled', 'days', 'at_time', 'chat', 'topic')
+                        if not re.fullmatch(r'[0-9a-f]{64}', revision) or not hmac.compare_digest(revision, rows_revision(settings_rows, keys)):
+                            raise FormError('Расписания изменились в другом окне. Обновите страницу.')
+                        for setting in settings_rows:
+                            cat = setting['category']
+                            raw_days = [v for k, v in pairs if k == f'day_{cat}']
+                            topic = data.get(f'topic_{cat}', '').strip()
+                            if any(not x.isascii() or not x.isdigit() or len(x) > 1 for x in raw_days) or (topic and (not topic.isascii() or not topic.isdigit() or len(topic) > 18)):
+                                raise FormError('Проверьте дни недели и номер темы.')
+                            days = sorted(set(int(x) for x in raw_days))
+                            enabled = data.get(f'enabled_{cat}') == '1'
+                            at_time, chat = data.get(f'time_{cat}', ''), data.get(f'chat_{cat}', '').strip()
+                            topic_value = int(topic) if topic else None
+                            old = (bool(setting['enabled']), json.loads(setting['days']), setting['at_time'], setting['chat'], setting['topic'])
+                            if (enabled, days, at_time, chat, topic_value) != old:
+                                stock_delivery.save_settings(db, cat, enabled, days, at_time, chat, topic_value, time.time())
+                except ValueError as exc:
+                    raise FormError(str(exc)) from None
+                self.render({'settings': ['1']})
                 return
             if action == 'stock_report_settings':
                 raw_days = [v for k, v in pairs if k == 'day']
@@ -2757,6 +2915,64 @@ class Handler(BaseHTTPRequestHandler):
                 except inventory.InventoryError as exc:
                     raise FormError(str(exc)) from None
                 self.render({'stock_view': [category], 'archived': ['1'] if action == 'inventory_restore_products' else ['0']})
+                return
+            if action == 'stock_structure_save_all':
+                stock_structure_save_all(data)
+                self.render({'locations': ['1']})
+                return
+            if action == 'stock_aliases_save_all':
+                with database() as db:
+                    db.execute('BEGIN IMMEDIATE')
+                    unknown = db.execute('SELECT source_name FROM stock_unknown_locations ORDER BY source_name').fetchall()
+                    revision = data.get('revision', '')
+                    if not re.fullmatch(r'[0-9a-f]{64}', revision) or not hmac.compare_digest(revision, rows_revision(unknown, ('source_name',))):
+                        raise FormError('Список названий изменился в другом окне. Обновите страницу.')
+                    changed = False
+                    for i, entry in enumerate(unknown):
+                        raw = data.get(f'alias_{i}', '')
+                        if not raw:
+                            continue
+                        if not raw.isascii() or not raw.isdigit() or len(raw) > 10 or not db.execute('SELECT 1 FROM stock_locations WHERE id=?', (int(raw),)).fetchone():
+                            raise FormError('Выберите существующее место хранения.')
+                        name, ident = entry['source_name'], int(raw)
+                        old = db.execute('SELECT location_id FROM stock_location_aliases WHERE source_name=?', (name,)).fetchone()
+                        if old and old['location_id'] != ident:
+                            raise FormError('Название уже связано с другим местом хранения.')
+                        db.execute('INSERT OR IGNORE INTO stock_location_aliases VALUES (?,?)', (name, ident))
+                        db.execute('DELETE FROM stock_unknown_locations WHERE source_name=?', (name,))
+                        changed |= not bool(old)
+                    if changed and state(db, 'stock_checked'):
+                        db.execute("INSERT OR REPLACE INTO state VALUES ('stock_locations_stale',1)")
+                self.render({'locations': ['1']})
+                return
+            if action == 'inventory_update_all':
+                term = data.get('stock_q', '').strip()[:120]
+                try:
+                    with database() as db:
+                        db.execute('BEGIN IMMEDIATE')
+                        all_products = db.execute('''SELECT p.id,p.name,p.category,p.watch_item,l.article
+                            FROM inventory_products p LEFT JOIN inventory_links l ON l.product_id=p.id
+                            ORDER BY p.name COLLATE NOCASE,p.id''').fetchall()
+                        products = [p for p in all_products if term.casefold() in (p['name'] + ' ' + (p['article'] or '')).casefold()]
+                        revision = data.get('revision', '')
+                        keys = ('id', 'name', 'category', 'watch_item', 'article')
+                        if not re.fullmatch(r'[0-9a-f]{64}', revision) or not hmac.compare_digest(revision, rows_revision(products, keys)):
+                            raise FormError('Список товаров изменился в другом окне. Обновите страницу.')
+                        for p in products:
+                            ident = p['id']
+                            name = data.get(f'product_name_{ident}')
+                            category = data.get(f'product_category_{ident}')
+                            requested = data.get(f'product_watch_{ident}', '').strip()
+                            if name is None or category is None:
+                                raise FormError('Не все товары переданы. Обновите страницу и повторите.')
+                            if name.strip() != p['name'] or category != p['category']:
+                                inventory.update_product(db, ident, name, category)
+                            if requested and requested != (p['watch_item'] or ''):
+                                inventory.attach_watch(db, ident, requested)
+                                inventory_norms.sync_legacy(db, ident)
+                except inventory.InventoryError as exc:
+                    raise FormError(str(exc)) from None
+                self.render({'manage_inventory': ['1'], 'stock_q': [term]})
                 return
             if action in {"stock_region_save", "stock_location_save", "stock_location_alias"}:
                 stock_structure_change(data, action)
@@ -2877,20 +3093,35 @@ class Handler(BaseHTTPRequestHandler):
                 self.render({})
         except FormError as exc:
             query = {}
-            if data.get('action') in {'stock_report_settings', 'stock_report_retry'}:
+            if data.get('action') in {'stock_report_settings', 'stock_report_retry', 'stock_reports_save_all'}:
                 query['settings'] = ['1']
+                if data.get('action') == 'stock_reports_save_all':
+                    query['_reports_data'] = data
+                    query['_reports_pairs'] = pairs
+            if data.get('action') == 'roles_save_all':
+                query['settings'] = ['1']
+                query['_roles_data'] = data
+            if data.get('action') == 'shops_save_all':
+                query['shops'] = ['1']
+                query['_shops_data'] = data
             if data.get('action') == 'match_bind':
                 query['match_item'] = [data.get('product_id', '')]
                 query['match_q'] = [data.get('match_q', '')]
             if data.get("action") == "market_shop":
                 query["shops"] = ["1"]
-            if data.get("action") in {"stock_region_save", "stock_location_save", "stock_location_alias"}:
+            if data.get("action") in {"stock_region_save", "stock_location_save", "stock_location_alias", "stock_structure_save_all", "stock_aliases_save_all"}:
                 query["locations"] = ["1"]
+                if data.get('action') == 'stock_structure_save_all':
+                    query['_structure_data'] = data
             if data.get("action") in {"inventory_add", "inventory_update", "inventory_bind", "inventory_unbind", "inventory_ignore", "inventory_restore"}:
                 query["manage_inventory"] = ["1"]
                 query["stock_q"] = [data.get("stock_q", "")]
                 query["inventory_filter"] = [data.get("inventory_filter", "")]
                 query["stock_page"] = [data.get("stock_page", "1")]
+            if data.get('action') == 'inventory_update_all':
+                query['manage_inventory'] = ['1']
+                query['stock_q'] = [data.get('stock_q', '')]
+                query['_inventory_data'] = data
             if data.get('action') in {'inventory_norm_save', 'inventory_norm_save_all'}:
                 query['stock_view'] = [data.get('category', '')]
                 query['stock_item'] = [data.get('product_id', '')]

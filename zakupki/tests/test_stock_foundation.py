@@ -336,6 +336,136 @@ class StockFoundationTests(unittest.TestCase):
         self.assertEqual(result['ABC123']['locations'], {'Магазин': 2, 'Склад': 3})
         self.assertEqual(result['ABC123']['regions'], {'Минск': 5})
 
+    def test_save_all_locations_is_atomic_and_rejects_stale_form(self):
+        html = monitor.page({'locations': ['1']}, editor=True)
+        self.assertIn('Сохранить все изменения', html)
+        self.assertEqual(html.count('value="stock_structure_save_all"'), 1)
+        with monitor.database() as db:
+            regions = db.execute('SELECT id,name,active FROM stock_regions ORDER BY id').fetchall()
+            locations = db.execute('SELECT id,name,region_id,active,kind FROM stock_locations ORDER BY id').fetchall()
+            db.execute("INSERT OR REPLACE INTO state VALUES ('stock_checked',1)")
+        data = {'revision': monitor.stock_structure_revision(regions, locations)}
+        for r in regions:
+            data[f'region_name_{r["id"]}'] = r['name']
+        for loc in locations:
+            for key, value in (('name', loc['name']), ('region', loc['region_id']),
+                               ('active', loc['active']), ('kind', loc['kind'])):
+                data[f'location_{key}_{loc["id"]}'] = str(value)
+        first, second = locations[:2]
+        data[f'location_name_{first["id"]}'] = 'Новое короткое имя'
+        data[f'location_kind_{second["id"]}'] = 'warehouse'
+        invalid = dict(data, **{f'location_kind_{second["id"]}': 'invalid'})
+        with self.assertRaises(monitor.FormError):
+            monitor.stock_structure_save_all(invalid)
+        with monitor.database() as db:
+            self.assertEqual(db.execute('SELECT name FROM stock_locations WHERE id=?', (first['id'],)).fetchone()[0], first['name'])
+            self.assertEqual(monitor.state(db, 'stock_locations_stale'), 0)
+        monitor.stock_structure_save_all(data)
+        with monitor.database() as db:
+            self.assertEqual(db.execute('SELECT name FROM stock_locations WHERE id=?', (first['id'],)).fetchone()[0], 'Новое короткое имя')
+            self.assertEqual(db.execute('SELECT kind FROM stock_locations WHERE id=?', (second['id'],)).fetchone()[0], 'warehouse')
+            self.assertEqual(monitor.state(db, 'stock_locations_stale'), 1)
+            self.assertIsNotNone(db.execute('SELECT 1 FROM stock_location_aliases WHERE source_name=? AND location_id=?', (first['name'], first['id'])).fetchone())
+        with self.assertRaisesRegex(monitor.FormError, 'другом окне'):
+            monitor.stock_structure_save_all(data)
+
+    def test_change_only_location_type_does_not_invalidate_stock(self):
+        with monitor.database() as db:
+            regions = db.execute('SELECT id,name,active FROM stock_regions ORDER BY id').fetchall()
+            locations = db.execute('SELECT id,name,region_id,active,kind FROM stock_locations ORDER BY id').fetchall()
+            db.execute("INSERT OR REPLACE INTO state VALUES ('stock_checked',1)")
+        data = {'revision': monitor.stock_structure_revision(regions, locations)}
+        for r in regions:
+            data[f'region_name_{r["id"]}'] = r['name']
+        for loc in locations:
+            for key, value in (('name', loc['name']), ('region', loc['region_id']),
+                               ('active', loc['active']), ('kind', loc['kind'])):
+                data[f'location_{key}_{loc["id"]}'] = str(value)
+        data[f'location_kind_{locations[0]["id"]}'] = 'unknown'
+        monitor.stock_structure_save_all(data)
+        with monitor.database() as db:
+            self.assertEqual(monitor.state(db, 'stock_locations_stale'), 0)
+
+    def test_bulk_roles_and_competitor_shops_are_atomic(self):
+        with monitor.database() as db:
+            db.execute("INSERT INTO sources VALUES('a','A','unassigned')")
+            db.execute("INSERT INTO sources VALUES('b','B','supplier')")
+            db.execute("INSERT INTO market VALUES('x','shop1',100)")
+            db.execute("INSERT INTO market VALUES('x','shop2',200)")
+            sources = db.execute('SELECT * FROM sources ORDER BY name').fetchall()
+            shops = db.execute('''SELECT m.shop,h.shop IS NOT NULL AS hidden FROM
+                (SELECT shop FROM market UNION SELECT shop FROM hidden_market_shops) m
+                LEFT JOIN hidden_market_shops h ON h.shop=m.shop ORDER BY m.shop COLLATE NOCASE''').fetchall()
+        role_data = {'revision': monitor.rows_revision(sources, ('id', 'name', 'role')), 'role_a': 'ignored', 'role_b': 'bad'}
+        with self.assertRaises(monitor.FormError):
+            monitor.save_source_roles(role_data)
+        with monitor.database() as db:
+            self.assertEqual(db.execute("SELECT role FROM sources WHERE id='a'").fetchone()[0], 'unassigned')
+        role_data['role_b'] = 'supplier'
+        monitor.save_source_roles(role_data)
+        shop_data = {'revision': monitor.rows_revision(shops, ('shop', 'hidden')), 'shop_0': '1', 'shop_1': '1'}
+        monitor.save_market_shops(shop_data)
+        with monitor.database() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM hidden_market_shops').fetchone()[0], 2)
+        with self.assertRaisesRegex(monitor.FormError, 'другом окне'):
+            monitor.save_market_shops(shop_data)
+
+    def test_bulk_schedule_changes_preserve_unchanged_cursor(self):
+        with monitor.database() as db:
+            db.execute("UPDATE stock_report_settings SET cursor=123 WHERE category='parts'")
+            settings = db.execute('SELECT * FROM stock_report_settings ORDER BY category').fetchall()
+        pairs = [('token', monitor.TOKEN), ('action', 'stock_reports_save_all'),
+                 ('revision', monitor.rows_revision(settings, ('category', 'enabled', 'days', 'at_time', 'chat', 'topic')))]
+        for setting in settings:
+            cat = setting['category']
+            pairs += [(f'day_{cat}', '0'), (f'time_{cat}', '10:00' if cat == 'appliances' else setting['at_time']),
+                      (f'chat_{cat}', setting['chat']), (f'topic_{cat}', '')]
+        with ThreadingHTTPServer(('127.0.0.1', 0), monitor.Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with urllib.request.urlopen(f'http://127.0.0.1:{server.server_port}/', data=urllib.parse.urlencode(pairs).encode(), timeout=5) as response:
+                    self.assertEqual(response.status, 200)
+            finally:
+                server.shutdown()
+                thread.join()
+        with monitor.database() as db:
+            self.assertEqual(db.execute("SELECT cursor FROM stock_report_settings WHERE category='parts'").fetchone()[0], 123)
+            self.assertEqual(db.execute("SELECT at_time FROM stock_report_settings WHERE category='appliances'").fetchone()[0], '10:00')
+
+    def test_bulk_product_edits_are_atomic(self):
+        with monitor.database() as db:
+            a = inventory.add_product(db, 'Первый', 'parts')
+            b = inventory.add_product(db, 'Второй', 'parts')
+            rows = db.execute('''SELECT p.id,p.name,p.category,p.watch_item,l.article FROM inventory_products p
+                LEFT JOIN inventory_links l ON l.product_id=p.id ORDER BY p.name COLLATE NOCASE,p.id''').fetchall()
+        fields = {'token': monitor.TOKEN, 'action': 'inventory_update_all', 'stock_q': '',
+                  'revision': monitor.rows_revision(rows, ('id', 'name', 'category', 'watch_item', 'article'))}
+        for row in rows:
+            fields[f'product_name_{row["id"]}'] = 'Новое ' + row['name']
+            fields[f'product_category_{row["id"]}'] = 'parts'
+            fields[f'product_watch_{row["id"]}'] = ''
+        invalid = dict(fields)
+        invalid[f'product_category_{b}'] = 'invalid'
+        with ThreadingHTTPServer(('127.0.0.1', 0), monitor.Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                url = f'http://127.0.0.1:{server.server_port}/'
+                with self.assertRaises(urllib.error.HTTPError) as error:
+                    urllib.request.urlopen(url, data=urllib.parse.urlencode(invalid).encode(), timeout=5)
+                self.assertIn('Новое Первый', error.exception.read().decode())
+                with monitor.database() as db:
+                    self.assertEqual(db.execute('SELECT name FROM inventory_products WHERE id=?', (a,)).fetchone()[0], 'Первый')
+                with urllib.request.urlopen(url, data=urllib.parse.urlencode(fields).encode(), timeout=5) as response:
+                    self.assertEqual(response.status, 200)
+            finally:
+                server.shutdown()
+                thread.join()
+        with monitor.database() as db:
+            self.assertEqual(db.execute('SELECT name FROM inventory_products WHERE id=?', (a,)).fetchone()[0], 'Новое Первый')
+            self.assertEqual(db.execute('SELECT name FROM inventory_products WHERE id=?', (b,)).fetchone()[0], 'Новое Второй')
+
     def test_inventory_state_filter_distinguishes_product_categories(self):
         with monitor.database() as db:
             db.execute("INSERT INTO stock_articles VALUES('APP1','Техника А',0,0,0)")

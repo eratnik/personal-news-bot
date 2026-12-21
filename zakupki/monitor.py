@@ -153,6 +153,11 @@ def initialize():
                 destination TEXT NOT NULL, product_id INTEGER NOT NULL,
                 PRIMARY KEY(destination,product_id)
             );
+            CREATE TABLE IF NOT EXISTS alert_delivery_attempts (
+                kind TEXT NOT NULL, destination TEXT NOT NULL, item TEXT NOT NULL,
+                status TEXT NOT NULL, target_type TEXT NOT NULL DEFAULT '', target INTEGER,
+                updated INTEGER NOT NULL, PRIMARY KEY(kind,destination,item)
+            );
             CREATE TABLE IF NOT EXISTS editor_sessions (
                 id_hash TEXT PRIMARY KEY, expires INTEGER NOT NULL, csrf TEXT NOT NULL, account_tag BLOB NOT NULL
             );
@@ -249,6 +254,7 @@ def initialize():
         inventory_norms.initialize(db)
         stock_delivery.initialize(db, time.time())
         stock_delivery.recover_interrupted(db, time.time())
+        db.execute("UPDATE alert_delivery_attempts SET status='uncertain' WHERE status='sending'")
 
 
 def money(value):
@@ -911,7 +917,9 @@ def purchase_trend(current, previous):
 
 
 class TelegramDeliveryError(ValueError):
-    pass
+    def __init__(self, message, definite=True):
+        super().__init__(message)
+        self.definite = definite
 
 
 def send_telegram(token, chat, message, topic_id=None):
@@ -946,7 +954,7 @@ def send_telegram(token, chat, message, topic_id=None):
             hint = "Проверьте участие бота в группе и право отправлять сообщения."
         elif exc.code == 429:
             hint = "Telegram ограничил частоту отправки. Приложение повторит попытку позже."
-        raise TelegramDeliveryError(f"HTTP {exc.code}. {hint}".strip()) from None
+        raise TelegramDeliveryError(f"HTTP {exc.code}. {hint}".strip(), definite=400 <= exc.code < 500 and exc.code != 408) from None
 
 
 def deliver(message):
@@ -970,6 +978,47 @@ def deliver(message):
 def state(db, key):
     row = db.execute("SELECT value FROM state WHERE key=?", (key,)).fetchone()
     return row[0] if row else 0
+
+
+def reserve_alerts(kind, destination, items):
+    """Reserve every item before a network request; unresolved attempts are never resent automatically."""
+    now = int(time.time())
+    with database() as db:
+        db.execute('BEGIN IMMEDIATE')
+        reserved = []
+        for item, target_type, target in items:
+            inserted = db.execute('''INSERT OR IGNORE INTO alert_delivery_attempts
+                (kind,destination,item,status,target_type,target,updated) VALUES(?,?,?,'sending',?,?,?)''',
+                (kind, destination, str(item), target_type or '', target, now)).rowcount
+            if inserted:
+                reserved.append(str(item))
+        return reserved
+
+
+def finish_alerts(kind, destination, items, outcome):
+    with database() as db:
+        db.execute('BEGIN IMMEDIATE')
+        for item in map(str, items):
+            row = db.execute('SELECT * FROM alert_delivery_attempts WHERE kind=? AND destination=? AND item=?',
+                             (kind, destination, item)).fetchone()
+            if not row:
+                continue
+            if outcome == 'sent':
+                if kind == 'goal':
+                    db.execute('REPLACE INTO stock_goal_alerts VALUES(?,?,?,?)',
+                               (destination, item, row['target_type'], row['target']))
+                else:
+                    db.execute('INSERT OR IGNORE INTO stock_deficit_alerts VALUES(?,?)', (destination, int(item)))
+            if outcome in {'sent', 'retry'}:
+                db.execute('DELETE FROM alert_delivery_attempts WHERE kind=? AND destination=? AND item=?',
+                           (kind, destination, item))
+            else:
+                db.execute("UPDATE alert_delivery_attempts SET status='uncertain',updated=? WHERE kind=? AND destination=? AND item=?",
+                           (int(time.time()), kind, destination, item))
+
+
+def alert_error_outcome(exc):
+    return 'retry' if isinstance(exc, TelegramDeliveryError) and exc.definite else 'uncertain'
 
 
 def send_goal_alerts():
@@ -1026,15 +1075,16 @@ def send_goal_alerts():
                 continue
             if sent.get((destination_key, item)) == (target_type, target):
                 continue
+            if not reserve_alerts('goal', destination_key, [(item, target_type, target)]):
+                continue
             try:
                 send_telegram(token, chat, "\n".join(lines), topic)
             except Exception as exc:
+                finish_alerts('goal', destination_key, [item], alert_error_outcome(exc))
                 detail = str(exc) if isinstance(exc, TelegramDeliveryError) else type(exc).__name__
                 failures.append(f"Группа {chat}, тема {topic or 'общая'}: {detail}")
                 continue
-            with database() as db:
-                db.execute("REPLACE INTO stock_goal_alerts VALUES(?,?,?,?)",
-                           (destination_key, item, target_type, target))
+            finish_alerts('goal', destination_key, [item], 'sent')
     if failures:
         raise TelegramDeliveryError("; ".join(dict.fromkeys(failures)))
 
@@ -1097,16 +1147,19 @@ def send_stock_alerts():
         if current:
             batches.append(current)
         for batch in batches:
+            reserved = set(reserve_alerts('stock', dest_key, [(product_id, '', None) for product_id, _ in batch]))
+            batch = [(product_id, line) for product_id, line in batch if str(product_id) in reserved]
+            if not batch:
+                continue
             message = 'Запас ниже норматива\n\n' + '\n\n'.join(line for _, line in batch)
             try:
                 send_telegram(token, destination, message, topic)
             except Exception as exc:
+                finish_alerts('stock', dest_key, [product_id for product_id, _ in batch], alert_error_outcome(exc))
                 detail = str(exc) if isinstance(exc, TelegramDeliveryError) else type(exc).__name__
                 errors.append(f'Группа {destination}, тема {topic or "общая"}: {detail}')
                 break
-            with database() as db:
-                db.executemany('INSERT OR IGNORE INTO stock_deficit_alerts(destination,product_id) VALUES(?,?)',
-                               ((dest_key, product_id) for product_id, _ in batch))
+            finish_alerts('stock', dest_key, [product_id for product_id, _ in batch], 'sent')
     if errors:
         raise TelegramDeliveryError('; '.join(dict.fromkeys(errors)))
 
@@ -2255,6 +2308,10 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         report_jobs = [dict(r) for r in db.execute('''SELECT id,category,scheduled,status,error,updated FROM stock_report_outbox
             WHERE id IN (SELECT max(id) FROM stock_report_outbox GROUP BY category)
                OR status IN ('failed','uncertain','pending') ORDER BY id DESC LIMIT 50''')] if managing_settings and not editor else []
+        uncertain_alerts = [dict(r) for r in db.execute('''SELECT a.*,coalesce(w.name,p.name,a.item) AS product_name
+            FROM alert_delivery_attempts a LEFT JOIN watch w ON a.kind='goal' AND w.item=a.item
+            LEFT JOIN inventory_products p ON a.kind='stock' AND p.id=CAST(a.item AS INTEGER)
+            WHERE a.status='uncertain' ORDER BY a.updated DESC LIMIT 100''')] if managing_settings and not editor else []
         inventory_products = db.execute("""SELECT p.id,p.name,p.category,p.watch_item,l.article
             FROM inventory_products p LEFT JOIN inventory_links l ON l.product_id=p.id
             ORDER BY p.name COLLATE NOCASE,p.id""").fetchall() if managing_inventory else []
@@ -2517,6 +2574,25 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         settings_page += (f'<section><h2>База данных</h2><p>Размер базы: {db_size / 1048576:.1f} МБ '
                           '(без временного журнала SQLite). Старые предпросмотры и отправленные файлы очищаются автоматически; '
                           'ожидающие отправки и история цен сохраняются.</p>{warning}</section>')
+        goal_ready = bool(OPTIONS.get('goal_telegram_token') and OPTIONS.get('goal_app_url') and
+                          (OPTIONS.get('goal_telegram_chat') or OPTIONS.get('goal_telegram_destinations')))
+        goal_status = 'настроены' if goal_ready else 'не настроены'
+        stock_status = ('выключены' if OPTIONS.get('stock_alerts_enabled', True) is False else
+                        'настроены' if goal_ready else 'не настроены')
+        settings_page += (f'<section><h2>Разовые уведомления</h2><p>Достижение цели: {goal_status}. '
+                          f'Новый дефицит запаса: {stock_status}. Параметры задаются в настройках приложения Home Assistant; '
+                          'расписания еженедельных рекомендаций настраиваются отдельно ниже.</p></section>')
+        if uncertain_alerts:
+            uncertain_rows = []
+            for entry in uncertain_alerts:
+                fields = (f'<input type="hidden" name="kind" value="{esc(entry["kind"])}">'
+                          f'<input type="hidden" name="destination" value="{esc(entry["destination"])}">'
+                          f'<input type="hidden" name="item" value="{esc(entry["item"])}">')
+                buttons = (render_form('alert_resolve', fields + '<input type="hidden" name="outcome" value="sent"><button class="quiet">Отметить доставленным</button>')
+                           + render_form('alert_resolve', fields + '<input type="hidden" name="outcome" value="retry"><button class="quiet">Повторить отправку</button>'))
+                uncertain_rows.append(f'<li>{"Цель" if entry["kind"] == "goal" else "Запас"} · {esc(entry["product_name"])} · группа/тема {esc(entry["destination"])} {buttons}</li>')
+            settings_page += ('<section><h2>Неизвестный результат уведомлений</h2><p>Проверьте группу: сообщение могло прийти. '
+                              'Только после проверки отметьте доставку или разрешите повтор.</p><ul>' + ''.join(uncertain_rows) + '</ul></section>')
     if report_settings:
         labels = ('Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс')
         forms = []
@@ -3158,6 +3234,18 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if action == 'roles_save_all':
                 save_source_roles(data)
+                self.render({'settings': ['1']})
+                return
+            if action == 'alert_resolve':
+                kind, destination, alert_item, outcome = (data.get(key, '') for key in ('kind', 'destination', 'item', 'outcome'))
+                if kind not in {'goal', 'stock'} or outcome not in {'sent', 'retry'} or not destination or not alert_item:
+                    raise FormError('Уведомление не найдено.')
+                with database() as db:
+                    exists = db.execute("SELECT 1 FROM alert_delivery_attempts WHERE kind=? AND destination=? AND item=? AND status='uncertain'",
+                                        (kind, destination, alert_item)).fetchone()
+                if not exists:
+                    raise FormError('Уведомление уже обработано.')
+                finish_alerts(kind, destination, [alert_item], outcome)
                 self.render({'settings': ['1']})
                 return
             if action == 'shops_save_all':

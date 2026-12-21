@@ -1542,7 +1542,7 @@ class StockFoundationTests(unittest.TestCase):
         monitor.import_stock(workbook(rows))
         opts = {'goal_telegram_token': 'test', 'goal_telegram_chat': '-1', 'goal_app_url': 'https://example.test/'}
         with patch.dict(monitor.OPTIONS, opts, clear=True):
-            with patch.object(monitor, 'send_telegram', side_effect=OSError('offline')):
+            with patch.object(monitor, 'send_telegram', side_effect=monitor.TelegramDeliveryError('отклонено')):
                 with self.assertRaises(monitor.TelegramDeliveryError):
                     monitor.send_stock_alerts()
             with monitor.database() as db:
@@ -1550,6 +1550,39 @@ class StockFoundationTests(unittest.TestCase):
             with patch.object(monitor, 'send_telegram') as send:
                 monitor.send_stock_alerts()
                 self.assertEqual(send.call_count, 1)
+
+    def test_ambiguous_alert_is_not_repeated_until_manually_resolved(self):
+        self.assertEqual(monitor.reserve_alerts('goal', '-1:2', [('SKU', 'buy', 123)]), ['SKU'])
+        monitor.initialize()
+        self.assertEqual(monitor.reserve_alerts('goal', '-1:2', [('SKU', 'buy', 123)]), [])
+        with monitor.database() as db:
+            self.assertEqual(db.execute('SELECT status FROM alert_delivery_attempts').fetchone()[0], 'uncertain')
+        monitor.finish_alerts('goal', '-1:2', ['SKU'], 'sent')
+        with monitor.database() as db:
+            self.assertEqual(tuple(db.execute('SELECT chat,item,target_type,target FROM stock_goal_alerts').fetchone()),
+                             ('-1:2', 'SKU', 'buy', 123))
+            self.assertEqual(db.execute('SELECT count(*) FROM alert_delivery_attempts').fetchone()[0], 0)
+
+    def test_stock_alert_timeout_needs_explicit_resolution(self):
+        rows = []
+        for name in LOCATIONS:
+            rows.extend([{'A': name}, {'A': 'ABC123', 'D': 'Прибор', 'R': '1'}])
+        with monitor.database() as db:
+            product = inventory.add_product(db, 'Деталь', 'parts', article='ABSENT')
+            region = db.execute('SELECT id FROM stock_regions LIMIT 1').fetchone()[0]
+            stock_norms.save_region(db, product, region, 'region', '1', {})
+        monitor.import_stock(workbook(rows))
+        opts = {'goal_telegram_token': 'test', 'goal_telegram_chat': '-1', 'goal_app_url': 'https://example.test/'}
+        with patch.dict(monitor.OPTIONS, opts, clear=True):
+            with patch.object(monitor, 'send_telegram', side_effect=TimeoutError()):
+                with self.assertRaises(monitor.TelegramDeliveryError):
+                    monitor.send_stock_alerts()
+            with patch.object(monitor, 'send_telegram') as send:
+                monitor.send_stock_alerts()
+                send.assert_not_called()
+                monitor.finish_alerts('stock', '-1', [product], 'retry')
+                monitor.send_stock_alerts()
+                send.assert_called_once()
 
 
 if __name__ == '__main__':

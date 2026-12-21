@@ -13,11 +13,13 @@ const rows = [
 const selects = rows.map((_,i)=>({dataset:{processing:String(i)},value:['10','20',''][i]}));
 const checks = rows.map((_,i)=>({dataset:{selectProcessing:String(i)},checked:false}));
 const buttons = rows.map((_,i)=>({dataset:{confirmProcessing:String(i)}}));
+const tableRows = rows.map((_,i)=>({dataset:{processingRow:String(i)},hidden:false,querySelector:()=>checks[i]}));
+const filters = ['sku','name','packaging','message','chosen'].map(key=>({dataset:{processingFilter:key},value:''}));
 const nodes = new Map();
 function node(key){if(!nodes.has(key))nodes.set(key,{innerHTML:'',value:''});return nodes.get(key);}
 const document = {
-  querySelectorAll: selector => selector==='[data-processing]'?selects:selector==='[data-confirm-processing]'?buttons:selector==='[data-select-processing]'?checks:selector==='[data-select-processing]:checked'?checks.filter(x=>x.checked):[],
-  querySelector: selector => selects[Number(selector.match(/\d+/)[0])],
+  querySelectorAll: selector => selector==='[data-processing]'?selects:selector==='[data-confirm-processing]'?buttons:selector==='[data-select-processing]'?checks:selector==='[data-select-processing]:checked'?checks.filter(x=>x.checked):selector==='[data-processing-row]'?tableRows:selector==='[data-processing-filter]'?filters:[],
+  querySelector: selector => selector.startsWith('[data-processing-row=')?tableRows[Number(selector.match(/\d+/)[0])]:selects[Number(selector.match(/\d+/)[0])],
 };
 const calls=[],messages=[];
 const context={state:{dashboard:[{id:10,name:'Коробка A'},{id:20,name:'Коробка B'}]},document,
@@ -46,5 +48,32 @@ vm.createContext(context);vm.runInContext(source.slice(start,end),context);
   await node('#processing-save').onclick();
   assert.strictEqual(calls[2][0].packaging_id,10);
   assert(messages.some(x=>x.includes('неизменённое предложение')));
+  await context.renderProcessing();
+  checks.forEach(x=>{x.checked=false;});
+  const packageFilter=filters.find(x=>x.dataset.processingFilter==='packaging');
+  packageFilter.value='КОРОБКА B';packageFilter.oninput();
+  assert.deepStrictEqual(tableRows.map(x=>x.hidden),[true,false,true]);
+  node('#processing-select-all').onchange({target:{checked:true}});
+  assert.deepStrictEqual(checks.map(x=>x.checked),[false,true,false]);
+  selects[1].value='20';
+  await node('#processing-confirm-selected').onclick();
+  assert.strictEqual(calls.length,4);
+  assert.strictEqual(calls[3].length,1);
+  assert.strictEqual(calls[3][0].sku,'002');
+  const skuFilter=filters.find(x=>x.dataset.processingFilter==='sku');
+  skuFilter.value='001';skuFilter.oninput();
+  assert.deepStrictEqual(tableRows.map(x=>x.hidden),[true,true,true]);
+  assert.strictEqual(checks[1].checked,false);
+  node('#processing-filter-reset').onclick();
+  assert.deepStrictEqual(tableRows.map(x=>x.hidden),[false,false,false]);
+  checks.forEach(x=>{x.checked=false;});
+  selects[0].value='20';selects[0].onchange();
+  skuFilter.value='002';skuFilter.oninput();
+  await node('#processing-save').onclick();
+  assert.strictEqual(calls.length,4);
+  assert(messages.some(x=>x.includes('скрытые строки')));
+  node('#processing-filter-reset').onclick();
+  await node('#processing-save').onclick();
+  assert.strictEqual(calls.length,5);
   console.log('Suggested packaging requires explicit single or batch confirmation');
 })().catch(err=>{console.error(err);process.exitCode=1;});

@@ -8,6 +8,7 @@ import sqlite3
 import ssl
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from html import escape
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -33,6 +34,7 @@ PUBLIC_DATA = Path("/share/procurement/registry-records.json")
 OPTIONS = {}
 DELIVERY_LOCK = threading.Lock()
 RUN_LOCK = threading.Lock()
+MINSK = timezone(timedelta(hours=3))
 DEFAULT_FILTERS = {
     "name": [
         "холодильник", "морозильник", "стиральная машина", "посудомоечная машина",
@@ -84,16 +86,49 @@ def save_file(path, data):
     temporary.replace(path)
 
 
-def deliver_pending(send=None):
+def telegram_destination():
     token = str(OPTIONS.get('registry_telegram_token') or '').strip()
     chat = str(OPTIONS.get('registry_telegram_chat') or '').strip()
     topic = OPTIONS.get('registry_telegram_topic_id')
     if not token or not chat or topic is None:
-        return 0
+        return None
     if not re.fullmatch(r'\d+:[A-Za-z0-9_-]{20,}', token) or not re.fullmatch(r'-\d{1,20}', chat):
         raise ValueError('Проверьте параметры бота и ID группы Telegram')
     if type(topic) is not int or topic <= 0:
         raise ValueError('ID темы Telegram должен быть положительным числом')
+    return token, chat, topic
+
+
+def send_telegram(token, chat, topic, message):
+    payload = {'chat_id': chat, 'text': message, 'link_preview_options': {'is_disabled': True}}
+    if topic is not None:
+        payload['message_thread_id'] = topic
+    request = Request(f'https://api.telegram.org/bot{token}/sendMessage',
+                      data=json.dumps(payload).encode('utf-8'),
+                      headers={'Content-Type': 'application/json'}, method='POST')
+    try:
+        with build_opener(SameHostRedirect()).open(request, timeout=15) as response:
+            if not json.loads(response.read(65536)).get('ok'):
+                raise ValueError('Telegram не подтвердил отправку')
+    except HTTPError as error:
+        error.close()
+        raise ValueError(f'Telegram вернул HTTP {error.code}. Проверьте параметры чата и права бота.') from None
+    except (OSError, ValueError, AttributeError):
+        raise ValueError('Не удалось подтвердить отправку в Telegram') from None
+
+
+def test_telegram():
+    destination = telegram_destination()
+    if destination is None:
+        raise ValueError('Заполните токен бота, ID группы и ID темы в настройках приложения')
+    send_telegram(*destination, 'Domis Registry · тестовое уведомление. Проверка темы Telegram.')
+    return f'Тестовое уведомление отправлено в тему {destination[2]}.'
+
+
+def deliver_pending(send=None):
+    destination = telegram_destination()
+    if destination is None:
+        return 0
     if not DELIVERY_LOCK.acquire(blocking=False):
         return 0
     count = 0
@@ -104,27 +139,58 @@ def deliver_pending(send=None):
             record = json.loads(entry['payload'])
             message = ('Новая запись в реестре продукции\n' + str(record['title'])[:2000] +
                        '\nМера: ' + str(record.get('measure') or 'не указана')[:800] + '\n' + str(record['url'])[:800])
-            if send:
-                send(token, chat, topic, message)
-            else:
-                payload = {'chat_id': chat, 'message_thread_id': topic, 'text': message,
-                           'link_preview_options': {'is_disabled': True}}
-                request = Request(f'https://api.telegram.org/bot{token}/sendMessage',
-                                  data=json.dumps(payload).encode('utf-8'),
-                                  headers={'Content-Type': 'application/json'}, method='POST')
-                try:
-                    with build_opener(SameHostRedirect()).open(request, timeout=15) as response:
-                        result = json.loads(response.read(65536))
-                        if not result.get('ok'):
-                            raise ValueError('Telegram не подтвердил отправку')
-                except Exception:
-                    raise ValueError('Не удалось отправить уведомление в Telegram; запись останется в очереди') from None
+            (send or send_telegram)(*destination, message)
             with registry_store.database(DATABASE) as db:
                 registry_store.mark_sent(db, entry['record'])
             count += 1
         return count
     finally:
         DELIVERY_LOCK.release()
+
+
+def operation_error(source, message=None):
+    try:
+        with registry_store.database(DATABASE) as db:
+            if message:
+                registry_store.set_error(db, source, message)
+            else:
+                registry_store.clear_error(db, source)
+    except sqlite3.Error:
+        logging.exception("Не удалось сохранить статус операции")
+
+
+def retry_registry_notifications():
+    try:
+        count = deliver_pending()
+    except (OSError, ValueError, sqlite3.Error) as error:
+        operation_error("Уведомления в тему", str(error))
+        raise
+    if count:
+        operation_error("Уведомления в тему")
+    return count
+
+
+def format_time(seconds):
+    return datetime.fromtimestamp(seconds, MINSK).strftime("%d.%m.%Y %H:%M (UTC+3)")
+
+
+def deliver_error_alerts():
+    chat = str(OPTIONS.get('registry_telegram_error_chat') or '').strip()
+    if not chat:
+        return
+    token = str(OPTIONS.get('registry_telegram_token') or '').strip()
+    if not re.fullmatch(r'[1-9]\d{0,19}', chat) or not re.fullmatch(r'\d+:[A-Za-z0-9_-]{20,}', token):
+        raise ValueError('Для личных уведомлений укажите токен бота и положительный ID личного чата')
+    with registry_store.database(DATABASE) as db:
+        pending = registry_store.pending_errors(db)
+    for event in pending:
+        message = (f"Domis Registry · {event['source']}\n"
+                   f"{format_time(event['occurred'] / 1e9)}\n{event['message'][:3000]}")
+        send_telegram(token, chat, None, message)
+        with registry_store.database(DATABASE) as db:
+            registry_store.mark_error_notified(db, event['source'], event['occurred'])
+    if pending:
+        operation_error("Личные уведомления")
 
 
 def export_public_records():
@@ -209,6 +275,7 @@ def run_batch(filters=None):
     global batch_running, batch_status
     unique = {}
     phase = "Сверка с каталогом"
+    source = "Проверка реестра" if filters is not None else phase
     summary = ""
     try:
         if filters is not None:
@@ -227,20 +294,24 @@ def run_batch(filters=None):
                 result = registry_store.store_complete(db, unique.values())
             phase = "Обновление данных рабочего места"
             export_public_records()
+            operation_error(source)
             summary = (f"Проверено фильтров: {len(filters)}. Уникальных записей: {len(unique)}. "
                        + ("Начальная база сохранена без уведомлений. " if result['baseline'] else
                           f"Новых записей: {result['new']}. "))
             try:
-                delivered = deliver_pending()
+                delivered = retry_registry_notifications()
                 if delivered:
                     summary += f"Отправлено уведомлений: {delivered}. "
             except ValueError as exc:
                 summary += f"{exc}. "
         phase = "Сверка с каталогом"
+        source = phase
         batch_status = summary + "Загружается каталог domis.by."
         batch_status = summary + compare_with_catalog()
+        operation_error(source)
     except (OSError, ValueError, csv.Error, sqlite3.Error) as error:
         batch_status = f"{summary}Ошибка на этапе «{phase}» · {error}"
+        operation_error(source, f"{phase} · {error}")
     finally:
         with RUN_LOCK:
             batch_running = False
@@ -279,12 +350,19 @@ def scheduler():
             if now >= max(due, next_attempt) and not batch_running:
                 next_attempt = now + 900
                 start_batch()
+                operation_error("Планировщик")
         except (OSError, ValueError, sqlite3.Error) as exc:
             logging.warning('Проверка реестра: %s', exc)
+            operation_error("Планировщик", str(exc))
         try:
-            deliver_pending()
-        except Exception as exc:
-            logging.warning('Очередь Telegram: %s', str(exc) if isinstance(exc, ValueError) else type(exc).__name__)
+            retry_registry_notifications()
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            logging.warning('Очередь Telegram: %s', exc)
+        try:
+            deliver_error_alerts()
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            logging.warning('Личные уведомления: %s', exc)
+            operation_error("Личные уведомления", str(exc))
         time.sleep(300)
 
 
@@ -323,6 +401,16 @@ class Handler(BaseHTTPRequestHandler):
             record_count = db.execute('SELECT count(*) FROM registry_records').fetchone()[0]
             pending_count = db.execute('SELECT count(*) FROM registry_outbox WHERE sent IS NULL').fetchone()[0]
             baseline = bool(db.execute("SELECT 1 FROM registry_state WHERE key='baseline_complete'").fetchone())
+            completed = db.execute("SELECT value FROM registry_state WHERE key='last_complete'").fetchone()
+            errors = db.execute("SELECT * FROM registry_errors ORDER BY occurred DESC").fetchall()
+        last_check = format_time(int(completed['value'])) if completed else "ожидается первая проверка"
+        error_items = "".join(
+            f"<li><strong>{escape(error['source'])}</strong> · "
+            f"{format_time(error['occurred'] / 1e9)}"
+            f"{' · устранена' if not error['active'] else ''}<br>{escape(error['message'])}</li>"
+            for error in errors
+        )
+        error_status = f"<ul>{error_items}</ul>" if errors else "<p>Ошибок пока нет.</p>"
         database_status = (f'В базе записей: {record_count}. В очереди Telegram: {pending_count}.' if baseline else
                            'Начальная база ещё не создана; первая полная выгрузка пройдёт без уведомлений.')
         options = "".join(
@@ -371,6 +459,7 @@ select, input:not([type="hidden"]), textarea {{ display: block; width: 100%; mar
 <section class="block" aria-labelledby="batch-heading">
 <h2 id="batch-heading">Общая выгрузка и сверка</h2>
 <p>{escape(database_status)}</p>
+<p>Последняя успешная проверка · {escape(last_check)}</p>
 <p><a href="./registry">Открыть базу реестра</a> · <a href="./registry.xlsx">Скачать Excel</a></p>
 <form method="post" action="./batch">
   <input type="hidden" name="token" value="{TOKEN}">
@@ -381,7 +470,11 @@ select, input:not([type="hidden"]), textarea {{ display: block; width: 100%; mar
   <button{batch_disabled}>Сверить последний общий CSV с domis.by</button>
 </form>
 {batch_result}
-{result if action in ("/batch", "/compare", "/retry") else ""}
+{result if action in ("/batch", "/compare", "/retry", "/telegram-test") else ""}
+<form method="post" action="./telegram-test">
+  <input type="hidden" name="token" value="{TOKEN}">
+  <button>Отправить тестовое уведомление</button>
+</form>
 <form method="post" action="./retry">
   <input type="hidden" name="token" value="{TOKEN}">
   <button>Повторить отправку ожидающих уведомлений</button>
@@ -423,6 +516,8 @@ select, input:not([type="hidden"]), textarea {{ display: block; width: 100%; mar
 </section>
 <section class="block" aria-labelledby="diagnostics-heading">
 <h2 id="diagnostics-heading">Диагностика</h2>
+<h3>Последние ошибки</h3>
+{error_status}
 <form method="post" action="./probe">
   <input type="hidden" name="token" value="{TOKEN}">
   <button>Проверить соединение</button>
@@ -472,7 +567,7 @@ select, input:not([type="hidden"]), textarea {{ display: block; width: 100%; mar
     def do_POST(self):
         if self.client_address[0] != INGRESS_IP:
             return self.send_error(403)
-        if self.path not in ("/probe", "/export", "/filters", "/batch", "/compare", "/retry"):
+        if self.path not in ("/probe", "/export", "/filters", "/batch", "/compare", "/retry", "/telegram-test"):
             return self.send_error(404)
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -487,7 +582,9 @@ select, input:not([type="hidden"]), textarea {{ display: block; width: 100%; mar
             if self.path == "/batch":
                 result = start_batch()
             elif self.path == "/retry":
-                result = f"Отправлено уведомлений: {deliver_pending()}."
+                result = f"Отправлено уведомлений: {retry_registry_notifications()}."
+            elif self.path == "/telegram-test":
+                result = test_telegram()
             elif self.path == "/compare":
                 result = start_batch(compare_only=True)
             elif self.path in ("/export", "/probe") and batch_running:
@@ -505,7 +602,7 @@ select, input:not([type="hidden"]), textarea {{ display: block; width: 100%; mar
                 result = save_filters(fields)
             else:
                 result = probe()
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, sqlite3.Error) as error:
             result = f"Ошибка: {error}"
         if result:
             logging.info("%s", result)

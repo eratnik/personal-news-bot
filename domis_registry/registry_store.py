@@ -21,6 +21,10 @@ def database(path):
             db.execute('''CREATE TABLE IF NOT EXISTS registry_outbox (
                 record TEXT PRIMARY KEY, created INTEGER NOT NULL, sent INTEGER,
                 FOREIGN KEY(record) REFERENCES registry_records(record))''')
+            db.execute('''CREATE TABLE IF NOT EXISTS registry_errors (
+                source TEXT PRIMARY KEY, message TEXT NOT NULL, occurred INTEGER NOT NULL,
+                active INTEGER NOT NULL, notified INTEGER NOT NULL
+            )''')
             yield db
     finally:
         db.close()
@@ -68,3 +72,23 @@ def mark_sent(db, record, now=None):
 
 def records(db):
     return [json.loads(row['payload']) for row in db.execute('SELECT payload FROM registry_records ORDER BY record')]
+
+
+def set_error(db, source, message):
+    db.execute('''INSERT INTO registry_errors VALUES (?, ?, ?, 1, 0)
+        ON CONFLICT(source) DO UPDATE SET message=excluded.message, occurred=excluded.occurred,
+        active=1, notified=0 WHERE registry_errors.active=0 OR registry_errors.message!=excluded.message''',
+        (source, message, time.time_ns()))
+
+
+def clear_error(db, source):
+    db.execute('UPDATE registry_errors SET active=0 WHERE source=? AND active=1', (source,))
+
+
+def pending_errors(db):
+    return db.execute('''SELECT source, message, occurred FROM registry_errors
+        WHERE notified=0 AND source!='Личные уведомления' ORDER BY occurred''').fetchall()
+
+
+def mark_error_notified(db, source, occurred):
+    db.execute('UPDATE registry_errors SET notified=1 WHERE source=? AND occurred=?', (source, occurred))

@@ -102,6 +102,32 @@ class RegistryIntegrationTests(unittest.TestCase):
         with registry_store.database(app.DATABASE) as db:
             self.assertEqual([entry['record'] for entry in registry_store.pending(db)], ['2'])
 
+    def test_test_message_uses_configured_topic(self):
+        app.OPTIONS.update(registry_telegram_token='123:' + 'a'*25, registry_telegram_chat='-100123',
+                           registry_telegram_topic_id=42)
+        with patch.object(app, 'send_telegram') as send:
+            self.assertIn('42', app.test_telegram())
+            self.assertEqual(send.call_args.args[1:3], ('-100123', 42))
+            self.assertIn('тестовое уведомление', send.call_args.args[3])
+
+    def test_personal_alert_retries_and_deduplicates_an_active_error(self):
+        app.OPTIONS.update(registry_telegram_token='123:' + 'a'*25, registry_telegram_error_chat='123456')
+        app.operation_error('Проверка реестра', 'ошибка страницы')
+        with patch.object(app, 'send_telegram', side_effect=ValueError('network')):
+            with self.assertRaises(ValueError):
+                app.deliver_error_alerts()
+        with patch.object(app, 'send_telegram') as send:
+            app.deliver_error_alerts()
+            app.operation_error('Проверка реестра', 'ошибка страницы')
+            app.deliver_error_alerts()
+            send.assert_called_once()
+            self.assertEqual(send.call_args.args[1:3], ('123456', None))
+            self.assertIn('ошибка страницы', send.call_args.args[3])
+            app.operation_error('Проверка реестра')
+            app.operation_error('Проверка реестра', 'ошибка страницы')
+            app.deliver_error_alerts()
+            self.assertEqual(send.call_count, 2)
+
     def test_scheduler_uses_last_success_across_restarts(self):
         with patch.object(app, 'start_batch') as start, patch.object(app.time, 'time', return_value=100000):
             with patch.object(app.time, 'sleep', side_effect=InterruptedError):

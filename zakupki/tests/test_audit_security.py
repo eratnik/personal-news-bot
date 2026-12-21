@@ -73,6 +73,8 @@ class AuditSecurityTests(unittest.TestCase):
             db.execute("INSERT INTO price_observations VALUES('2025-10-09',1,?)", (now,))
             db.execute("INSERT INTO norm_excel_templates VALUES('old','parts','{}',?)", (old,))
             db.execute("INSERT INTO norm_excel_templates VALUES('new','parts','{}',?)", (now,))
+            db.execute("INSERT INTO alert_delivery_log(kind,destination,item,event,happened) VALUES('goal','-1','SKU','sent',?)", (old,))
+            db.execute("INSERT INTO alert_delivery_log(kind,destination,item,event,happened) VALUES('goal','-1','SKU','sent',?)", (now,))
             for i, status in enumerate(('sent', 'pending', 'failed', 'uncertain', 'sending')):
                 db.execute('''INSERT INTO stock_report_outbox
                     (category,scheduled,chat,message,workbook,status,updated)
@@ -83,6 +85,7 @@ class AuditSecurityTests(unittest.TestCase):
             self.assertIsNone(rows.pop('sent'))
             self.assertTrue(all(v == b'file' for v in rows.values()))
             self.assertEqual([r[0] for r in db.execute('SELECT id FROM norm_excel_templates')], ['new'])
+            self.assertEqual(db.execute('SELECT count(*) FROM alert_delivery_log').fetchone()[0], 1)
             target = sqlite3.connect(Path(self.tmp.name) / 'restore-test.sqlite3')
             try:
                 db.backup(target)
@@ -134,6 +137,70 @@ class AuditSecurityTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 thread.join()
+
+    def test_old_alert_review_cannot_resolve_a_new_attempt(self):
+        monitor.reserve_alerts('goal', '-1', [('SKU', 'buy', 123)])
+        monitor.finish_alerts('goal', '-1', ['SKU'], 'uncertain')
+        with monitor.database() as db:
+            old_id = db.execute('SELECT attempt_id FROM alert_delivery_attempts').fetchone()[0]
+        self.assertEqual(monitor.finish_alerts('goal', '-1', ['SKU'], 'retry',
+                                             expected_attempt=old_id, required_status='uncertain'), 1)
+        monitor.reserve_alerts('goal', '-1', [('SKU', 'buy', 456)])
+        monitor.finish_alerts('goal', '-1', ['SKU'], 'uncertain')
+        with monitor.database() as db:
+            new_id = db.execute('SELECT attempt_id FROM alert_delivery_attempts').fetchone()[0]
+        self.assertNotEqual(old_id, new_id)
+        self.assertEqual(monitor.finish_alerts('goal', '-1', ['SKU'], 'sent',
+                                             expected_attempt=old_id, required_status='uncertain'), 0)
+        with monitor.database() as db:
+            self.assertEqual(db.execute('SELECT target FROM alert_delivery_attempts').fetchone()[0], 456)
+            self.assertEqual(db.execute('SELECT count(*) FROM stock_goal_alerts').fetchone()[0], 0)
+        self.assertEqual(monitor.finish_alerts('goal', '-1', ['SKU'], 'sent',
+                                             expected_attempt=new_id, required_status='uncertain'), 1)
+        with monitor.database() as db:
+            self.assertEqual(db.execute('SELECT target FROM stock_goal_alerts').fetchone()[0], 456)
+            self.assertEqual([r[0] for r in db.execute('SELECT event FROM alert_delivery_log ORDER BY id')],
+                             ['uncertain', 'review_retry', 'uncertain', 'review_sent'])
+
+    def test_upgrade_gives_existing_unresolved_alert_an_identifier(self):
+        with monitor.database() as db:
+            db.execute('DROP TABLE alert_delivery_attempts')
+            db.execute('''CREATE TABLE alert_delivery_attempts (
+                kind TEXT NOT NULL,destination TEXT NOT NULL,item TEXT NOT NULL,status TEXT NOT NULL,
+                target_type TEXT NOT NULL DEFAULT '',target INTEGER,updated INTEGER NOT NULL,
+                PRIMARY KEY(kind,destination,item))''')
+            db.execute("INSERT INTO alert_delivery_attempts VALUES('goal','-1','SKU','sending','buy',123,1)")
+        monitor.initialize()
+        with monitor.database() as db:
+            row = db.execute('SELECT status,attempt_id,target FROM alert_delivery_attempts').fetchone()
+            self.assertEqual((row['status'], row['target']), ('uncertain',123))
+            self.assertEqual(len(row['attempt_id']), 32)
+            self.assertEqual(db.execute('SELECT event FROM alert_delivery_log').fetchone()[0], 'uncertain')
+
+    def test_alert_review_form_rejects_stale_identifier(self):
+        monitor.reserve_alerts('goal', '-1', [('SKU', 'buy', 123)])
+        monitor.finish_alerts('goal', '-1', ['SKU'], 'uncertain')
+        with monitor.database() as db:
+            old_id = db.execute('SELECT attempt_id FROM alert_delivery_attempts').fetchone()[0]
+        self.assertIn(f'name="attempt_id" value="{old_id}"', monitor.page({'settings':['1']}))
+        monitor.finish_alerts('goal', '-1', ['SKU'], 'retry', expected_attempt=old_id, required_status='uncertain')
+        monitor.reserve_alerts('goal', '-1', [('SKU', 'buy', 456)])
+        monitor.finish_alerts('goal', '-1', ['SKU'], 'uncertain')
+        data = {'token':monitor.TOKEN, 'action':'alert_resolve', 'kind':'goal', 'destination':'-1',
+                'item':'SKU', 'outcome':'sent', 'attempt_id':old_id}
+        with ThreadingHTTPServer(('127.0.0.1', 0), monitor.Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                url = f'http://127.0.0.1:{server.server_port}/'
+                with self.assertRaises(urllib.error.HTTPError) as error:
+                    urllib.request.urlopen(url, data=urllib.parse.urlencode(data).encode(), timeout=5)
+                self.assertIn('уже обработано', error.exception.read().decode())
+            finally:
+                server.shutdown()
+                thread.join()
+        with monitor.database() as db:
+            self.assertEqual(db.execute('SELECT target FROM alert_delivery_attempts').fetchone()[0], 456)
 
 
 if __name__ == '__main__':

@@ -157,7 +157,11 @@ def initialize():
             CREATE TABLE IF NOT EXISTS alert_delivery_attempts (
                 kind TEXT NOT NULL, destination TEXT NOT NULL, item TEXT NOT NULL,
                 status TEXT NOT NULL, target_type TEXT NOT NULL DEFAULT '', target INTEGER,
-                updated INTEGER NOT NULL, PRIMARY KEY(kind,destination,item)
+                updated INTEGER NOT NULL, attempt_id TEXT NOT NULL DEFAULT '', PRIMARY KEY(kind,destination,item)
+            );
+            CREATE TABLE IF NOT EXISTS alert_delivery_log (
+                id INTEGER PRIMARY KEY, kind TEXT NOT NULL, destination TEXT NOT NULL,
+                item TEXT NOT NULL, event TEXT NOT NULL, happened INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS editor_sessions (
                 id_hash TEXT PRIMARY KEY, expires INTEGER NOT NULL, csrf TEXT NOT NULL, account_tag BLOB NOT NULL
@@ -255,6 +259,13 @@ def initialize():
         inventory_norms.initialize(db)
         stock_delivery.initialize(db, time.time())
         stock_delivery.recover_interrupted(db, time.time())
+        if 'attempt_id' not in {r['name'] for r in db.execute('PRAGMA table_info(alert_delivery_attempts)')}:
+            db.execute("ALTER TABLE alert_delivery_attempts ADD COLUMN attempt_id TEXT NOT NULL DEFAULT ''")
+        for row in db.execute("SELECT kind,destination,item FROM alert_delivery_attempts WHERE attempt_id=''").fetchall():
+            db.execute('UPDATE alert_delivery_attempts SET attempt_id=? WHERE kind=? AND destination=? AND item=?',
+                       (secrets.token_hex(16), row['kind'], row['destination'], row['item']))
+        db.execute("INSERT INTO alert_delivery_log(kind,destination,item,event,happened) "
+                   "SELECT kind,destination,item,'uncertain',? FROM alert_delivery_attempts WHERE status='sending'", (int(time.time()),))
         db.execute("UPDATE alert_delivery_attempts SET status='uncertain' WHERE status='sending'")
 
 
@@ -997,20 +1008,24 @@ def reserve_alerts(kind, destination, items):
         reserved = []
         for item, target_type, target in items:
             inserted = db.execute('''INSERT OR IGNORE INTO alert_delivery_attempts
-                (kind,destination,item,status,target_type,target,updated) VALUES(?,?,?,'sending',?,?,?)''',
-                (kind, destination, str(item), target_type or '', target, now)).rowcount
+                (kind,destination,item,status,target_type,target,updated,attempt_id) VALUES(?,?,?,'sending',?,?,?,?)''',
+                (kind, destination, str(item), target_type or '', target, now, secrets.token_hex(16))).rowcount
             if inserted:
                 reserved.append(str(item))
         return reserved
 
 
-def finish_alerts(kind, destination, items, outcome):
+def finish_alerts(kind, destination, items, outcome, *, expected_attempt=None, required_status=None):
+    processed = 0
     with database() as db:
         db.execute('BEGIN IMMEDIATE')
         for item in map(str, items):
             row = db.execute('SELECT * FROM alert_delivery_attempts WHERE kind=? AND destination=? AND item=?',
                              (kind, destination, item)).fetchone()
             if not row:
+                continue
+            if ((expected_attempt is not None and not hmac.compare_digest(row['attempt_id'], expected_attempt))
+                    or (required_status is not None and row['status'] != required_status)):
                 continue
             if outcome == 'sent':
                 if kind == 'goal':
@@ -1026,6 +1041,11 @@ def finish_alerts(kind, destination, items, outcome):
             else:
                 db.execute("UPDATE alert_delivery_attempts SET status='uncertain',updated=? WHERE kind=? AND destination=? AND item=?",
                            (int(time.time()), kind, destination, item))
+            event = ('review_' + outcome) if expected_attempt is not None else outcome
+            db.execute('INSERT INTO alert_delivery_log(kind,destination,item,event,happened) VALUES(?,?,?,?,?)',
+                       (kind, destination, item, event, int(time.time())))
+            processed += 1
+    return processed
 
 
 def alert_error_outcome(exc):
@@ -1322,6 +1342,8 @@ def maintain_database(now=None):
         db.execute("UPDATE stock_report_outbox SET workbook=NULL WHERE status='sent' AND updated<? AND workbook IS NOT NULL",
                    (now - 90 * 86400,))
         db.execute('DELETE FROM stock_mail_events WHERE updated<?', (now - 90 * 86400,))
+        db.execute('DELETE FROM alert_delivery_log WHERE happened<?', (now - 90 * 86400,))
+        db.execute('DELETE FROM alert_delivery_log WHERE id IN (SELECT id FROM alert_delivery_log ORDER BY id DESC LIMIT -1 OFFSET 10000)')
         db.execute("REPLACE INTO state VALUES('maintenance_checked',?)", (now,))
         db.execute("REPLACE INTO state VALUES('maintenance_error',0)")
 
@@ -2350,6 +2372,10 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
             FROM alert_delivery_attempts a LEFT JOIN watch w ON a.kind='goal' AND w.item=a.item
             LEFT JOIN inventory_products p ON a.kind='stock' AND p.id=CAST(a.item AS INTEGER)
             WHERE a.status='uncertain' ORDER BY a.updated DESC LIMIT 100''')] if managing_settings and not editor else []
+        alert_log = [dict(r) for r in db.execute('''SELECT a.*,coalesce(w.name,p.name,a.item) AS product_name
+            FROM alert_delivery_log a LEFT JOIN watch w ON a.kind='goal' AND w.item=a.item
+            LEFT JOIN inventory_products p ON a.kind='stock' AND p.id=CAST(a.item AS INTEGER)
+            ORDER BY a.id DESC LIMIT 50''')] if managing_settings and not editor else []
         inventory_products = db.execute("""SELECT p.id,p.name,p.category,p.watch_item,l.article
             FROM inventory_products p LEFT JOIN inventory_links l ON l.product_id=p.id
             ORDER BY p.name COLLATE NOCASE,p.id""").fetchall() if managing_inventory else []
@@ -2633,7 +2659,8 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
             for entry in uncertain_alerts:
                 fields = (f'<input type="hidden" name="kind" value="{esc(entry["kind"])}">'
                           f'<input type="hidden" name="destination" value="{esc(entry["destination"])}">'
-                          f'<input type="hidden" name="item" value="{esc(entry["item"])}">')
+                          f'<input type="hidden" name="item" value="{esc(entry["item"])}">'
+                          f'<input type="hidden" name="attempt_id" value="{esc(entry["attempt_id"])}">')
                 buttons = (render_form('alert_resolve', fields + '<input type="hidden" name="outcome" value="sent"><button class="quiet">Отметить доставленным</button>')
                            + render_form('alert_resolve', fields + '<input type="hidden" name="outcome" value="retry"><button class="quiet">Повторить отправку</button>'))
                 kind_label = {'goal': 'Цель', 'stock': 'Запас', 'digest': 'Периодическая сводка'}.get(entry['kind'], 'Уведомление')
@@ -2642,6 +2669,20 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                 uncertain_rows.append(f'<li>{kind_label}{details} {buttons}</li>')
             settings_page += ('<section><h2>Неизвестный результат уведомлений</h2><p>Проверьте группу: сообщение могло прийти. '
                               'Только после проверки отметьте доставку или разрешите повтор.</p><ul>' + ''.join(uncertain_rows) + '</ul></section>')
+        if alert_log:
+            labels = {'sent': 'отправлено', 'retry': 'отклонено, будет повтор', 'uncertain': 'результат неизвестен',
+                      'review_sent': 'отмечено доставленным', 'review_retry': 'повтор разрешён'}
+            kinds = {'goal': 'Цель', 'stock': 'Запас', 'digest': 'Периодическая сводка'}
+            log_rows = []
+            for entry in alert_log:
+                stamp = datetime.fromtimestamp(entry['happened'], stock_delivery.MINSK).strftime('%d.%m.%Y %H:%M')
+                product = f' · {esc(entry["product_name"])}' if entry['kind'] != 'digest' else ''
+                destination = f' · группа/тема {esc(entry["destination"])}' if entry['kind'] != 'digest' else ''
+                log_rows.append(f'<li>{stamp} · {esc(kinds.get(entry["kind"], "Уведомление"))}{product}{destination} · '
+                                f'{esc(labels.get(entry["event"], entry["event"]))}</li>')
+            settings_page += ('<section><h2>Журнал разовых уведомлений и сводок</h2>'
+                              '<p class="sub">Последние 50 событий; хранятся до 90 дней, не более 10 000 событий.</p><ul>'
+                              + ''.join(log_rows) + '</ul></section>')
     if report_settings:
         labels = ('Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс')
         forms = []
@@ -3320,15 +3361,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.render({'settings': ['1']})
                 return
             if action == 'alert_resolve':
-                kind, destination, alert_item, outcome = (data.get(key, '') for key in ('kind', 'destination', 'item', 'outcome'))
-                if kind not in {'goal', 'stock', 'digest'} or outcome not in {'sent', 'retry'} or not destination or not alert_item:
+                kind, destination, alert_item, outcome, attempt_id = (data.get(key, '') for key in ('kind', 'destination', 'item', 'outcome', 'attempt_id'))
+                if (kind not in {'goal', 'stock', 'digest'} or outcome not in {'sent', 'retry'} or not destination
+                        or not alert_item or not re.fullmatch(r'[0-9a-f]{32}', attempt_id)):
                     raise FormError('Уведомление не найдено.')
-                with database() as db:
-                    exists = db.execute("SELECT 1 FROM alert_delivery_attempts WHERE kind=? AND destination=? AND item=? AND status='uncertain'",
-                                        (kind, destination, alert_item)).fetchone()
-                if not exists:
+                if not finish_alerts(kind, destination, [alert_item], outcome,
+                                     expected_attempt=attempt_id, required_status='uncertain'):
                     raise FormError('Уведомление уже обработано.')
-                finish_alerts(kind, destination, [alert_item], outcome)
                 self.render({'settings': ['1']})
                 return
             if action == 'notification_types_save':

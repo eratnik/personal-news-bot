@@ -630,7 +630,44 @@ class StockFoundationTests(unittest.TestCase):
              patch.object(monitor.time, 'time', return_value=1000), \
              patch.object(monitor, 'import_stock', return_value=1) as importer:
             monitor.poll_stock_mail()
-        importer.assert_called_once_with(b'1', received=200)
+        self.assertEqual(importer.call_count, 1)
+        self.assertEqual(importer.call_args.args, (b'1',))
+        self.assertEqual(importer.call_args.kwargs['received'], 200)
+
+    def test_mail_source_time_is_separate_from_import_time(self):
+        rows = []
+        for location in LOCATIONS:
+            rows.extend([{'A': location}, {'A': 'ABC123', 'D': 'Товар', 'R': '1'}])
+        report = workbook(rows)
+        with patch.object(monitor.time, 'time', return_value=1000):
+            self.assertEqual(monitor.import_stock(report, received=200), 1)
+        with monitor.database() as db:
+            self.assertEqual(monitor.state(db, 'stock_checked'), 1000)
+            self.assertEqual(monitor.stock_source_time(db), 200)
+        with patch.object(monitor.time, 'time', return_value=1001):
+            self.assertEqual(monitor.import_stock(report, received=300), 1)
+            self.assertIsNone(monitor.import_stock(report, received=200))
+        with patch.object(monitor.time, 'time', return_value=1002):
+            self.assertEqual(monitor.import_stock(report), 1)
+            self.assertIsNone(monitor.import_stock(report, received=1001))
+
+    def test_mail_import_identity_and_result_survive_initialization(self):
+        rows = []
+        for location in LOCATIONS:
+            rows.extend([{'A': location}, {'A': 'ABC123', 'D': 'Товар', 'R': '1'}])
+        event = {'scope': 'account', 'validity': '42', 'uid': '7', 'received': 200,
+                 'sender': 'sender@example.test', 'subject': 'report', 'file': 'stock.xlsx', 'status': 'Подходит'}
+        report = workbook(rows)
+        with patch.object(monitor.time, 'time', return_value=1000):
+            self.assertEqual(monitor.import_stock(report, received=200, mail_event=event), 1)
+            with monitor.database() as db:
+                monitor.record_mail_event(db, dict(event, status='Уже загружено', file=''))
+            monitor.initialize()
+        with monitor.database() as db:
+            row = db.execute('SELECT * FROM stock_mail_events WHERE scope=? AND validity=? AND uid=?',
+                             ('account', '42', '7')).fetchone()
+            self.assertEqual((row['filename'], row['status'], row['imported']),
+                             ('stock.xlsx', 'Импортировано артикулов: 1', 1))
 
     def test_full_import_and_incomplete_file_preserves_existing_data(self):
         locations = list(LOCATIONS)

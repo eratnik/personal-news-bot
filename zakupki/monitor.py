@@ -113,6 +113,12 @@ def initialize():
                 article TEXT PRIMARY KEY, name TEXT NOT NULL, minsk INTEGER NOT NULL,
                 gomel INTEGER NOT NULL, mogilev INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS stock_mail_events (
+                scope TEXT NOT NULL, validity TEXT NOT NULL, uid TEXT NOT NULL,
+                received INTEGER NOT NULL, sender TEXT NOT NULL, subject TEXT NOT NULL,
+                filename TEXT NOT NULL, status TEXT NOT NULL, imported INTEGER NOT NULL DEFAULT 0,
+                updated INTEGER NOT NULL, PRIMARY KEY(scope,validity,uid)
+            );
             CREATE TABLE IF NOT EXISTS stock_regions (
                 id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, active INTEGER NOT NULL DEFAULT 1
             );
@@ -1366,10 +1372,27 @@ def import_xlsx(raw):
     return inserted, len(products) - inserted, invalid, duplicates
 
 
-def import_stock(raw, received=None):
+def stock_source_time(db):
+    # Older databases have only the completion timestamp; use it conservatively
+    # until the first import that records the actual source time.
+    return state(db, 'stock_source_received') or state(db, 'stock_checked')
+
+
+def record_mail_event(db, entry, *, imported=False):
+    db.execute('''INSERT INTO stock_mail_events(scope,validity,uid,received,sender,subject,filename,status,imported,updated)
+        VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(scope,validity,uid) DO UPDATE SET
+        sender=excluded.sender,subject=excluded.subject,
+        filename=CASE WHEN stock_mail_events.imported=1 THEN stock_mail_events.filename ELSE excluded.filename END,
+        status=CASE WHEN stock_mail_events.imported=1 THEN stock_mail_events.status ELSE excluded.status END,
+        imported=max(stock_mail_events.imported,excluded.imported),updated=excluded.updated''',
+        (entry['scope'], entry['validity'], entry['uid'], entry['received'], entry['sender'], entry['subject'],
+         entry.get('file', ''), entry['status'], int(imported), int(time.time())))
+
+
+def import_stock(raw, received=None, mail_event=None):
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
-        if received is not None and received <= state(db, "stock_checked"):
+        if received is not None and received <= stock_source_time(db):
             return None
         locations = db.execute("""SELECT l.id, l.name, r.name AS region FROM stock_locations l
             JOIN stock_regions r ON r.id=l.region_id WHERE l.active=1 AND r.active=1""").fetchall()
@@ -1445,7 +1468,12 @@ def import_stock(raw, received=None):
                 db.execute("INSERT INTO stock_bindings VALUES (?,?)", (article, item))
         inventory.synchronize_legacy(db)
         inventory_norms.migrate_legacy(db)
-        db.execute("REPLACE INTO state VALUES('stock_checked',?)", (int(time.time()),))
+        imported_at = int(time.time())
+        db.execute("REPLACE INTO state VALUES('stock_checked',?)", (imported_at,))
+        db.execute("REPLACE INTO state VALUES('stock_source_received',?)", (received if received is not None else imported_at,))
+        if mail_event is not None:
+            mail_event['status'] = f'Импортировано артикулов: {len(products)}'
+            record_mail_event(db, mail_event, imported=True)
     return len(products)
 
 
@@ -1668,7 +1696,8 @@ def poll_stock_mail():
         MAIL_CHECK.update(checked=int(time.time()), status="Не заполнены все параметры почты и правила отбора.", messages=[])
         return
     with database() as db:
-        latest = state(db, "stock_checked")
+        latest = stock_source_time(db)
+    scope = hashlib.sha256((host.casefold() + "\0" + username.casefold()).encode()).hexdigest()
     client = None
     messages = []
     candidates = []
@@ -1679,6 +1708,16 @@ def poll_stock_mail():
         status, _ = client.select("INBOX", readonly=True)
         if status != "OK":
             raise ValueError("Не удалось открыть входящие письма")
+        try:
+            validity_data = client.response("UIDVALIDITY")[1]
+            validity = validity_data[0].decode('ascii') if validity_data and validity_data[0] else ''
+            if not validity.isdigit() or len(validity) > 30:
+                validity = ''
+        except (AttributeError, TypeError, UnicodeError, IndexError):
+            validity = ''
+        with database() as db:
+            known = {(r['validity'], r['uid']): dict(r) for r in db.execute(
+                'SELECT * FROM stock_mail_events WHERE scope=?', (scope,))}
         status, data = client.uid("search", None, "ALL")
         if status != "OK":
             raise ValueError("Не удалось получить список писем")
@@ -1693,6 +1732,11 @@ def poll_stock_mail():
             if timestamp is None:
                 raise ValueError("Не удалось проверить дату письма")
             received = int(time.mktime(timestamp))
+            uid_text = uid.decode('ascii')
+            if not uid_text.isdigit():
+                raise ValueError('Некорректный UID письма')
+            event_validity = validity or ('unknown-' + hashlib.sha256(str(received).encode() + b'\0' + record[1]).hexdigest())
+            prior = known.get((event_validity, uid_text))
             header = BytesParser(policy=email_policy).parsebytes(record[1])
             address = parseaddr(str(header.get("From", "")))[1]
             title = str(header.get("Subject", ""))
@@ -1700,12 +1744,14 @@ def poll_stock_mail():
             reason = ("Не совпадает отправитель" if address.casefold() != sender else
                       "Не совпадает тема" if not matched else
                       "Дата письма в будущем" if received > int(time.time()) else
-                      "Старше загруженного отчёта" if received <= latest else "Подходит по правилам")
+                      "Уже загружено" if prior and prior['imported'] else
+                      "Получено не позже загруженного отчёта" if received <= latest else "Подходит по правилам")
             entry = {"received": received, "sender": address[:200], "subject": title[:300],
-                     "status": reason, "file": ""}
+                     "status": reason, "file": prior['filename'] if prior else "",
+                     "scope": scope, "validity": event_validity, "uid": uid_text}
             if len(messages) < 20:
                 messages.append(entry)
-            if not matched or received <= latest or received > int(time.time()):
+            if not matched or (prior and prior['imported']) or received <= latest or received > int(time.time()):
                 continue
             candidates.append((uid, record, received, entry))
         imported = None
@@ -1733,11 +1779,16 @@ def poll_stock_mail():
                 raw = attachments[0].get_payload(decode=True)
                 if not raw or len(raw) > IMPORT_LIMIT:
                     raise FormError("Некорректный размер вложения")
-                count = import_stock(raw, received=received)
-                entry["status"] = f"Импортировано артикулов: {count}" if count is not None else "Старше загруженного отчёта"
-                imported = entry
+                count = import_stock(raw, received=received, mail_event=entry)
+                entry["status"] = f"Импортировано артикулов: {count}" if count is not None else "Получено не позже загруженного отчёта"
+                if count is not None:
+                    imported = entry
             except FormError as exc:
                 entry["status"] = f"Не распознано: {exc}"
+        with database() as db:
+            for entry in messages:
+                record_mail_event(db, entry)
+            db.execute('DELETE FROM stock_mail_events WHERE updated<?', (int(time.time()) - 90 * 86400,))
         summary = "Подключение успешно. Проверены последние 100 писем."
         if imported:
             summary += " " + imported["status"] + "."
@@ -2717,16 +2768,24 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         checked_at = MAIL_CHECK["checked"]
         checked_label = (datetime.fromtimestamp(checked_at + 3 * 3600, timezone.utc).strftime("%d.%m.%Y %H:%M:%S")
                          if checked_at else "ещё не проверялась")
+        mail_host = OPTIONS.get('stock_imap_host', '').strip()
+        mail_user = OPTIONS.get('stock_imap_user', '').strip()
+        mail_scope = hashlib.sha256((mail_host.casefold() + '\0' + mail_user.casefold()).encode()).hexdigest()
+        with database() as db:
+            saved_mail = [dict(r) for r in db.execute(
+                'SELECT received,sender,subject,filename,status FROM stock_mail_events WHERE scope=? ORDER BY received DESC,updated DESC LIMIT 20',
+                (mail_scope,))]
         mail_rows = "".join(
             f'<tr><td>{datetime.fromtimestamp(row["received"] + 3 * 3600, timezone.utc):%d.%m.%Y %H:%M}</td>'
             f'<td>{esc(row["sender"])}</td><td>{esc(row["subject"])}</td>'
-            f'<td>{esc(row["file"] or "—")}</td><td>{esc(row["status"])}</td></tr>'
-            for row in MAIL_CHECK["messages"])
+            f'<td>{esc(row["filename"] or "—")}</td><td>{esc(row["status"])}</td></tr>'
+            for row in saved_mail)
         check_button = render_form("check_stock_mail", '<button class="quiet">Проверить почту сейчас</button>')
         mail_panel = ('<h3>Почта: отчёты об остатках</h3>'
                       f'<p>Последняя проверка: {checked_label}. {esc(MAIL_CHECK["status"])}</p>'
                       '<p class="sub">Проверка может загрузить новый подходящий отчёт. '
-                      'Показаны до 20 последних писем; журнал хранится до перезапуска приложения.</p>'
+                      'Показаны до 20 последних писем; журнал хранится 90 дней. '
+                      'Адрес отправителя и тема сами по себе не подтверждают подлинность письма.</p>'
                       f'{check_button}<div class="table"><table><thead><tr><th>Получено</th>'
                       '<th>Отправитель</th><th>Тема</th><th>Файл отчёта</th><th>Результат</th></tr></thead>'
                       f'<tbody>{mail_rows}</tbody></table></div>')

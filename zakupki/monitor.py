@@ -96,6 +96,12 @@ def initialize():
                 id INTEGER PRIMARY KEY, digest TEXT NOT NULL,
                 captured INTEGER NOT NULL, generated TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS price_observations (
+                day TEXT PRIMARY KEY, snapshot INTEGER NOT NULL, observed INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS market_observation_days (
+                day TEXT PRIMARY KEY, observed INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS offers (
                 snapshot INTEGER NOT NULL, item TEXT NOT NULL, source TEXT NOT NULL,
                 retail INTEGER, cost INTEGER, stock INTEGER,
@@ -182,6 +188,21 @@ def initialize():
         """)
         if not any(row["name"] == "target_type" for row in db.execute("PRAGMA table_info(watch)")):
             db.execute("ALTER TABLE watch ADD COLUMN target_type TEXT NOT NULL DEFAULT 'buy'")
+        # A previous successful check is evidence only for that instant, not for
+        # every day since the last changed snapshot.
+        checked = state(db, 'checked')
+        latest = db.execute('SELECT id,captured FROM snapshots ORDER BY id DESC LIMIT 1').fetchone()
+        now = int(time.time())
+        if latest and checked and latest['captured'] <= checked <= now:
+            day = datetime.fromtimestamp(checked, stock_delivery.MINSK).strftime('%Y-%m-%d')
+            db.execute('INSERT OR IGNORE INTO price_observations VALUES(?,?,?)', (day, latest['id'], checked))
+        market_checked = state(db, 'market_checked')
+        if market_checked and market_checked <= now:
+            day = datetime.fromtimestamp(market_checked, stock_delivery.MINSK).strftime('%Y-%m-%d')
+            if not db.execute('SELECT 1 FROM market_observation_days WHERE day=?', (day,)).fetchone():
+                db.execute('''INSERT OR IGNORE INTO market_history(observed,title,shop,price)
+                    SELECT ?,title,shop,price FROM market WHERE price IS NOT NULL''', (market_checked,))
+                db.execute('INSERT INTO market_observation_days VALUES(?,?)', (day, market_checked))
         if not any(row["name"] == "kind" for row in db.execute("PRAGMA table_info(stock_locations)")):
             db.execute("ALTER TABLE stock_locations ADD COLUMN kind TEXT NOT NULL DEFAULT 'unknown' CHECK(kind IN ('unknown','store','warehouse'))")
             # Only the original, known locations can be classified automatically.
@@ -301,7 +322,7 @@ def ingest(raw):
             role=CASE WHEN excluded.role='parser' THEN 'parser' ELSE sources.role END""",
             ((identifier, name, "parser" if is_parser else role)
              for identifier, (name, is_parser) in sources.items()))
-        previous = db.execute("SELECT digest FROM snapshots ORDER BY id DESC LIMIT 1").fetchone()
+        previous = db.execute("SELECT id,digest FROM snapshots ORDER BY id DESC LIMIT 1").fetchone()
         if previous is None or previous["digest"] != digest:
             cursor = db.execute(
                 "INSERT INTO snapshots(digest,captured,generated) VALUES(?,?,?)",
@@ -309,9 +330,17 @@ def ingest(raw):
             )
             db.executemany("INSERT INTO offers VALUES(?,?,?,?,?,?)",
                            ((cursor.lastrowid, *row) for row in offers))
-            cutoff = now - max(7, int(OPTIONS.get("history_days", 90))) * 86400
-            db.execute("DELETE FROM offers WHERE snapshot IN (SELECT id FROM snapshots WHERE captured<?)", (cutoff,))
-            db.execute("DELETE FROM snapshots WHERE captured<?", (cutoff,))
+            snapshot_id = cursor.lastrowid
+        else:
+            snapshot_id = previous['id']
+        day = datetime.fromtimestamp(now, stock_delivery.MINSK).strftime('%Y-%m-%d')
+        db.execute('INSERT OR REPLACE INTO price_observations VALUES(?,?,?)', (day, snapshot_id, now))
+        cutoff = now - max(7, int(OPTIONS.get("history_days", 90))) * 86400
+        db.execute('DELETE FROM price_observations WHERE observed<?', (cutoff,))
+        old = '''SELECT id FROM snapshots WHERE captured<? AND id<>?
+                 AND id NOT IN (SELECT snapshot FROM price_observations)'''
+        db.execute(f'DELETE FROM offers WHERE snapshot IN ({old})', (cutoff, snapshot_id))
+        db.execute(f'DELETE FROM snapshots WHERE id IN ({old})', (cutoff, snapshot_id))
         db.execute("REPLACE INTO state VALUES('checked',?)", (now,))
     return len(offers)
 
@@ -358,14 +387,21 @@ def sync_market():
     now = int(time.time())
     with database() as db:
         old = {(row[0], row[1]): row[2] for row in db.execute("SELECT * FROM market")}
-        if entries != old:
+        changed = entries != old
+        if changed:
             db.execute("DELETE FROM market")
             db.executemany("INSERT INTO market VALUES(?,?,?)",
                            ((title, shop, price) for (title, shop), price in entries.items()))
+        day = datetime.fromtimestamp(now, stock_delivery.MINSK).strftime('%Y-%m-%d')
+        observed_today = db.execute('SELECT 1 FROM market_observation_days WHERE day=?', (day,)).fetchone()
+        if changed or not observed_today:
             db.executemany("INSERT OR REPLACE INTO market_history VALUES(?,?,?,?)",
                            ((now, title, shop, price) for (title, shop), price in entries.items()
                             if price is not None))
+        db.execute('INSERT OR REPLACE INTO market_observation_days VALUES(?,?)', (day, now))
         db.execute("DELETE FROM market_history WHERE observed<?",
+                   (now - int(OPTIONS.get("history_days", 90)) * 86400,))
+        db.execute('DELETE FROM market_observation_days WHERE observed<?',
                    (now - int(OPTIONS.get("history_days", 90)) * 86400,))
         db.execute("REPLACE INTO state VALUES('market_checked',?)", (now,))
 
@@ -438,15 +474,18 @@ def results(db):
             SELECT id, name FROM sources
             WHERE role IN ('supplier','unassigned')
               AND name NOT LIKE 'Парсер%' AND name NOT LIKE 'парсер%'
+        ), samples AS (
+            SELECT id AS snapshot,captured AS observed FROM snapshots WHERE captured>=?
+            UNION SELECT snapshot,observed FROM price_observations WHERE observed>=?
         ), historical AS (
-            SELECT h.item, h.cost, t.captured, hs.name AS supplier,
+            SELECT h.item, h.cost, t.observed AS captured, hs.name AS supplier,
                    row_number() OVER (
-                       PARTITION BY h.item ORDER BY h.cost, t.captured DESC, t.id DESC, hs.name, hs.id
+                       PARTITION BY h.item ORDER BY h.cost, t.observed DESC, t.snapshot DESC, hs.name, hs.id
                    ) AS rank
             FROM watch w JOIN offers h ON h.item=w.item
-            JOIN snapshots t ON t.id=h.snapshot
+            JOIN samples t ON t.snapshot=h.snapshot
             JOIN suppliers hs ON hs.id=h.source
-            WHERE t.captured>=? AND h.stock>0 AND h.cost IS NOT NULL
+            WHERE h.stock>0 AND h.cost IS NOT NULL
         )
         SELECT w.item, w.target, w.target_type, w.name AS custom_name,
           coalesce(nullif(nullif(w.name,'ID ' || w.item),''), p.name, l.title,
@@ -474,7 +513,7 @@ def results(db):
         LEFT JOIN watch_notes n ON n.item=w.item
         LEFT JOIN watch_metadata meta ON meta.item=w.item
         GROUP BY w.item ORDER BY w.name COLLATE NOCASE
-    """, (int(time.time()) - 90 * 86400,)).fetchall()
+    """, (int(now) - 90 * 86400, int(now) - 90 * 86400)).fetchall()
     market = [(row["title"], model_key(row["title"]), row["price"]) for row in db.execute(
         "SELECT title,price FROM market_models")]
     prices = {title: price for title, _, price in market}
@@ -680,14 +719,18 @@ def low_price_date(row):
 
 def purchase_history(db, item, cutoff):
     rows = db.execute("""
-        SELECT date(t.captured,'unixepoch','+3 hours') AS day,
-               time(t.captured,'unixepoch','+3 hours') AS stamp, s.name, o.retail, o.cost, o.stock,
+        WITH samples AS (
+            SELECT id AS snapshot,captured AS observed FROM snapshots WHERE captured>=?
+            UNION SELECT snapshot,observed FROM price_observations WHERE observed>=?
+        )
+        SELECT date(t.observed,'unixepoch','+3 hours') AS day,
+               time(t.observed,'unixepoch','+3 hours') AS stamp, s.name, o.retail, o.cost, o.stock,
                (o.stock>0 AND o.cost IS NOT NULL AND s.role IN ('supplier','unassigned')
                 AND s.name NOT LIKE 'Парсер%' AND s.name NOT LIKE 'парсер%') AS eligible
-        FROM offers o JOIN snapshots t ON t.id=o.snapshot JOIN sources s ON s.id=o.source
-        WHERE o.item=? AND t.captured>=?
-        ORDER BY t.captured DESC, t.id DESC, s.name, s.id
-        """, (item, cutoff))
+        FROM offers o JOIN samples t ON t.snapshot=o.snapshot JOIN sources s ON s.id=o.source
+        WHERE o.item=?
+        ORDER BY t.observed DESC, t.snapshot DESC, s.name, s.id
+        """, (cutoff, cutoff, item))
     days = {}
     for row in rows:
         days.setdefault(row["day"], []).append(row)
@@ -701,7 +744,7 @@ def purchase_history(db, item, cutoff):
 
 def purchase_history_view(history):
     if not history:
-        return '<h3>История поставщиков за 90 дней</h3><p class="sub">Пока нет записей.</p>'
+        return '<h3>История поставщиков за 90 дней</h3><p class="sub">Подтверждённых наблюдений за этот период нет.</p>'
     currency = esc(OPTIONS.get("currency", "BYN"))
     groups = []
     for day in history:
@@ -716,7 +759,9 @@ def purchase_history_view(history):
                       '<div class="table"><table><thead><tr><th>Время</th><th>Источник</th>'
                       '<th>Цена</th><th>Закупка</th><th>Остаток</th></tr></thead>'
                       f'<tbody>{entries}</tbody></table></div></details>'))
-    return '<h3>История поставщиков за 90 дней</h3>' + history_periods(groups, open_current=True)
+    first = datetime.fromisoformat(min(day['day'] for day in history)).strftime('%d.%m.%Y')
+    return (f'<h3>История поставщиков за 90 дней</h3><p class="sub">Первая доступная запись: {first}. '
+            'Показаны только даты успешных наблюдений.</p>' + history_periods(groups, open_current=True))
 
 
 def history_periods(days, open_current=False):
@@ -746,7 +791,7 @@ def history_periods(days, open_current=False):
 
 def market_history_view(rows):
     if not rows:
-        return '<h2>История цен конкурентов за 90 дней</h2><p class="sub">Пока нет записей.</p>'
+        return '<h2>История цен конкурентов за 90 дней</h2><p class="sub">Подтверждённых наблюдений за этот период нет.</p>'
     days = {}
     for row in rows:
         days.setdefault(row["stamp"][:10], []).append(row)
@@ -762,7 +807,9 @@ def market_history_view(rows):
                             f'{currency} · {esc(sources)}</summary><div class="table"><table>'
                             '<thead><tr><th>Время</th><th>Магазин</th><th>Цена</th></tr></thead>'
                             f'<tbody>{details}</tbody></table></div></details>'))
-    return '<h2>История цен конкурентов за 90 дней</h2>' + history_periods(groups)
+    first = datetime.fromisoformat(min(days)).strftime('%d.%m.%Y')
+    return (f'<h2>История цен конкурентов за 90 дней</h2><p class="sub">Первая доступная запись: {first}. '
+            'Показаны только даты успешных наблюдений.</p>' + history_periods(groups))
 
 
 def price_charts(db, history, market_title, cutoff):

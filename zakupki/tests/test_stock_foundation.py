@@ -644,12 +644,15 @@ class StockFoundationTests(unittest.TestCase):
         with monitor.database() as db:
             self.assertEqual(monitor.state(db, 'stock_checked'), 1000)
             self.assertEqual(monitor.stock_source_time(db), 200)
+            self.assertEqual(monitor.state(db, 'stock_import_source'), 'mail')
         with patch.object(monitor.time, 'time', return_value=1001):
             self.assertEqual(monitor.import_stock(report, received=300), 1)
             self.assertIsNone(monitor.import_stock(report, received=200))
         with patch.object(monitor.time, 'time', return_value=1002):
             self.assertEqual(monitor.import_stock(report), 1)
             self.assertIsNone(monitor.import_stock(report, received=1001))
+        with monitor.database() as db:
+            self.assertEqual(monitor.state(db, 'stock_import_source'), 'manual')
 
     def test_mail_import_identity_and_result_survive_initialization(self):
         rows = []
@@ -710,6 +713,59 @@ class StockFoundationTests(unittest.TestCase):
             events = db.execute('SELECT validity,imported,filename FROM stock_mail_events ORDER BY validity').fetchall()
             self.assertEqual([(r['validity'], r['imported']) for r in events], [('10', 1), ('11', 0)])
             self.assertEqual(events[0]['filename'], 'stock.xlsx')
+
+    def test_mail_log_keeps_all_inspected_messages_and_rejected_older_attachment(self):
+        invalid = EmailMessage()
+        invalid['From'] = 'sender@example.test'
+        invalid['Subject'] = 'report'
+        invalid.set_content('Нет вложения')
+        raw = invalid.as_bytes()
+        class FakeMailbox:
+            def login(self, *args): pass
+            def select(self, *args, **kwargs): return 'OK', []
+            def response(self, name): return 'UIDVALIDITY', [b'42']
+            def uid(self, operation, uid, query=None):
+                if operation == 'search': return 'OK', [' '.join(map(str, range(1, 26))).encode()]
+                if 'HEADER.FIELDS' in query:
+                    sender = b'sender@example.test' if uid == b'1' else b'other@example.test'
+                    return 'OK', [(f'RFC822.SIZE {len(raw)}'.encode(), b'From: ' + sender + b'\r\nSubject: report\r\n\r\n')]
+                return 'OK', [(b'body', raw)]
+            def logout(self): pass
+        options = {'stock_imap_host':'example.test', 'stock_imap_user':'user',
+                   'stock_imap_password':'test', 'stock_mail_sender':'sender@example.test'}
+        with patch.dict(monitor.OPTIONS, options, clear=True), \
+             patch.object(monitor.imaplib, 'IMAP4_SSL', return_value=FakeMailbox()), \
+             patch.object(monitor.imaplib, 'Internaldate2tuple', return_value=time.localtime(time.time()-20)):
+            monitor.poll_stock_mail()
+            page = monitor.page({'stocks':['1'], 'mail_sender':['sender@example.test'], 'mail_result':['rejected']})
+            self.assertIn('Писем: 1', page)
+            self.assertIn('Нужен один файл XLSX', page)
+            all_mail = monitor.page({'stocks':['1'], 'mail_page':['2']})
+            self.assertIn('Писем: 25 · Страница 2 из 2', all_mail)
+        with monitor.database() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM stock_mail_events').fetchone()[0], 25)
+            row = db.execute("SELECT status FROM stock_mail_events WHERE uid='1'").fetchone()
+            self.assertIn('Нужен один файл XLSX', row['status'])
+
+    def test_mail_log_keeps_inspected_headers_after_connection_error(self):
+        class FakeMailbox:
+            def login(self, *args): pass
+            def select(self, *args, **kwargs): return 'OK', []
+            def response(self, name): return 'UIDVALIDITY', [b'42']
+            def uid(self, operation, uid, query=None):
+                if operation == 'search': return 'OK', [b'1 2']
+                if uid == b'1': raise OSError('connection lost')
+                return 'OK', [(b'RFC822.SIZE 500', b'From: other@example.test\r\nSubject: report\r\n\r\n')]
+            def logout(self): pass
+        options = {'stock_imap_host':'example.test', 'stock_imap_user':'user',
+                   'stock_imap_password':'test', 'stock_mail_sender':'sender@example.test'}
+        with patch.dict(monitor.OPTIONS, options, clear=True), \
+             patch.object(monitor.imaplib, 'IMAP4_SSL', return_value=FakeMailbox()), \
+             patch.object(monitor.imaplib, 'Internaldate2tuple', return_value=time.localtime(time.time()-20)):
+            with self.assertRaises(OSError):
+                monitor.poll_stock_mail()
+        with monitor.database() as db:
+            self.assertEqual(db.execute('SELECT uid FROM stock_mail_events').fetchone()[0], '2')
 
     def test_large_zeroing_is_visible_without_rejecting_full_report(self):
         rows = []

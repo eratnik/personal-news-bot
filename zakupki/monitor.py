@@ -1594,6 +1594,7 @@ def import_stock(raw, received=None, mail_event=None):
         imported_at = int(time.time())
         db.execute("REPLACE INTO state VALUES('stock_checked',?)", (imported_at,))
         db.execute("REPLACE INTO state VALUES('stock_source_received',?)", (received if received is not None else imported_at,))
+        db.execute("REPLACE INTO state VALUES('stock_import_source',?)", ('mail' if received is not None else 'manual',))
         db.execute("REPLACE INTO state VALUES('stock_zeroed_warning',?)", (unusual_zeroing,))
         if mail_event is not None:
             mail_event['status'] = f'Импортировано артикулов: {len(products)}'
@@ -1824,6 +1825,7 @@ def poll_stock_mail():
     scope = hashlib.sha256((host.casefold() + "\0" + username.casefold()).encode()).hexdigest()
     client = None
     messages = []
+    observed = []
     candidates = []
     try:
         client = imaplib.IMAP4_SSL(host, int(OPTIONS.get("stock_imap_port") or 993),
@@ -1873,6 +1875,7 @@ def poll_stock_mail():
             entry = {"received": received, "sender": address[:200], "subject": title[:300],
                      "status": reason, "file": prior['filename'] if prior else "",
                      "scope": scope, "validity": event_validity, "uid": uid_text}
+            observed.append(entry)
             if len(messages) < 20:
                 messages.append(entry)
             if not matched or (prior and prior['imported']) or received <= latest or received > int(time.time()):
@@ -1909,8 +1912,11 @@ def poll_stock_mail():
                     imported = entry
             except FormError as exc:
                 entry["status"] = f"Не распознано: {exc}"
+            except Exception:
+                entry["status"] = "Ошибка получения или обработки письма"
+                raise
         with database() as db:
-            for entry in messages:
+            for entry in observed:
                 record_mail_event(db, entry)
             db.execute('DELETE FROM stock_mail_events WHERE updated<?', (int(time.time()) - 90 * 86400,))
         summary = "Подключение успешно. Проверены последние 100 писем."
@@ -1918,6 +1924,16 @@ def poll_stock_mail():
             summary += " " + imported["status"] + "."
         MAIL_CHECK.update(checked=int(time.time()), status=summary, messages=messages)
     except Exception as exc:
+        if observed:
+            for entry in observed:
+                if entry['status'] == 'Подходит по правилам':
+                    entry['status'] = 'Не проверено: проверка почты прервана'
+            try:
+                with database() as db:
+                    for entry in observed:
+                        record_mail_event(db, entry)
+            except sqlite3.Error:
+                print('Остатки 1С · не удалось сохранить журнал почты.', flush=True)
         if isinstance(exc, FormError):
             detail = str(exc)
         elif isinstance(exc, imaplib.IMAP4.error):
@@ -2303,6 +2319,8 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         checked = state(db, "checked")
         market_checked = state(db, "market_checked")
         stock_checked = state(db, "stock_checked")
+        stock_import_source = state(db, 'stock_import_source') if managing_stock else ''
+        stock_source_received = state(db, 'stock_source_received') if managing_stock else 0
         stock_zeroed_warning = state(db, 'stock_zeroed_warning')
         latest = db.execute("SELECT max(id) FROM snapshots").fetchone()[0]
         rows = results(db)
@@ -2942,22 +2960,49 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         mail_host = OPTIONS.get('stock_imap_host', '').strip()
         mail_user = OPTIONS.get('stock_imap_user', '').strip()
         mail_scope = hashlib.sha256((mail_host.casefold() + '\0' + mail_user.casefold()).encode()).hexdigest()
+        mail_sender = query.get('mail_sender', [''])[0].strip()[:200]
+        mail_result = query.get('mail_result', ['all'])[0]
+        if mail_result not in {'all', 'imported', 'rejected', 'other'}:
+            mail_result = 'all'
+        predicates = {'all': '', 'imported': ' AND imported=1',
+                      'rejected': " AND imported=0 AND (status LIKE 'Не распознано:%' OR status LIKE 'Ошибка%')",
+                      'other': " AND imported=0 AND status NOT LIKE 'Не распознано:%' AND status NOT LIKE 'Ошибка%'"}
+        mail_where = ' WHERE scope=? AND instr(casefold_text(sender),?)>0' + predicates[mail_result]
+        mail_page_input = query.get('mail_page', ['1'])[0]
+        mail_page = int(mail_page_input) if mail_page_input.isascii() and mail_page_input.isdigit() and len(mail_page_input) <= 8 else 1
         with database() as db:
+            total_mail = db.execute('SELECT count(*) FROM stock_mail_events' + mail_where,
+                                    (mail_scope, mail_sender.casefold())).fetchone()[0]
+            mail_pages = max(1, (total_mail + 19) // 20)
+            mail_page = min(max(1, mail_page), mail_pages)
             saved_mail = [dict(r) for r in db.execute(
-                'SELECT received,sender,subject,filename,status FROM stock_mail_events WHERE scope=? ORDER BY received DESC,updated DESC LIMIT 20',
-                (mail_scope,))]
+                'SELECT received,sender,subject,filename,status FROM stock_mail_events' + mail_where
+                + ' ORDER BY received DESC,updated DESC,validity DESC,uid DESC LIMIT 20 OFFSET ?',
+                (mail_scope, mail_sender.casefold(), (mail_page - 1) * 20))]
         mail_rows = "".join(
             f'<tr><td>{datetime.fromtimestamp(row["received"] + 3 * 3600, timezone.utc):%d.%m.%Y %H:%M}</td>'
             f'<td>{esc(row["sender"])}</td><td>{esc(row["subject"])}</td>'
             f'<td>{esc(row["filename"] or "—")}</td><td>{esc(row["status"])}</td></tr>'
             for row in saved_mail)
         check_button = render_form("check_stock_mail", '<button class="quiet">Проверить почту сейчас</button>')
+        mail_options = ''.join(f'<option value="{key}"{" selected" if mail_result == key else ""}>{label}</option>' for key, label in
+            (('all', 'Все письма'), ('imported', 'Загруженные'), ('rejected', 'Не распознаны / ошибка'), ('other', 'Остальные')))
+        mail_filter = (f'<form method="get" class="fields"><input type="hidden" name="stocks" value="1">'
+                       f'<label>Отправитель<input name="mail_sender" value="{esc(mail_sender)}" placeholder="Адрес или его часть"></label>'
+                       f'<label>Результат<select name="mail_result">{mail_options}</select></label><button>Показать</button></form>')
+        mail_navigation = []
+        for number, label in ((mail_page - 1, '← Назад'), (mail_page + 1, 'Далее →')):
+            if 1 <= number <= mail_pages:
+                url = '?' + urllib.parse.urlencode({'stocks': '1', 'mail_sender': mail_sender,
+                                                   'mail_result': mail_result, 'mail_page': number}) + '#mail-log'
+                mail_navigation.append(f'<a href="{esc(url)}">{label}</a>')
+        mail_pagination = f'<p>Писем: {total_mail} · Страница {mail_page} из {mail_pages}' + (f' · {" · ".join(mail_navigation)}' if mail_navigation else '') + '</p>'
         mail_panel = ('<h3>Почта: отчёты об остатках</h3>'
                       f'<p>Последняя проверка: {checked_label}. {esc(MAIL_CHECK["status"])}</p>'
                       '<p class="sub">Проверка может загрузить новый подходящий отчёт. '
-                      'Показаны до 20 последних писем; журнал хранится 90 дней. '
+                      'На странице показано до 20 писем; журнал хранится 90 дней. '
                       'Адрес отправителя и тема сами по себе не подтверждают подлинность письма.</p>'
-                      f'{check_button}<div class="table"><table><thead><tr><th>Получено</th>'
+                      f'{check_button}<div id="mail-log">{mail_filter}{mail_pagination}</div><div class="table"><table><thead><tr><th>Получено</th>'
                       '<th>Отправитель</th><th>Тема</th><th>Файл отчёта</th><th>Результат</th></tr></thead>'
                       f'<tbody>{mail_rows}</tbody></table></div>')
         structure_link = ('<p><a href="?manage_inventory=1">Товары и сопоставления</a>'
@@ -2966,7 +3011,14 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                         if location_stale else "")
         zero_notice = (f'<p class="error">В последнем отчёте остаток стал нулевым у {stock_zeroed_warning} ранее ненулевых артикулов. '
                        'Проверьте полноту отчёта 1С.</p>' if stock_zeroed_warning else '')
-        stock_page = (f'<section><h2>Остатки 1С</h2>{feedback}{structure_link}{stale_notice}{zero_notice}'
+        source_label = {'mail': 'почта', 'manual': 'ручная загрузка'}.get(stock_import_source, 'источник не указан')
+        source_info = ''
+        if stock_checked:
+            loaded_time = datetime.fromtimestamp(stock_checked, stock_delivery.MINSK).strftime('%d.%m.%Y %H:%M:%S')
+            received_info = (f' · письмо получено {datetime.fromtimestamp(stock_source_received, stock_delivery.MINSK):%d.%m.%Y %H:%M:%S}'
+                             if stock_import_source == 'mail' and stock_source_received else '')
+            source_info = f'<p class="sub">Последний импорт: {loaded_time} · {source_label}{received_info}.</p>'
+        stock_page = (f'<section><h2>Остатки 1С</h2>{feedback}{structure_link}{stale_notice}{zero_notice}{source_info}'
                       '<p>Загрузите полный отчёт. Для сопоставленных товаров, отсутствующих в нём, остаток считается нулевым.</p>'
                       f'{upload_stock}{mail_panel}</section>')
     back_url = watch_return_url(query.get('return', [''])[0], item) if item and 'return' in query else '?#watchlist'

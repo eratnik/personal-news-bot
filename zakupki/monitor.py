@@ -50,7 +50,7 @@ EDITOR_SESSION_SECONDS = 7 * 86400
 EDITOR_ACTIONS = frozenset({"add", "watch", "remove", "model_bind", "model_clear", "model_missing",
                             "stock_bind", "stock_unbind", "stock_norms", "inventory_add", "inventory_bind",
                             "inventory_ignore", "inventory_restore", "inventory_unbind", "inventory_update",
-                            "inventory_norm_save", "inventory_norm_save_all", "inventory_archive_products", "inventory_restore_products", "match_bind", "check_stock_mail", "stock_region_save",
+                            "inventory_norm_save", "inventory_norm_save_all", "inventory_archive_products", "inventory_restore_products", "match_bind", "match_manual", "check_stock_mail", "stock_region_save",
                             "stock_location_save", "stock_location_alias", "stock_structure_save_all", "inventory_update_all", "stock_aliases_save_all", "norm_import_apply", "watch_note_save"})
 IMPORT_LIMIT = 5 * 1024 * 1024
 XLSX_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
@@ -3113,14 +3113,22 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                         f'<input type="hidden" name="match_q" value="{esc(match_term)}">'
                         '<button class="quiet">Сопоставить</button>')
                 items.append(f'<tr><td>{esc(candidate["article"])}</td><td>{esc(candidate["name"])}</td><td>{action}</td></tr>')
+            manual_article = query.get('_match_article', '')
+            manual_form = render_form('match_manual',
+                f'<input type="hidden" name="product_id" value="{match_product["id"]}">'
+                f'<input type="hidden" name="match_q" value="{esc(match_term)}">'
+                f'<label>ID 1С<input name="article" required maxlength="250" autocomplete="off" value="{esc(manual_article)}"></label>'
+                '<button>Сохранить сопоставление</button>', 'fields')
             match_page = (f'<section><h2>Сопоставление с 1С · {esc(match_product["name"])}</h2>'
-                f'<p>ID ShopManager: {esc(match_product["watch_item"] or "не указан")}. Выберите соответствующий товар из последнего отчёта 1С.</p>'
+                f'<p>ID ShopManager: {esc(match_product["watch_item"] or "не указан")}. Выберите товар из отчёта или введите ID 1С вручную.</p>'
+                f'<h3>Ввести ID 1С вручную</h3><p class="sub">Можно указать ID товара, которого ещё не было в отчёте. Остатки появятся после его загрузки из 1С.</p>{manual_form}'
+                f'<h3>Найти в отчёте 1С</h3>'
                 f'<form method="get" class="search"><input type="hidden" name="match_item" value="{match_product["id"]}">'
                 f'<label>Поиск по ID 1С или названию<input name="match_q" value="{esc(match_term)}" maxlength="120"></label>'
                 '<button>Найти</button></form><div class="table"><table><thead><tr><th>ID 1С</th><th>Название из 1С</th><th>Действие</th></tr></thead>'
                 f'<tbody>{"".join(items)}</tbody></table></div>'
                 f'{"<p>Показаны первые 40 результатов. Уточните поиск.</p>" if len(match_rows) > 40 else ""}'
-                f'{"<p>Совпадений нет. Проверьте поиск или дождитесь полного отчёта 1С.</p>" if not items else ""}</section>')
+                f'{"<p>Совпадений нет. Проверьте поиск или введите ID 1С вручную выше.</p>" if not items else ""}</section>')
     if managing_inventory:
         product_posted = query.get('_inventory_data', {})
         added_id = query.get('inventory_added', [''])[0]
@@ -3470,16 +3478,16 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     .mapping-table td:first-child{{width:35px}} .mapping-table td:nth-child(2){{white-space:nowrap}}
     .mapping-actions{{margin:0;padding:4px 8px;border-radius:6px;min-width:100px}}
     .price-trend{{font-weight:750}} .price-trend.down{{color:#16724e}} .price-trend.up{{color:#a72932}}
-    .watch-bar label{{min-width:140px}}
+    .watch-bar label{{min-width:0}}
     .watch-bar select{{display:block;width:100%;margin-top:5px}}
     #watch-filters{{position:sticky;top:0;z-index:20;background:white;padding:8px 0 1px}}
-    .watch-search{{display:flex;flex-wrap:wrap;align-items:end;gap:12px}}
-    .watch-search>label{{flex:1 1 155px}}
+    .watch-search{{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,150px),1fr));align-items:end;gap:8px 12px}}
+    .watch-search>label{{min-width:0}}
     .watch-mobile-filters{{display:contents}}
     .watch-mobile-filters>summary{{display:none}}
-    .watch-bar{{flex:5 1 75%}}
+    .watch-bar{{display:contents}}
     .watch-submit{{margin-bottom:12px;align-items:center}}
-    .watch-extra{{flex:1 0 100%;padding:10px 0;border:0;margin:0 0 12px}}
+    .watch-extra{{grid-column:1 / -1;padding:2px 0;border:0;margin:0}}
     .watch-extra .fields{{margin-top:10px}} .watch-extra select{{display:block;width:100%;margin-top:5px}}
     .watch-js .watch-submit button{{display:none}}
     #watch-export[aria-disabled=true]{{opacity:.45;cursor:wait}}
@@ -3488,10 +3496,13 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     .watch-top:hover,.watch-top:focus-visible{{background:#124c3c}}
     @media(max-width:600px){{section,details{{padding:12px}}
       .watch-js #watch-filters{{max-height:60dvh;overflow-y:auto}}
+      .watch-js .watch-search{{display:flex;flex-wrap:wrap}}
+      .watch-js .watch-search>label{{flex:1 1 155px}}
       .watch-js .watch-mobile-filters{{display:block;flex:0 0 auto;padding:0;border:0;margin:0}}
       .watch-js .watch-mobile-filters>summary{{display:block;padding:9px 12px;border:1px solid #a9bcb5;border-radius:8px}}
       .watch-js .watch-mobile-filters[open]{{flex:1 0 100%}}
       .watch-js .watch-mobile-filters[open]>.watch-bar{{margin-top:10px}}
+      .watch-js .watch-bar{{display:flex}}
       .watch-js .watch-extra{{margin-top:10px}}
     }}
     h1 a{{color:inherit;text-decoration:none;font-weight:inherit}} h1 a:hover{{text-decoration:underline}}
@@ -3815,22 +3826,27 @@ class Handler(BaseHTTPRequestHandler):
                     LOCK.release()
                 self.render({"stocks": ["1"]})
                 return
-            if action == 'match_bind':
+            if action in {'match_bind', 'match_manual'}:
                 product = data.get('product_id', '')
                 article = data.get('article', '').strip()
-                if not product.isascii() or not product.isdigit() or len(product) > 10 or not article:
-                    raise FormError('Выберите товар из отчёта 1С.')
+                if not product.isascii() or not product.isdigit() or len(product) > 10 or not article or len(article) > 250:
+                    raise FormError('Укажите ID 1С длиной до 250 символов.')
                 try:
                     with database() as db:
                         db.execute('BEGIN IMMEDIATE')
-                        valid = db.execute('''SELECT 1 FROM inventory_products p
+                        valid = db.execute('''SELECT p.watch_item FROM inventory_products p
                             LEFT JOIN inventory_archived ar ON ar.product_id=p.id
                             WHERE p.id=? AND p.category='appliances' AND ar.product_id IS NULL''', (int(product),)).fetchone()
                         candidate = db.execute('''SELECT 1 FROM stock_articles s
                             LEFT JOIN inventory_ignored i ON i.article=s.article
                             WHERE s.article=? AND i.article IS NULL''', (article,)).fetchone()
-                        if not valid or not candidate:
+                        if not valid or (action == 'match_bind' and not candidate):
                             raise inventory.InventoryError('Товар или позиция 1С больше недоступны. Обновите страницу.')
+                        if db.execute('SELECT 1 FROM inventory_ignored WHERE article=?', (article,)).fetchone():
+                            raise inventory.InventoryError('Этот ID 1С находится в игноре. Сначала уберите его из игнора в разделе «Товары и сопоставления».')
+                        old_stock = db.execute('SELECT item FROM stock_bindings WHERE article=?', (article,)).fetchone()
+                        if old_stock and old_stock['item'] != valid['watch_item']:
+                            raise inventory.InventoryError('Этот ID 1С уже связан с другим товаром.')
                         inventory.bind_article(db, article, int(product))
                 except inventory.InventoryError as exc:
                     raise FormError(str(exc)) from None
@@ -4065,9 +4081,11 @@ class Handler(BaseHTTPRequestHandler):
             if data.get('action') == 'shops_save_all':
                 query['shops'] = ['1']
                 query['_shops_data'] = data
-            if data.get('action') == 'match_bind':
+            if data.get('action') in {'match_bind', 'match_manual'}:
                 query['match_item'] = [data.get('product_id', '')]
                 query['match_q'] = [data.get('match_q', '')]
+                if data.get('action') == 'match_manual':
+                    query['_match_article'] = data.get('article', '')
             if data.get("action") == "market_shop":
                 query["shops"] = ["1"]
             if data.get("action") in {"stock_region_save", "stock_location_save", "stock_location_alias", "stock_structure_save_all", "stock_aliases_save_all"}:

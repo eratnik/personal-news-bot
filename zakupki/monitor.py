@@ -231,6 +231,21 @@ WATCH_SCRIPT = r'''(() => {
   updateTop();
 })();'''
 WATCH_SCRIPT_HASH = base64.b64encode(hashlib.sha256(WATCH_SCRIPT.encode('utf-8')).digest()).decode('ascii')
+AUDIT_CONTEXT = threading.local()
+
+NAME_SCRIPT = r'''(() => {
+  const field = document.querySelector('input[data-original-name]');
+  if (!field) return;
+  field.form.addEventListener('submit', event => {
+    if (field.value.trim() !== field.dataset.originalName.trim() &&
+        !window.confirm('Изменить название товара?\n\nБыло: ' + (field.dataset.originalName || 'не указано') + '\nСтанет: ' + (field.value.trim() || 'не указано'))) event.preventDefault();
+  });
+  document.querySelectorAll('[data-restore-name]').forEach(button => button.addEventListener('click', () => {
+    field.value = button.dataset.restoreName;
+    field.focus();
+  }));
+})();'''
+NAME_SCRIPT_HASH = base64.b64encode(hashlib.sha256(NAME_SCRIPT.encode('utf-8')).digest()).decode('ascii')
 
 
 class FormError(ValueError):
@@ -242,6 +257,7 @@ def database():
     conn = sqlite3.connect(DATA / "prices.sqlite3")
     conn.row_factory = sqlite3.Row
     conn.create_function('casefold_text', 1, lambda value: (value or '').casefold(), deterministic=True)
+    conn.create_function('audit_actor', 0, lambda: getattr(AUDIT_CONTEXT, 'actor', ''))
     try:
         with conn:
             yield conn
@@ -258,6 +274,15 @@ def initialize():
                 item TEXT PRIMARY KEY, name TEXT NOT NULL, target INTEGER,
                 target_type TEXT NOT NULL DEFAULT 'buy'
             );
+            CREATE TABLE IF NOT EXISTS watch_changes (
+                id INTEGER PRIMARY KEY, item TEXT NOT NULL, changed INTEGER NOT NULL,
+                actor TEXT NOT NULL, field TEXT NOT NULL, old_value TEXT, new_value TEXT
+            );
+            CREATE INDEX IF NOT EXISTS watch_changes_item ON watch_changes(item,id DESC);
+            CREATE TABLE IF NOT EXISTS imported_catalog_names (
+                item TEXT PRIMARY KEY, name TEXT NOT NULL, imported INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS product_name_updated (item TEXT PRIMARY KEY, updated INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS sources (
                 id TEXT PRIMARY KEY, name TEXT NOT NULL,
                 role TEXT NOT NULL DEFAULT 'unassigned'
@@ -429,6 +454,7 @@ def initialize():
                        "SELECT id,? FROM stock_regions WHERE name=?", (code, name))
         inventory.initialize(db)
         inventory_norms.initialize(db)
+        initialize_inventory_audit(db)
         stock_delivery.initialize(db, time.time())
         stock_delivery.recover_interrupted(db, time.time())
         if 'attempt_id' not in {r['name'] for r in db.execute('PRAGMA table_info(alert_delivery_attempts)')}:
@@ -520,6 +546,7 @@ def ingest(raw):
     now = int(time.time())
     with database() as db:
         db.executemany("REPLACE INTO product_names VALUES(?,?)", names.items())
+        db.executemany('INSERT OR REPLACE INTO product_name_updated VALUES(?,?)', ((item, now) for item in names))
         role = OPTIONS.get("feed_role", "unassigned") if list(sources) == ["feed"] else "unassigned"
         db.executemany("""INSERT INTO sources(id,name,role) VALUES(?,?,?)
             ON CONFLICT(id) DO UPDATE SET name=excluded.name,
@@ -640,6 +667,7 @@ def sync_catalog():
         raise ValueError("Catalog contains no product names")
     with database() as db:
         db.executemany("REPLACE INTO product_names VALUES(?,?)", names.items())
+        db.executemany('INSERT OR REPLACE INTO product_name_updated VALUES(?,?)', ((item, int(time.time())) for item in names))
         db.execute("REPLACE INTO state VALUES('catalog_checked',?)", (int(time.time()),))
 
 
@@ -665,6 +693,41 @@ def sync():
 
 def model_key(name):
     return " ".join(re.findall(r"[^\W_]+", name.casefold().translate(MODEL_LETTERS)))
+
+
+def different_name(name, catalog_name):
+    # Ignore punctuation, spacing and visually equivalent Cyrillic letters.
+    return bool(name and catalog_name and model_key(name).replace(' ', '') != model_key(catalog_name).replace(' ', ''))
+
+
+def log_watch_changes(db, item, actor, before, after):
+    for field in before.keys() & after.keys():
+        old, new = before[field], after[field]
+        if old != new:
+            db.execute('INSERT INTO watch_changes(item,changed,actor,field,old_value,new_value) VALUES(?,?,?,?,?,?)',
+                       (item, int(time.time()), actor, field, None if old is None else str(old), None if new is None else str(new)))
+
+
+def initialize_inventory_audit(db):
+    # Triggers cover individual edits and the Excel import in the same transaction.
+    for table, field, key in (
+            ('inventory_links', "'ID 1С'", 'article'),
+            ('inventory_location_norms', "'Норматив · ' || coalesce((SELECT name FROM stock_locations WHERE id={row}.location_id),'место')", 'value'),
+            ('inventory_region_norms', "'Норматив региона · ' || coalesce((SELECT name FROM stock_regions WHERE id={row}.region_id),'регион')", None)):
+        def value(row):
+            return (f"{row}.{key}" if key else f"{row}.mode || ': ' || coalesce({row}.value, '—')")
+        for event, row, old, new in (('INSERT', 'NEW', 'NULL', value('NEW')),
+                                      ('UPDATE', 'NEW', value('OLD'), value('NEW')),
+                                      ('DELETE', 'OLD', value('OLD'), 'NULL')):
+            trigger = f'audit_{table}_{event.lower()}'
+            # Null values in newly-created location entries do not constitute a change.
+            condition = f'audit_actor() <> \'\' AND ({old}) IS NOT ({new})'
+            db.execute(f'''CREATE TRIGGER IF NOT EXISTS {trigger} AFTER {event} ON {table}
+                WHEN {condition} BEGIN
+                INSERT INTO watch_changes(item,changed,actor,field,old_value,new_value)
+                SELECT coalesce(watch_item, 'inventory:' || id), strftime('%s','now'), audit_actor(),
+                       {field.format(row=row)}, {old}, {new} FROM inventory_products WHERE id={row}.product_id;
+                END''')
 
 
 def match_model(name, market):
@@ -715,6 +778,8 @@ def results(db):
             WHERE h.stock>0 AND h.cost IS NOT NULL
         )
         SELECT w.item, w.target, w.target_type, w.name AS custom_name,
+          CASE WHEN imported.name IS NOT NULL AND imported.imported > coalesce(updated.updated,0)
+               THEN imported.name ELSE coalesce(p.name, imported.name, '') END AS catalog_name,
           coalesce(nullif(nullif(w.name,'ID ' || w.item),''), p.name, l.title,
                    'Название не указано') AS name,
           min(CASE WHEN s.id IS NOT NULL AND o.stock>0 THEN o.cost END) AS buy,
@@ -737,6 +802,8 @@ def results(db):
         LEFT JOIN market_links l ON l.item=w.item
         LEFT JOIN market_missing missing ON missing.item=w.item
         LEFT JOIN product_names p ON p.item=w.item
+        LEFT JOIN imported_catalog_names imported ON imported.item=w.item
+        LEFT JOIN product_name_updated updated ON updated.item=w.item
         LEFT JOIN watch_notes n ON n.item=w.item
         LEFT JOIN watch_metadata meta ON meta.item=w.item
         GROUP BY w.item ORDER BY w.name COLLATE NOCASE
@@ -1696,6 +1763,8 @@ def import_xlsx(raw):
         db.executemany("INSERT OR IGNORE INTO watch(item,name,target) VALUES(?,?,NULL)",
                        ((item, name) for item, (name, _, _) in products.items()))
         inserted = db.total_changes
+        db.executemany('INSERT OR REPLACE INTO imported_catalog_names VALUES(?,?,?)',
+                       ((item, name, int(time.time())) for item, (name, _, _) in products.items()))
         db.executemany("""INSERT INTO watch_metadata VALUES(?,?,?) ON CONFLICT(item) DO UPDATE SET
             brand=coalesce(nullif(excluded.brand,''),watch_metadata.brand),
             category=coalesce(nullif(excluded.category,''),watch_metadata.category)""",
@@ -2255,7 +2324,7 @@ WATCH_ORDERS = {
 }
 
 WATCH_FILTER_KEYS = ('watch_q', 'order', 'brand', 'category', 'stock', 'market_filter',
-                     'signal_filter', 'price_from', 'price_to')
+                     'signal_filter', 'name_filter', 'price_from', 'price_to')
 
 
 def watch_row_id(item):
@@ -2286,7 +2355,7 @@ def watch_return_url(raw, item):
 
 def watch_view(rows, query):
     keys = {"watch_q": "", "order": "signal", "brand": "", "category": "",
-            "stock": "", "market_filter": "", "signal_filter": "", "price_from": "", "price_to": ""}
+            "stock": "", "market_filter": "", "signal_filter": "", "name_filter": "", "price_from": "", "price_to": ""}
     filters = {key: query.get(key, [value])[0].strip()[:120] for key, value in keys.items()}
     legacy = query.get("filter", [""])[0]
     if legacy in WATCH_STOCK and not filters["stock"]:
@@ -2298,6 +2367,8 @@ def watch_view(rows, query):
     for key, choices in (("stock", WATCH_STOCK), ("market_filter", WATCH_MARKET), ("signal_filter", WATCH_SIGNALS)):
         if filters[key] not in choices:
             filters[key] = ""
+    if filters['name_filter'] not in ('', 'different'):
+        filters['name_filter'] = ''
     if filters["order"] not in WATCH_ORDERS:
         filters["order"] = "signal"
     term = filters["watch_q"].casefold()
@@ -2305,6 +2376,8 @@ def watch_view(rows, query):
     price_from, price_to = (money(filters[key]) for key in ("price_from", "price_to"))
     visible = []
     for row in rows:
+        if filters['name_filter'] == 'different' and not different_name(row['name'], row.get('catalog_name')):
+            continue
         if filters["signal_filter"] and bool(decision(row)[1]) != (filters["signal_filter"] == "signal"):
             continue
         stock = filters["stock"]
@@ -2433,8 +2506,9 @@ def watch_controls(rows, filters):
         f'<label>Закупка от<input name="price_from" type="number" step="0.01" min="0" value="{esc(filters["price_from"])}"></label>',
         f'<label>Закупка до<input name="price_to" type="number" step="0.01" min="0" value="{esc(filters["price_to"])}"></label>',
         select("order", "Сортировка", WATCH_ORDERS.items()),
+        select('name_filter', 'Название ShopManager', [('', 'Любое'), ('different', 'Есть расхождение')]),
     ]
-    opened = " open" if filters["price_from"] or filters["price_to"] or filters["order"] != "signal" else ""
+    opened = " open" if filters["price_from"] or filters["price_to"] or filters["order"] != "signal" or filters['name_filter'] else ""
     export_url = esc("?" + urllib.parse.urlencode({**filters, "export": "xlsx"}))
     return (f'<form id="watch-filters" method="get" action="?#watchlist">'
             f'<div class="watch-sticky"><div class="watch-search"><label>Поиск в списке<input name="watch_q" maxlength="120" '
@@ -2444,7 +2518,7 @@ def watch_controls(rows, filters):
             f'{select("market_filter", "Цена конкурента", WATCH_MARKET.items())}'
             f'{select("signal_filter", "Сигнал", WATCH_SIGNALS.items())}</div>'
             f'<details class="watch-extra"{opened}><summary>Диапазон цен и сортировка</summary>'
-            f'<div class="fields">{"".join(extra)}</div></details></details></div>'
+             f'<div class="fields">{"".join(extra)}</div><p class="sub">Для сравнения используются доступные названия из каталога или последней загруженной выгрузки избранного ShopManager. Если название отсутствует, расхождение не определяется.</p></details></details></div>'
             '<div class="fields watch-submit"><button>Применить</button><a id="watch-reset" href="?#watchlist">Сбросить</a>'
             f'<a id="watch-export" href="{export_url}">Скачать Excel</a></div>'
             '<span id="watch-filter-status" class="sub" role="status" aria-live="polite"></span></div></form>')
@@ -2608,6 +2682,13 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
             LEFT JOIN inventory_ignored i ON i.article=a.article
             ORDER BY a.name COLLATE NOCASE,a.article""").fetchall() if managing_inventory else []
         selected = next((row for row in rows if row["item"] == item), None)
+        changes = db.execute('SELECT * FROM watch_changes WHERE item=? ORDER BY id DESC LIMIT 100', (item,)).fetchall() if selected else []
+        stock_changes = []
+        if stock_category and stock_product.isascii() and stock_product.isdigit() and len(stock_product) <= 10:
+            stock_owner = db.execute('SELECT id,watch_item FROM inventory_products WHERE id=? AND category=?', (int(stock_product), stock_category)).fetchone()
+            if stock_owner:
+                stock_changes = db.execute('SELECT * FROM watch_changes WHERE item IN (?,?) ORDER BY id DESC LIMIT 100',
+                    (stock_owner['watch_item'] or '', 'inventory:' + str(stock_owner['id']))).fetchall()
         market_models = db.execute("SELECT title, price FROM market_models ORDER BY title").fetchall() if selected and choosing else []
         market_rows = db.execute("""SELECT datetime(observed,'unixepoch','+3 hours') AS stamp,
             m.shop, m.price FROM market_history m WHERE title=? AND observed BETWEEN ? AND ? AND m.price IS NOT NULL
@@ -2669,7 +2750,9 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         modal_id = 'comment-' + row_id
         back_url = watch_return_url(return_filters, row['item'])
         identifier = f'ID {row["item"]}'
-        subtitle = f'<span class="sub">{esc(identifier)}</span>'
+        catalog_note = (f'<span class="sub">ShopManager: {esc(row["catalog_name"])}</span>'
+                        if different_name(row['name'], row.get('catalog_name')) else '')
+        subtitle = f'<span class="sub">{esc(identifier)}</span>{catalog_note}'
         buy, low, market, target, status = watch_metrics(row)
         note = f'<a href="#{modal_id}">{esc(row["note"] or "Добавить комментарий")}</a>'
         note_is_posted = comment_posted.get('item') == row['item']
@@ -2757,7 +2840,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         edit = render_form("watch", f'<input type="hidden" name="item" value="{esc(item)}">'
                     f'<input type="hidden" name="revision" value="{esc(revision)}">'
                     f'<input type="hidden" name="return" value="{esc(query.get("return", [""])[0])}">'
-                    f'<label>Название<input name="name" maxlength="120" value="{esc(name)}"></label>'
+                    f'<label>Название<input name="name" maxlength="120" autocomplete="off" value="{esc(name)}" data-original-name="{esc(selected["custom_name"])}"></label>'
                     f'<label>Тип цели<select name="target_type">{target_options}</select></label>'
                     f'<label>Значение цели<input name="target" inputmode="decimal" value="{esc(target)}"></label>'
                     f'<label>Комментарий<textarea name="note" maxlength="500" rows="2">{esc(watch_posted.get("note", selected["note"]))}</textarea></label>'
@@ -2769,6 +2852,8 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         edit += ('<p class="sub">Процент считается от минимальной цены включённых конкурентов. '
                  'Чтобы убрать цель, оставьте значение пустым.</p>'
                  f'<p>Модель у конкурентов · {esc(model_title)} <a href="{model_link}">{model_action}</a></p>')
+        if different_name(selected['name'], selected.get('catalog_name')):
+            edit += f'<p class="sub">Название в ShopManager: {esc(selected["catalog_name"])}</p>'
     elif item:
         edit = render_form("add", f'<input type="hidden" name="item" value="{esc(item)}">'
                     f'{"" if known else name_input}<button>Добавить к отслеживанию</button>', "fields")
@@ -2776,8 +2861,11 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     if item:
         heading = selected["name"] if selected else (known["name"] if known else f"Товар {item}")
         summary = product_summary(selected) if selected else ""
+        labels = {'name': 'Название', 'target': 'Значение цели', 'target_type': 'Тип цели', 'note': 'Комментарий'}
+        change_rows = ''.join(f'<li>{esc(datetime.fromtimestamp(c["changed"], stock_delivery.MINSK).strftime("%d.%m.%Y %H:%M"))} · {esc(c["actor"])} · {esc(labels.get(c["field"], c["field"]))}: {esc(c["old_value"] or "—")} → {esc(c["new_value"] or "—")}' + (f' <button type="button" class="quiet" data-restore-name="{esc(c["old_value"] or "")}">Вернуть прежнее название</button>' if c['field'] == 'name' else '') + '</li>' for c in changes)
+        changes_view = f'<details><summary>История изменений</summary><p class="sub">История ведётся с момента установки обновления. Показаны последние 100 изменений.</p><ul>{change_rows or "<li>Изменений пока нет</li>"}</ul></details>' if selected else ''
         history = (f'<section id="product-details"><h2>{esc(heading)}</h2><p class="sub">ID {esc(item)}</p>'
-                   f'{summary}{edit}{stock_table(selected, render_form) if selected else ""}{chart}{purchase_history_view(details)}</section>')
+                   f'{summary}{edit}{changes_view}{stock_table(selected, render_form) if selected else ""}{chart}{purchase_history_view(details)}</section>')
         history += registry_matches_view(heading)
         history += '<section>' + market_history_view(market_rows) + '</section>'
     sync_context = (f'<input type="hidden" name="item" value="{esc(item)}">' if item else "")
@@ -3313,7 +3401,9 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         if preview_id:
             content = norm_preview_view(preview_id, csrf_token, stock_category, csrf_token)
         elif selected_product:
-            content = inventory_views.detail(selected_product, stock_category, render_form, query.get('_norm_submitted')) + registry_matches_view(selected_product['name'])
+            stock_change_rows = ''.join(f'<li>{esc(datetime.fromtimestamp(c["changed"], stock_delivery.MINSK).strftime("%d.%m.%Y %H:%M"))} · {esc(c["actor"])} · {esc(c["field"])}: {esc(c["old_value"] or "—")} → {esc(c["new_value"] or "—")}</li>' for c in stock_changes)
+            stock_change_view = f'<details><summary>История изменений</summary><p class="sub">История ведётся с момента установки обновления. Показаны последние 100 изменений.</p><ul>{stock_change_rows or "<li>Изменений пока нет</li>"}</ul></details>'
+            content = inventory_views.detail(selected_product, stock_category, render_form, query.get('_norm_submitted')) + stock_change_view + registry_matches_view(selected_product['name'])
         else:
             content = inventory_views.summary(stock_snapshot, stock_category, query, csrf_token)
     return f"""<!doctype html><html lang="ru"><meta charset="utf-8">
@@ -3439,7 +3529,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     <a href="?settings=1" class="quiet settings-link" aria-label="Загрузка и настройки" title="Загрузка и настройки">⚙</a></div></header>
     {navigation}{problem}{zeroing_alert}{form_problem if item else ""}
     {content}
-    </main><script>{COMMENT_SCRIPT}</script><script>{WATCH_SCRIPT}</script></html>"""
+    </main><script>{COMMENT_SCRIPT}</script><script>{WATCH_SCRIPT}</script><script>{NAME_SCRIPT}</script></html>"""
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -3476,7 +3566,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         if self.editor:
             self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; "
-                             f"script-src 'sha256-{COMMENT_SCRIPT_HASH}' 'sha256-{WATCH_SCRIPT_HASH}'; connect-src 'self'; "
+                             f"script-src 'sha256-{COMMENT_SCRIPT_HASH}' 'sha256-{WATCH_SCRIPT_HASH}' 'sha256-{NAME_SCRIPT_HASH}'; connect-src 'self'; "
                              "form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
         self.send_header("Content-Length", str(len(content)))
         self.end_headers()
@@ -3535,6 +3625,7 @@ class Handler(BaseHTTPRequestHandler):
         global LAST_ERROR
         if not self.verify_request():
             return
+        AUDIT_CONTEXT.actor = getattr(self, 'actor', 'Home Assistant')
         data = {}
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -3572,6 +3663,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not re.fullmatch(r'[0-9a-f]{64}', revision) or not hmac.compare_digest(revision, note_revision(current['note'])):
                         raise FormError('Комментарий изменился в другом окне. Ваш текст сохранён в форме: скопируйте его, обновите страницу и сравните изменения.')
                     db.execute('REPLACE INTO watch_notes(item,note) VALUES(?,?)', (item_id, note))
+                    log_watch_changes(db, item_id, getattr(self, 'actor', 'Home Assistant'), {'note': current['note']}, {'note': note})
                 self.send_response(303)
                 self.send_header('Location', watch_return_url(data.get('return', ''), item_id))
                 self.send_header('Cache-Control', 'no-store')
@@ -4207,6 +4299,10 @@ class Handler(BaseHTTPRequestHandler):
                     raise FormError("Проверьте название, тип и значение цели.")
                 if target_type == "gap_percent" and value is not None and value > 10000:
                     raise FormError("Процент цели должен быть не больше 100.")
+                old_values = {key: current[key] for key in ('name', 'target', 'target_type', 'note')}
+                new_values = {'name': name, 'target': value, 'target_type': target_type,
+                              'note': note.strip() if note is not None else current['note']}
+                log_watch_changes(db, item, getattr(self, 'actor', 'Home Assistant'), old_values, new_values)
                 db.execute("REPLACE INTO watch(item,name,target,target_type) VALUES(?,?,?,?)",
                            (item, name, value, target_type))
                 if note is not None:
@@ -4293,10 +4389,20 @@ class EditorHandler(Handler):
             with database() as db:
                 session = db.execute("SELECT csrf, account_tag FROM editor_sessions WHERE id_hash=? AND expires>?",
                                      (self.session_hash, int(time.time()))).fetchone()
-            if session and any(secrets.compare_digest(session["account_tag"],
-                    hmac.digest(entry, self.session_hash.encode(), "sha256")) for entry in self.credentials):
-                self.csrf_token = session["csrf"]
-                return True
+            if session:
+                matched = next((entry for entry in self.credentials if secrets.compare_digest(session['account_tag'],
+                                hmac.digest(entry, self.session_hash.encode(), 'sha256'))), None)
+                if matched is None:
+                    matched = b''
+                for account in OPTIONS.get('editor_accounts', []):
+                    name, password = account.get('username', ''), account.get('password', '')
+                    digest = hashlib.sha256(f'{name}:{password}'.encode('ascii')).digest()
+                    if matched and secrets.compare_digest(digest, matched):
+                        self.actor = name
+                        break
+                if matched:
+                    self.csrf_token = session['csrf']
+                    return True
         if self.command == "GET":
             self.login_page()
         else:

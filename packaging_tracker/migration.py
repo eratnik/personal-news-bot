@@ -21,7 +21,8 @@ def as_date(value):
     raise ValueError('Ожидалась одна конкретная дата')
 
 
-def prepare(content):
+def prepare(content, as_of=None):
+    as_of = as_of or date.today()
     sheets = read_migration(content)
     data = {'packaging': [], 'products': [], 'orders': [], 'deliveries': [], 'payments': [], 'stocktakes': []}
     issues = []
@@ -41,9 +42,13 @@ def prepare(content):
             problem(sheet, row, column, value, str(exc))
             return None
 
-    def get_date(sheet, row, column, value):
+    def get_date(sheet, row, column, value, *, allow_future=False):
         try:
-            return as_date(value)
+            parsed = as_date(value)
+            if not allow_future and date.fromisoformat(parsed) > as_of:
+                problem(sheet, row, column, value, 'Дата операции не может быть в будущем')
+                return None
+            return parsed
         except ValueError as exc:
             problem(sheet, row, column, value, str(exc))
             return None
@@ -76,7 +81,7 @@ def prepare(content):
                 data['stocktakes'].append({'name': name, 'day': day, 'quantity': str(quantity), 'source_row': rownum, 'initial_snapshot':True})
         order_quantity = get_number(sheet, rownum, 10, row[9])
         if order_quantity:
-            day = get_date(sheet, rownum, 11, row[10])
+            day = get_date(sheet, rownum, 11, row[10], allow_future=True)
             if day:
                 data['orders'].append({'name': name, 'quantity': str(order_quantity), 'day': day, 'note': str(row[11] or '')})
 

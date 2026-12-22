@@ -40,7 +40,7 @@ dummy_password_hash = passwords.hash(secrets.token_urlsafe(24))
 login_lock = threading.Lock()
 login_failures = {}
 bearer = HTTPBearer()
-app = FastAPI(title="Учёт упаковки", version="0.1.35",openapi_url=None)
+app = FastAPI(title="Учёт упаковки", version="0.1.36",openapi_url=None)
 app.mount('/static',StaticFiles(directory=Path(__file__).parent / 'static'),name='static')
 app.mount('/swagger-ui',StaticFiles(directory=swagger_ui_path),name='swagger-ui')
 
@@ -845,7 +845,7 @@ async def import_migration(file: UploadFile, apply: bool = False, allow_issues: 
     if len(raw) > 20 * 1024 * 1024:
         raise HTTPException(413, 'Файл превышает 20 МБ')
     try:
-        payload, issues = prepare(raw)
+        payload, issues = prepare(raw,as_of=local_now().date())
     except Exception as exc:
         raise HTTPException(422, 'Не удалось прочитать шаблон: ' + str(exc)) from exc
     result = {'applied': False, 'counts': {name:len(rows) for name,rows in payload.items()}, 'issues':issues}
@@ -1459,7 +1459,7 @@ def get_finance(user=Depends(require('view'))):
         payments = [dict(row) for row in db.execute('SELECT p.*,u.login FROM payments p JOIN users u ON u.id=p.author ORDER BY p.day DESC,p.id DESC')]
         today = local_now().date()
         overdue, suggested = daily_payment(opening, ((date.fromisoformat(x['day']),decimal(x['total'])) for x in deliveries), ((date.fromisoformat(x['day']),decimal(x['amount'])) for x in payments), today)
-        return {'opening_debt':str(opening), 'debt':str(debt(opening,(decimal(x['total']) for x in deliveries),(decimal(x['amount']) for x in payments))), 'overdue':str(overdue), 'daily_payment':str(suggested + overdue), 'payment_calculation_date':today.isoformat(), 'deliveries':deliveries, 'payments':payments}
+        return {'opening_debt':str(opening), 'debt':str(debt(opening,(decimal(x['total']) for x in deliveries if date.fromisoformat(x['day']) <= today),(decimal(x['amount']) for x in payments if date.fromisoformat(x['day']) <= today))), 'overdue':str(overdue), 'daily_payment':str(suggested + overdue), 'payment_calculation_date':today.isoformat(), 'deliveries':deliveries, 'payments':payments}
 
 
 @app.get('/api/stocktakes')

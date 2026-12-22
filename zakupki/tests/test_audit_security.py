@@ -86,7 +86,15 @@ class AuditSecurityTests(unittest.TestCase):
             self.assertTrue(all(v == b'file' for v in rows.values()))
             self.assertEqual([r[0] for r in db.execute('SELECT id FROM norm_excel_templates')], ['new'])
             self.assertEqual(db.execute('SELECT count(*) FROM alert_delivery_log').fetchone()[0], 1)
-            target = sqlite3.connect(Path(self.tmp.name) / 'restore-test.sqlite3')
+            # Keep committed data in the WAL while producing the backup, as on
+            # a running server; copying only the main file is insufficient.
+            db.execute('PRAGMA wal_autocheckpoint=0')
+            db.execute("INSERT INTO settings VALUES('wal_setting','committed')")
+            db.commit()
+            self.assertTrue((Path(self.tmp.name) / 'prices.sqlite3-wal').exists())
+            restored_dir = Path(self.tmp.name) / 'restored'
+            restored_dir.mkdir()
+            target = sqlite3.connect(restored_dir / 'prices.sqlite3')
             try:
                 db.backup(target)
                 self.assertEqual(target.execute('SELECT name FROM watch WHERE item=?', ('SKU',)).fetchone()[0], 'Товар')
@@ -98,6 +106,17 @@ class AuditSecurityTests(unittest.TestCase):
                 self.assertEqual(target.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
             finally:
                 target.close()
+        # Start the application on the restored copy, including migrations,
+        # then exercise both its pricing and inventory read paths.
+        monitor.DATA = restored_dir
+        monitor.initialize()
+        with monitor.database() as restored:
+            self.assertEqual(restored.execute("SELECT value FROM settings WHERE key='wal_setting'").fetchone()[0], 'committed')
+            self.assertEqual([r['item'] for r in monitor.results(restored)], ['SKU'])
+            product = monitor.inventory_norms.stock_snapshot(restored, 'appliances')['products'][0]
+            self.assertEqual(product['article'], 'ARTICLE')
+            self.assertEqual(next(r['norm'] for r in product['regions'] if r['norm'] is not None), 5)
+            self.assertEqual(restored.execute('SELECT count(*) FROM stock_report_outbox').fetchone()[0], 5)
 
     def test_digest_timeout_is_not_resent_without_review(self):
         now = int(time.time())

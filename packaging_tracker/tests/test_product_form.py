@@ -6,6 +6,11 @@ from pathlib import Path
 
 class ProductFormTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('node'), 'Node.js is required for the frontend regression test')
+    def test_import_confirmation_uses_current_preview(self):
+        root = Path(__file__).resolve().parents[1]
+        subprocess.run(['node', 'tests/import_consistency_regression.js'], cwd=root, check=True, capture_output=True, text=True)
+
+    @unittest.skipUnless(shutil.which('node'), 'Node.js is required for the frontend regression test')
     def test_import_issue_csv_neutralizes_spreadsheet_formulas(self):
         root = Path(__file__).resolve().parents[1]
         subprocess.run(['node', 'tests/csv_safety_regression.js'], cwd=root, check=True, capture_output=True, text=True)

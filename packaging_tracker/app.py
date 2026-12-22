@@ -40,7 +40,7 @@ dummy_password_hash = passwords.hash(secrets.token_urlsafe(24))
 login_lock = threading.Lock()
 login_failures = {}
 bearer = HTTPBearer()
-app = FastAPI(title="Учёт упаковки", version="0.1.36",openapi_url=None)
+app = FastAPI(title="Учёт упаковки", version="0.1.37",openapi_url=None)
 app.mount('/static',StaticFiles(directory=Path(__file__).parent / 'static'),name='static')
 app.mount('/swagger-ui',StaticFiles(directory=swagger_ui_path),name='swagger-ui')
 
@@ -745,17 +745,32 @@ def get_audit(limit: int = 100, packaging_id: int | None = None, user=Depends(re
         return result
 
 
+def reference_import_hash(db, raw, kind, options):
+    import hashlib
+    snapshot={'kind':kind,'options':options,
+              'products':[tuple(r) for r in db.execute('SELECT id,name,sku,packaging_id,no_packaging FROM products ORDER BY id')],
+              'packaging':[tuple(r) for r in db.execute('SELECT id,name,status,monthly_consumption FROM packaging ORDER BY id')]}
+    return hashlib.sha256(raw + json.dumps(snapshot,ensure_ascii=False,sort_keys=True).encode('utf-8')).hexdigest()
+
+
 @app.post('/api/import/sales')
-async def import_sales(file: UploadFile, months: int = 12, apply: bool = False, user=Depends(require('import_sales'))):
+async def import_sales(file: UploadFile, months: int = 12, apply: bool = False, source_hash: str | None = None, user=Depends(require('import_sales'))):
     from importers import key, parse_sales
     raw = await file.read(20 * 1024 * 1024 + 1)
     if len(raw) > 20 * 1024 * 1024:
         raise HTTPException(413,'Файл превышает 20 МБ')
     try:
-        items, issues = parse_sales(raw,months)
+        as_of=local_now().date()
+        items, issues = parse_sales(raw,months,as_of=as_of)
     except Exception as exc:
         raise HTTPException(422,'Не удалось прочитать отчёт 1С: ' + str(exc)) from exc
     with database() as db:
+        db.execute('BEGIN IMMEDIATE' if apply else 'BEGIN')
+        digest=reference_import_hash(db,raw,'sales',{'months':months,'date':as_of.isoformat()})
+        if apply and not source_hash:
+            raise HTTPException(422,'Сначала выполните предварительную проверку импорта')
+        if apply and source_hash != digest:
+            raise HTTPException(409,'Файл или данные изменились после предварительного просмотра; проверьте их заново')
         products = db.execute("SELECT products.* FROM products JOIN packaging ON packaging.id=products.packaging_id WHERE packaging.status='active'").fetchall()
         by_sku = {key(p['sku']):p for p in products if p['sku']}
         by_name = {}
@@ -783,11 +798,11 @@ async def import_sales(file: UploadFile, months: int = 12, apply: bool = False, 
             if apply:
                 db.execute('UPDATE packaging SET monthly_consumption=? WHERE id=?',(str(value),package_id))
                 audit(db,user['id'],'packaging',package_id,'sales_import',old={'monthly_consumption':row['monthly_consumption']},new={'monthly_consumption':str(value)})
-        return {'applied':apply,'changes':changes,'unmatched':unmatched,'skipped':skipped,'issues':issues}
+        return {'applied':apply,'changes':changes,'unmatched':unmatched,'skipped':skipped,'issues':issues,'source_hash':digest}
 
 
 @app.post('/api/import/products')
-async def import_product_reference(file: UploadFile, apply: bool = False, user=Depends(require('import_sales'))):
+async def import_product_reference(file: UploadFile, apply: bool = False, source_hash: str | None = None, user=Depends(require('import_sales'))):
     from importers import key, parse_product_reference
     raw = await file.read(20 * 1024 * 1024 + 1)
     if len(raw) > 20 * 1024 * 1024:
@@ -797,6 +812,12 @@ async def import_product_reference(file: UploadFile, apply: bool = False, user=D
     except Exception as exc:
         raise HTTPException(422,'Не удалось прочитать справочник: '+str(exc)) from exc
     with database() as db:
+        db.execute('BEGIN IMMEDIATE' if apply else 'BEGIN')
+        digest=reference_import_hash(db,raw,'products',{})
+        if apply and not source_hash:
+            raise HTTPException(422,'Сначала выполните предварительную проверку импорта')
+        if apply and source_hash != digest:
+            raise HTTPException(409,'Файл или данные изменились после предварительного просмотра; проверьте их заново')
         products = db.execute('SELECT * FROM products').fetchall()
         names, sku_owner = {}, {}
         for product in products:
@@ -835,7 +856,7 @@ async def import_product_reference(file: UploadFile, apply: bool = False, user=D
                 field = change['field']
                 db.execute(f'UPDATE products SET {field}=? WHERE id=?',(change['new'],change['id']))
                 audit(db,user['id'],'products',change['id'],'import_reference',old={field:change['old']},new={field:change['new']})
-        return {'applied':apply,'changes':changes,'issues':issues}
+        return {'applied':apply,'changes':changes,'issues':issues,'source_hash':digest}
 
 
 @app.post('/api/import/migration')
@@ -901,6 +922,8 @@ def import_plans(apply: bool = False, source_hash: str | None = None, include_al
         raise HTTPException(403,'Нет прав на обновление планов')
     if apply and (plan_day is None or plan_day > local_now().date()):
         raise HTTPException(422,'Укажите дату плана не позднее сегодняшнего дня')
+    if apply and not source_hash:
+        raise HTTPException(422,'Сначала выполните предварительную проверку импорта')
     import hashlib
     import re
     from urllib.request import Request, urlopen
@@ -930,7 +953,8 @@ def import_plans(apply: bool = False, source_hash: str | None = None, include_al
         products = db.execute('SELECT * FROM products ORDER BY id').fetchall()
         packages = db.execute("SELECT * FROM packaging WHERE status='active' ORDER BY id").fetchall()
         mapping_state = {'products':[(p['id'],p['sku'],p['name'],p['packaging_id'],p['no_packaging']) for p in products],
-                         'packages':[(p['id'],p['name']) for p in packages]}
+                         'packages':[(p['id'],p['name']) for p in packages],
+                         'plan_revision':db.execute('SELECT MAX(id) AS revision FROM mp_plans').fetchone()['revision']}
         digest = hashlib.sha256(canonical+json.dumps(mapping_state,ensure_ascii=False,sort_keys=True).encode('utf-8')).hexdigest()
         if apply and source_hash and source_hash != digest:
             raise HTTPException(409,'Таблица или связи изменились после предварительного просмотра; проверьте их заново')

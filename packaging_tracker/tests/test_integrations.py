@@ -694,6 +694,42 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(len(products),2)
         self.assertEqual(sum(p['sku'] is None for p in products),1)
 
+    def test_migration_reports_future_stock_receipts_and_payments(self):
+        book=Workbook();book.remove(book.active)
+        for name in ('Упаковка_Актив','Товары_и_Артикулы','История_Приходов','История_Оплат','История_Остатков'): book.create_sheet(name)
+        future=date(2026,1,11)
+        book['Упаковка_Актив'].append([]);book['Упаковка_Актив'].append([]);book['Упаковка_Актив'].append([]);book['Упаковка_Актив'].append([])
+        book['Упаковка_Актив'].append(['Коробка',None,None,1,None,30,100,10,future,20,future,None])
+        for sheet,row in [('История_Приходов',[future,'Коробка',5,1,None,None,'']),('История_Оплат',[future,10,'']),('История_Остатков',[future,'Коробка',10,'',''])]:
+            for _ in range(4): book[sheet].append([])
+            book[sheet].append(row)
+        upload={'file':('migration.xlsx',workbook_bytes(book),'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')}
+        with patch.object(app,'local_now',return_value=datetime(2026,1,10)):
+            preview=self.client.post('/api/import/migration',headers=self.admin,files=upload).json()
+            date_issues=[x for x in preview['issues'] if 'будущем' in x['message']]
+            self.assertEqual({x['sheet'] for x in date_issues},{'Упаковка_Актив','История_Приходов','История_Оплат','История_Остатков'})
+            self.assertEqual(preview['counts']['orders'],1) # Future orders remain supported.
+            self.assertEqual(self.client.post('/api/import/migration?apply=true',headers=self.admin,files=upload).status_code,422)
+            self.assertEqual(self.client.post('/api/import/migration?apply=true&allow_issues=true',headers=self.admin,files=upload).status_code,200)
+            self.assertEqual(self.client.get('/api/finance',headers=self.admin).json()['debt'],'0.00')
+
+    def test_finance_excludes_existing_future_transactions_until_their_day(self):
+        package=self.package_and_product()
+        with app.database() as db:
+            user=db.execute("SELECT id FROM users WHERE login='boss'").fetchone()['id']
+            db.execute("UPDATE settings SET value='100' WHERE key='opening_debt'")
+            db.execute("INSERT INTO payments(day,amount,note,author) VALUES('2026-01-11','50','',?)",(user,))
+            receipt=db.execute("INSERT INTO deliveries(day,author,total_override) VALUES('2026-01-11',?,'80')",(user,)).lastrowid
+            db.execute("INSERT INTO delivery_items(delivery_id,packaging_id,quantity,price) VALUES(?,?,'1','0')",(receipt,package))
+        with patch.object(app,'local_now',return_value=datetime(2026,1,10)):
+            finance=self.client.get('/api/finance',headers=self.admin).json()
+            self.assertEqual((finance['debt'],finance['overdue']),('100.00','100.00'))
+            self.assertEqual(len(finance['deliveries']),1)
+            self.assertEqual(len(finance['payments']),1)
+        with patch.object(app,'local_now',return_value=datetime(2026,1,11)):
+            finance=self.client.get('/api/finance',headers=self.admin).json()
+            self.assertEqual((finance['debt'],finance['overdue']),('130.00','50.00'))
+
     def test_password_change_revokes_sessions_and_keeps_last_admin(self):
         users=self.client.get('/api/users',headers=self.admin).json()
         worker=next(x for x in users if x['login']=='worker')

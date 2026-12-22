@@ -40,7 +40,7 @@ dummy_password_hash = passwords.hash(secrets.token_urlsafe(24))
 login_lock = threading.Lock()
 login_failures = {}
 bearer = HTTPBearer()
-app = FastAPI(title="Учёт упаковки", version="0.1.34",openapi_url=None)
+app = FastAPI(title="Учёт упаковки", version="0.1.35",openapi_url=None)
 app.mount('/static',StaticFiles(directory=Path(__file__).parent / 'static'),name='static')
 app.mount('/swagger-ui',StaticFiles(directory=swagger_ui_path),name='swagger-ui')
 
@@ -1125,6 +1125,12 @@ def export_xlsx(kind: Literal['orders','deliveries','payments'], user=Depends(re
         summary.column_dimensions['A'].width = 22
         summary.column_dimensions['B'].width = 24
         summary.freeze_panes = 'A2'
+    # Text supplied by users must remain text, including values beginning with '='.
+    for worksheet in book.worksheets:
+        for row in worksheet.iter_rows():
+            for cell in row:
+                if isinstance(cell.value,str):
+                    cell.data_type='s'
     output = BytesIO()
     book.save(output)
     return Response(content=output.getvalue(),media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',headers={'Content-Disposition':f'attachment; filename="{kind}.xlsx"'})

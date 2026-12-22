@@ -39,7 +39,7 @@ def forecast(stock: Decimal, stock_date: date, deliveries: Iterable[Movement], m
 def plan_forecast(stock: Decimal, stock_date: date, deliveries: Iterable[Movement], monthly: Decimal, today: date, plan_day: date | None, plan_total: Decimal, stock_recorded_at: datetime | None = None) -> dict:
     """Estimate today's stock and the balance at the end of the current plan."""
     baseline = monthly / Decimal(30)
-    plan_end = plan_day + timedelta(days=45) if plan_day and plan_day <= today else None
+    plan_end = plan_day + timedelta(days=45) if plan_day and plan_day <= today and plan_total > ZERO else None
     rate = max(baseline, plan_total / Decimal(45)) if plan_end else baseline
     incoming = sum((x.quantity for x in deliveries if x.day <= today and
                     (x.day > stock_date or (x.day == stock_date and x.recorded_at and stock_recorded_at and x.recorded_at > stock_recorded_at))), ZERO)

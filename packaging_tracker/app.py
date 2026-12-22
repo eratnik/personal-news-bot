@@ -40,7 +40,7 @@ dummy_password_hash = passwords.hash(secrets.token_urlsafe(24))
 login_lock = threading.Lock()
 login_failures = {}
 bearer = HTTPBearer()
-app = FastAPI(title="Учёт упаковки", version="0.1.37",openapi_url=None)
+app = FastAPI(title="Учёт упаковки", version="0.1.38",openapi_url=None)
 app.mount('/static',StaticFiles(directory=Path(__file__).parent / 'static'),name='static')
 app.mount('/swagger-ui',StaticFiles(directory=swagger_ui_path),name='swagger-ui')
 
@@ -1374,57 +1374,118 @@ def delete_payment(payment_id: int, user=Depends(require('payments_delete'))):
 
 @app.get('/api/dashboard')
 def dashboard(user=Depends(require('view'))):
+    from collections import defaultdict
+    today=local_now().date()
+    today_text=today.isoformat()
     with database() as db:
-        result = []
-        for package in db.execute("SELECT * FROM packaging WHERE status='active' ORDER BY name").fetchall():
-            item = dict(package)
-            stock = db.execute('SELECT s.day,s.created_at,si.quantity FROM stocktake_items si JOIN stocktakes s ON s.id=si.stocktake_id WHERE si.packaging_id=? AND s.day<=? ORDER BY s.day DESC,s.id DESC LIMIT 1',(package['id'],local_now().date().isoformat())).fetchone()
-            item['stock'] = dict(stock) if stock else None
-            item['forecast'] = None
-            item['deviation_percent'] = None
-            item['critical'] = False
-            item['deviation_alert'] = False
+        # A single read transaction makes all sections reflect the same snapshot.
+        db.execute('BEGIN')
+        packages=db.execute("SELECT * FROM packaging WHERE status='active' ORDER BY name").fetchall()
+        stocks={}; samples=defaultdict(list)
+        for r in db.execute("""SELECT * FROM (
+            SELECT si.packaging_id,s.day,s.created_at,si.quantity,
+                   ROW_NUMBER() OVER (PARTITION BY si.packaging_id ORDER BY s.day DESC,s.id DESC) AS position
+            FROM stocktake_items si JOIN stocktakes s ON s.id=si.stocktake_id
+            JOIN packaging p ON p.id=si.packaging_id AND p.status='active' WHERE s.day<=?
+            ) WHERE position=1""",(today_text,)):
+            stocks[r['packaging_id']]={'day':r['day'],'created_at':r['created_at'],'quantity':r['quantity']}
+        sample_start=(today-timedelta(days=90)).isoformat()
+        for r in db.execute("""SELECT si.packaging_id,s.day,si.quantity
+            FROM stocktake_items si JOIN stocktakes s ON s.id=si.stocktake_id
+            JOIN packaging p ON p.id=si.packaging_id AND p.status='active'
+            WHERE s.day BETWEEN ? AND ? ORDER BY si.packaging_id,s.day,s.id""",(sample_start,today_text)):
+            samples[r['packaging_id']].append(Movement(date.fromisoformat(r['day']),decimal(r['quantity'])))
+        movements=defaultdict(list); last_deliveries={}
+        for r in db.execute("""SELECT * FROM (
+            SELECT di.packaging_id,d.day,di.quantity,ROW_NUMBER() OVER
+                (PARTITION BY di.packaging_id ORDER BY d.day DESC,d.id DESC,di.id DESC) AS position
+            FROM delivery_items di JOIN deliveries d ON d.id=di.delivery_id
+            JOIN packaging p ON p.id=di.packaging_id AND p.status='active' WHERE d.day<=?
+            ) WHERE position=1""",(today_text,)):
+            last_deliveries[r['packaging_id']]={'day':r['day'],'quantity':r['quantity']}
+        movement_start=min([sample_start]+[stock['day'] for stock in stocks.values()])
+        for r in db.execute("""SELECT di.packaging_id,d.day,d.created_at,di.quantity,d.id AS delivery_id,di.id AS item_id
+            FROM delivery_items di JOIN deliveries d ON d.id=di.delivery_id
+            JOIN packaging p ON p.id=di.packaging_id AND p.status='active'
+            WHERE d.day BETWEEN ? AND ? ORDER BY di.id""",(movement_start,today_text)):
+            pid=r['packaging_id']
+            movements[pid].append(Movement(date.fromisoformat(r['day']),decimal(r['quantity']),datetime.fromisoformat(r['created_at']) if r['created_at'] else None))
+        prices={};price_finished=set()
+        for r in db.execute("""SELECT * FROM (
+            SELECT di.packaging_id,di.price AS price,d.day AS day,COALESCE(d.created_at,'') AS recorded,
+                   di.id AS sequence,'delivery' AS kind,d.id AS document_id,NULL AS history_id
+            FROM delivery_items di JOIN deliveries d ON d.id=di.delivery_id
+            JOIN packaging p ON p.id=di.packaging_id AND p.status='active'
+            UNION ALL
+            SELECT ph.packaging_id,ph.new_price,ph.event_day,ph.occurred_at,ph.id,'invoice',ph.invoice_id,ph.id
+            FROM price_history ph JOIN packaging p ON p.id=ph.packaging_id AND p.status='active'
+            WHERE ph.action='invoice' AND ph.new_price IS NOT NULL
+            ) WHERE day<=? ORDER BY packaging_id,day DESC,recorded DESC,sequence DESC""",(today_text,)):
+            pid=r['packaging_id']
+            if pid not in prices:
+                prices[pid]={'current':r['price'],'source':{key:r[key] for key in ('day','kind','document_id','history_id')}}
+            elif pid not in price_finished:
+                if decimal(r['price']) != decimal(prices[pid]['current']):
+                    price_finished.add(pid)
+                else:
+                    prices[pid]['source']={key:r[key] for key in ('day','kind','document_id','history_id')}
+        plans={}
+        for r in db.execute("""SELECT * FROM (
+            SELECT m.packaging_id,m.ozon,m.wb,m.imported_at,m.plan_day,ROW_NUMBER() OVER
+                (PARTITION BY m.packaging_id ORDER BY m.imported_at DESC,m.id DESC) AS position
+            FROM mp_plans m JOIN packaging p ON p.id=m.packaging_id AND p.status='active'
+            ) WHERE position=1"""):
+            plans[r['packaging_id']]={'ozon':r['ozon'],'wb':r['wb'],'imported_at':r['imported_at'],'plan_day':r['plan_day']}
+        order_lines=defaultdict(list)
+        for r in db.execute("""SELECT di.order_id,di.quantity,di.force_closed FROM delivery_items di
+            JOIN deliveries d ON d.id=di.delivery_id JOIN orders o ON o.id=di.order_id AND o.cancelled=0
+            JOIN packaging p ON p.id=o.packaging_id AND p.status='active'
+            ORDER BY d.day,d.id,di.id"""):
+            order_lines[r['order_id']].append((decimal(r['quantity']),bool(r['force_closed'])))
+        orders=defaultdict(list)
+        for r in db.execute("""SELECT o.* FROM orders o JOIN packaging p ON p.id=o.packaging_id AND p.status='active'
+            WHERE o.cancelled=0 ORDER BY o.day,o.id"""):
+            outstanding=order_remaining(decimal(r['quantity']),order_lines[r['id']])
+            if outstanding>0: orders[r['packaging_id']].append({**dict(r),'remaining':str(outstanding)})
+        products=defaultdict(list)
+        for r in db.execute("""SELECT pr.packaging_id,pr.id,pr.name,pr.sku,pr.note FROM products pr
+            JOIN packaging p ON p.id=pr.packaging_id AND p.status='active' ORDER BY pr.name"""):
+            products[r['packaging_id']].append({'id':r['id'],'name':r['name'],'sku':r['sku'],'note':r['note']})
+        result=[]
+        for package in packages:
+            pid=package['id'];item=dict(package);stock=stocks.get(pid)
+            item['stock']=stock;item['forecast']=None;item['deviation_percent']=None
+            item['critical']=False;item['deviation_alert']=False
             if stock:
-                rows = db.execute('SELECT d.day,d.created_at,di.quantity FROM delivery_items di JOIN deliveries d ON d.id=di.delivery_id WHERE di.packaging_id=?',(package['id'],)).fetchall()
-                movements = [Movement(date.fromisoformat(r['day']),decimal(r['quantity']),datetime.fromisoformat(r['created_at']) if r['created_at'] else None) for r in rows]
-                monthly = decimal(package['monthly_consumption'])
-                calculated = forecast(decimal(stock['quantity']),date.fromisoformat(stock['day']),movements,monthly,local_now().date(),datetime.fromisoformat(stock['created_at']) if stock['created_at'] else None)
-                item['forecast'] = str(calculated)
-                item['critical'] = calculated < monthly * Decimal(20) / Decimal(30)
-                samples = db.execute('SELECT s.day,si.quantity FROM stocktake_items si JOIN stocktakes s ON s.id=si.stocktake_id WHERE si.packaging_id=? ORDER BY s.day,s.id',(package['id'],)).fetchall()
-                difference = deviation([Movement(date.fromisoformat(r['day']),decimal(r['quantity'])) for r in samples],movements,monthly,local_now().date())
+                monthly=decimal(package['monthly_consumption'])
+                recorded=datetime.fromisoformat(stock['created_at']) if stock['created_at'] else None
+                calculated=forecast(decimal(stock['quantity']),date.fromisoformat(stock['day']),movements[pid],monthly,today,recorded)
+                item['forecast']=str(calculated)
+                item['critical']=calculated < monthly * Decimal(20) / Decimal(30)
+                difference=deviation(samples[pid],movements[pid],monthly,today)
                 if difference is not None:
-                    item['deviation_percent'] = str(difference)
-                    item['deviation_alert'] = abs(difference) >= 20
-            item['current_price'] = current_package_price(db,package)
-            item['price_source'] = current_price_source(db, package)
-            plan = db.execute('SELECT ozon,wb,imported_at,plan_day FROM mp_plans WHERE packaging_id=? ORDER BY imported_at DESC,id DESC LIMIT 1',(package['id'],)).fetchone()
-            item['plan'] = dict(plan) if plan else None
-            if plan:
-                item['plan']['total'] = str(decimal(plan['ozon']) + decimal(plan['wb']))
-            orders = db.execute('SELECT * FROM orders WHERE packaging_id=? AND cancelled=0 ORDER BY day,id',(package['id'],)).fetchall()
-            item['orders'] = [{**dict(order),'remaining':str(remaining(db,order))} for order in orders if remaining(db,order)>0]
-            item['forecast_before_plans'] = item['forecast']
-            item['coverage'] = None
-            item['stock_deadline'] = None
+                    item['deviation_percent']=str(difference);item['deviation_alert']=abs(difference)>=20
+            price=prices.get(pid)
+            item['current_price']=price['current'] if price else (package['migration_price'] or package['initial_price'])
+            item['price_source']=price['source'] if price else None
+            plan=plans.get(pid)
+            item['plan']=dict(plan) if plan else None
+            if plan: item['plan']['total']=str(decimal(plan['ozon'])+decimal(plan['wb']))
+            item['orders']=orders[pid]
+            item['forecast_before_plans']=item['forecast'];item['coverage']=None;item['stock_deadline']=None
             if stock:
-                plan_date = date.fromisoformat(plan['plan_day']) if plan and plan['plan_day'] else None
-                total = decimal(item['plan']['total']) if plan else Decimal(0)
-                projection = plan_forecast(decimal(stock['quantity']),date.fromisoformat(stock['day']),movements,monthly,local_now().date(),plan_date,total,datetime.fromisoformat(stock['created_at']) if stock['created_at'] else None)
-                item['forecast_current'] = str(projection['current'])
-                item['forecast'] = str(projection['forecast'])
-                item['forecast_date'] = projection['target'].isoformat()
-                item['critical'] = projection['forecast'] < projection['daily_rate'] * Decimal(20) or projection['forecast'] < 0
-                item['stock_deadline'] = stock_deadline(projection['current'],local_now().date(),projection['daily_rate'],projection['plan_end'],monthly)
-                demand = projection['future_usage']
-                item['remaining_demand'] = str(demand)
-                measured = projection['current']
-                ordered = sum((decimal(o['remaining']) for o in item['orders']),Decimal(0))
-                if plan_date and projection['plan_end'] and local_now().date() < projection['plan_end']:
-                    item['coverage'] = 'stock' if measured >= demand else ('order' if measured + ordered >= demand else 'shortage')
-            item['products'] = [dict(p) for p in db.execute('SELECT id,name,sku,note FROM products WHERE packaging_id=? ORDER BY name',(package['id'],))]
-            last_delivery=db.execute('SELECT d.day,di.quantity FROM delivery_items di JOIN deliveries d ON d.id=di.delivery_id WHERE di.packaging_id=? AND d.day<=? ORDER BY d.day DESC,d.id DESC,di.id DESC LIMIT 1',(package['id'],local_now().date().isoformat())).fetchone()
-            item['last_delivery']=dict(last_delivery) if last_delivery else None
+                plan_date=date.fromisoformat(plan['plan_day']) if plan and plan['plan_day'] else None
+                total=decimal(item['plan']['total']) if plan else Decimal(0)
+                projection=plan_forecast(decimal(stock['quantity']),date.fromisoformat(stock['day']),movements[pid],monthly,today,plan_date,total,recorded)
+                item['forecast_current']=str(projection['current']);item['forecast']=str(projection['forecast'])
+                item['forecast_date']=projection['target'].isoformat()
+                item['critical']=projection['forecast'] < projection['daily_rate'] * Decimal(20) or projection['forecast'] < 0
+                item['stock_deadline']=stock_deadline(projection['current'],today,projection['daily_rate'],projection['plan_end'],monthly)
+                demand=projection['future_usage'];item['remaining_demand']=str(demand)
+                measured=projection['current'];ordered=sum((decimal(o['remaining']) for o in item['orders']),Decimal(0))
+                if plan_date and projection['plan_end'] and today < projection['plan_end']:
+                    item['coverage']='stock' if measured>=demand else ('order' if measured+ordered>=demand else 'shortage')
+            item['products']=products[pid];item['last_delivery']=last_deliveries.get(pid)
             result.append(item)
         return result
 

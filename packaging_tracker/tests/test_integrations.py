@@ -1,6 +1,7 @@
 import os
 import tempfile
 import unittest
+from contextlib import contextmanager
 from datetime import date, datetime
 from io import BytesIO
 from pathlib import Path
@@ -48,6 +49,47 @@ class IntegrationTests(unittest.TestCase):
         pid=self.client.post('/api/packaging',headers=self.admin,json={'name':'Коробка'}).json()['id']
         self.assertEqual(self.client.post('/api/products',headers=self.admin,json={'name':'Товар','sku':'123','packaging_id':pid}).status_code,201)
         return pid
+
+    def test_dashboard_batches_queries_with_many_packages_and_orders(self):
+        package=self.package_and_product()
+        with app.database() as db:
+            for i in range(50):
+                db.execute('INSERT INTO packaging(name) VALUES(?)',(f'Коробка тест {i}',))
+            for i in range(20):
+                db.execute('INSERT INTO orders(packaging_id,quantity,day,note) VALUES(?,?,?,?)',(package,'10','2026-01-01',str(i)))
+        original=app.database;statements=[]
+        @contextmanager
+        def traced_database():
+            with original() as db:
+                db.set_trace_callback(statements.append)
+                yield db
+        with patch.object(app,'database',traced_database):
+            result=app.dashboard(user=None)
+        queries=[q for q in statements if q.lstrip().upper().startswith('SELECT')]
+        self.assertLessEqual(len(queries),10)
+        self.assertEqual(len(result),51)
+        self.assertEqual(len(next(x for x in result if x['id']==package)['orders']),20)
+        self.assertTrue(any(q.strip().upper()=='BEGIN' for q in statements))
+
+    def test_dashboard_uses_consistent_snapshot_during_concurrent_change(self):
+        package=self.package_and_product()
+        self.client.post('/api/stocktakes',headers=self.worker,json={'day':date.today().isoformat(),'items':[{'packaging_id':package,'quantity':100}]})
+        original=app.database;changed=[]
+        @contextmanager
+        def traced_database():
+            with original() as db:
+                def trace(statement):
+                    if not changed and 'ROW_NUMBER()' in statement and 'stocktake_items' in statement:
+                        changed.append(True)
+                        with original() as writer:
+                            writer.execute("UPDATE stocktake_items SET quantity='200' WHERE packaging_id=?",(package,))
+                db.set_trace_callback(trace)
+                yield db
+        with patch.object(app,'database',traced_database):
+            result=app.dashboard(user=None)
+        self.assertTrue(changed)
+        self.assertEqual(result[0]['stock']['quantity'],'100')
+        self.assertEqual(app.dashboard(user=None)[0]['stock']['quantity'],'200')
 
     def test_role_management_is_admin_only_and_persists_permissions(self):
         self.assertEqual(self.client.get('/api/roles',headers=self.worker).status_code,403)

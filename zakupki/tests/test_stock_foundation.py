@@ -152,6 +152,18 @@ class StockFoundationTests(unittest.TestCase):
         self.assertEqual(sheet['E3'].value, 3)
         self.assertEqual(sheet['F3'].value, 0)
         self.assertTrue(any(d.hidden and d.outlineLevel for d in sheet.column_dimensions.values()))
+        sheet.parent.close()
+        snapshot['products'][0]['article'] = '=1+2'
+        snapshot['products'][0]['price'] = {'confirmed_supplier': '=3+4'}
+        workbook_out = load_workbook(io.BytesIO(stock_export.workbook(snapshot, 'appliances')))
+        try:
+            sheet = workbook_out.active
+            supplier_col = next(cell.column for cell in sheet[2] if cell.value == 'Поставщик и наличие')
+            self.assertEqual((sheet['B3'].value, sheet['B3'].data_type), ('=1+2', 's'))
+            supplier = sheet.cell(3, supplier_col)
+            self.assertEqual((supplier.value, supplier.data_type), ('=3+4', 's'))
+        finally:
+            workbook_out.close()
 
     def test_unlinked_parts_do_not_claim_zero_and_report_explains_it(self):
         rows = []

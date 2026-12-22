@@ -86,6 +86,20 @@ class NormExcelTests(unittest.TestCase):
             region = product['regions'][str(self.region)]
             self.assertEqual((region['mode'], region['value'], region['locations'][str(self.location)]), ('locations', 12, 9))
 
+    def test_formula_like_product_data_stays_literal_and_roundtrips(self):
+        self.baseline['products'][0]['name'] = '=1+2'
+        self.baseline['products'][0]['article'] = '=3+4'
+        raw = norm_excel.workbook(self.baseline, self.template)
+        wb = load_workbook(io.BytesIO(raw))
+        try:
+            ws = wb['Нормативы']
+            self.assertEqual((ws['B2'].value, ws['B2'].data_type), ('=1+2', 's'))
+            self.assertEqual((ws['C2'].value, ws['C2'].data_type), ('=3+4', 's'))
+        finally:
+            wb.close()
+        _, _, changes = norm_excel.parse(raw, lambda _: self.baseline)
+        self.assertEqual(changes, [])
+
     def test_conflict_after_download_or_preview_prevents_writes(self):
         _, baseline, changes = self.parse(self.edit({'F2': 9}))
         with monitor.database() as db:

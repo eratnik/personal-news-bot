@@ -220,7 +220,8 @@ class IntegrationTests(unittest.TestCase):
         preview=self.client.post('/api/import/sales?months=12',headers=self.admin,files=upload).json()
         self.assertEqual(preview['changes'][0]['new'],'18.75')
         self.assertEqual(self.client.get('/api/dashboard',headers=self.admin).json()[0]['monthly_consumption'],'0')
-        self.assertEqual(self.client.post('/api/import/sales?months=12&apply=true',headers=self.admin,files=upload).status_code,200)
+        self.assertEqual(self.client.post('/api/import/sales?months=12&apply=true',headers=self.admin,files=upload).status_code,422)
+        self.assertEqual(self.client.post('/api/import/sales?months=12&apply=true&source_hash='+preview['source_hash'],headers=self.admin,files=upload).status_code,200)
         dashboard=self.client.get('/api/dashboard',headers=self.admin).json()
         self.assertEqual(next(p for p in dashboard if p['id']==pid)['monthly_consumption'],'18.75')
 
@@ -237,7 +238,8 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual([(x['field'],x['old'],x['new']) for x in preview['changes']],[('name','Товар','Новое название')])
         self.assertEqual(len(preview['issues']),3)
         self.assertEqual(self.client.get('/api/dashboard',headers=self.admin).json()[0]['products'][0]['name'],'Товар')
-        self.assertEqual(self.client.post('/api/import/products?apply=true',headers=self.admin,files=upload).status_code,200)
+        self.assertEqual(self.client.post('/api/import/products?apply=true',headers=self.admin,files=upload).status_code,422)
+        self.assertEqual(self.client.post('/api/import/products?apply=true&source_hash='+preview['source_hash'],headers=self.admin,files=upload).status_code,200)
         product=self.client.get('/api/dashboard',headers=self.admin).json()[0]['products'][0]
         self.assertEqual((product['name'],product['sku']),('Новое название','123'))
         self.assertEqual(product['id'],1)
@@ -247,8 +249,33 @@ class IntegrationTests(unittest.TestCase):
         self.client.post('/api/products',headers=self.admin,json={'name':'Без артикула','packaging_id':package})
         book=Workbook(); sheet=book.active; sheet.append(['Артикул','Наименование товара']); sheet.append(['567','Без артикула'])
         upload={'file':('products.xlsx',workbook_bytes(book),'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')}
-        self.assertEqual(self.client.post('/api/import/products?apply=true',headers=self.admin,files=upload).status_code,200)
+        preview=self.client.post('/api/import/products',headers=self.admin,files=upload).json()
+        self.assertEqual(self.client.post('/api/import/products?apply=true&source_hash='+preview['source_hash'],headers=self.admin,files=upload).status_code,200)
         self.assertEqual(self.client.get('/api/dashboard',headers=self.admin).json()[0]['products'][0]['sku'],'567')
+
+    def test_reference_and_sales_import_reject_changed_data_or_files(self):
+        package=self.package_and_product()
+        sales=Workbook(); sheet=sales.active
+        sheet.cell(13,1,'Артикул');sheet.cell(13,3,'Номенклатура');sheet.cell(14,1,'123');sheet.cell(14,3,'Товар');sheet.cell(14,10,10)
+        upload={'file':('sales.xlsx',workbook_bytes(sales),'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')}
+        preview=self.client.post('/api/import/sales',headers=self.admin,files=upload).json()
+        with app.database() as db: db.execute("UPDATE packaging SET monthly_consumption='5' WHERE id=?",(package,))
+        self.assertEqual(self.client.post('/api/import/sales?apply=true&source_hash='+preview['source_hash'],headers=self.admin,files=upload).status_code,409)
+        self.assertEqual(self.client.get('/api/dashboard',headers=self.admin).json()[0]['monthly_consumption'],'5')
+        preview=self.client.post('/api/import/sales',headers=self.admin,files=upload).json()
+        sheet.cell(14,10,20)
+        changed={'file':('sales.xlsx',workbook_bytes(sales),'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')}
+        self.assertEqual(self.client.post('/api/import/sales?apply=true&source_hash='+preview['source_hash'],headers=self.admin,files=changed).status_code,409)
+        self.assertEqual(self.client.get('/api/dashboard',headers=self.admin).json()[0]['monthly_consumption'],'5')
+        products=Workbook();sheet=products.active;sheet.append(['Артикул','Наименование товара']);sheet.append(['123','Новое имя'])
+        ref={'file':('products.xlsx',workbook_bytes(products),'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')}
+        preview=self.client.post('/api/import/products',headers=self.admin,files=ref).json()
+        with app.database() as db: db.execute("UPDATE products SET name='Другое имя' WHERE sku='123'")
+        self.assertEqual(self.client.post('/api/import/products?apply=true&source_hash='+preview['source_hash'],headers=self.admin,files=ref).status_code,409)
+        self.assertEqual(self.client.get('/api/dashboard',headers=self.admin).json()[0]['products'][0]['name'],'Другое имя')
+        updated=self.client.post('/api/import/products',headers=self.admin,files=ref).json()
+        self.assertEqual(self.client.post('/api/import/products?apply=true&source_hash='+updated['source_hash'],headers=self.admin,files=ref).status_code,200)
+        self.assertEqual(self.client.get('/api/dashboard',headers=self.admin).json()[0]['products'][0]['name'],'Новое имя')
 
     def test_sales_name_fallback_accepts_multiple_skus_for_same_packaging(self):
         pid=self.package_and_product()
@@ -276,8 +303,10 @@ class IntegrationTests(unittest.TestCase):
         with patch('urllib.request.urlopen',return_value=FakeResponse()):
             preview=self.client.post('/api/import/plans',headers=self.admin).json()
             self.assertEqual(preview['changes'][0]['total'],'11')
+            self.assertEqual(self.client.post('/api/import/plans?apply=true&plan_day='+date.today().isoformat(),headers=self.admin).status_code,422)
             response=self.client.post('/api/import/plans?apply=true&plan_day='+date.today().isoformat()+'&source_hash='+preview['source_hash'],headers=self.admin)
             self.assertEqual(response.status_code,200)
+            self.assertEqual(self.client.post('/api/import/plans?apply=true&plan_day='+date.today().isoformat()+'&source_hash='+preview['source_hash'],headers=self.admin).status_code,409)
             self.assertEqual(self.client.get('/api/dashboard',headers=self.admin).json()[0]['plan']['total'],'11')
             self.assertEqual(self.client.post('/api/import/plans?apply=true&plan_day='+date.today().isoformat()+'&source_hash=wrong',headers=self.admin).status_code,409)
 

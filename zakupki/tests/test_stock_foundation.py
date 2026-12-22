@@ -23,7 +23,7 @@ import stock_norms
 import stock_delivery
 import stock_export
 from openpyxl import load_workbook
-from stock_import import LOCATIONS, aggregate
+from stock_import import LOCATIONS, aggregate, parse_stock_workbook
 
 
 def workbook(rows):
@@ -804,6 +804,14 @@ class StockFoundationTests(unittest.TestCase):
         with monitor.database() as db:
             self.assertEqual(monitor.state(db, 'stock_zeroed_warning'), 12)
             self.assertEqual(db.execute('SELECT count(*) FROM stock_articles').fetchone()[0], 1)
+
+    def test_stock_import_rejects_doctype_in_utf16_sheet(self):
+        output = io.BytesIO()
+        with ZipFile(output, 'w') as archive:
+            archive.writestr('xl/worksheets/sheet1.xml',
+                             '<?xml version="1.0"?><!DOCTYPE worksheet><worksheet/>'.encode('utf-16'))
+        with self.assertRaisesRegex(ValueError, 'неподдерживаемое объявление XML'):
+            parse_stock_workbook(output.getvalue())
 
     def test_full_import_and_incomplete_file_preserves_existing_data(self):
         locations = list(LOCATIONS)

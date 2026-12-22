@@ -8,6 +8,7 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 
 import stock_norms
+from stock_import import reject_xml_doctype
 
 MODES = {'Регион': 'region', 'Места хранения': 'locations'}
 MODE_LABELS = {v: k for k, v in MODES.items()}
@@ -99,10 +100,18 @@ def norm(value, row):
 
 
 def parse(raw, lookup):
+    wb = None
     try:
         with ZipFile(io.BytesIO(raw)) as archive:
-            if len(archive.infolist()) > 1000 or sum(x.file_size for x in archive.infolist()) > 40 * 1024 * 1024:
+            members = archive.infolist()
+            if len(members) > 1000 or sum(x.file_size for x in members) > 40 * 1024 * 1024:
                 raise ValueError('Файл Excel слишком большой после распаковки.')
+            if len({member.filename for member in members}) != len(members):
+                raise ValueError('Файл Excel содержит повторяющиеся части.')
+            for member in members:
+                if not member.is_dir():
+                    with archive.open(member) as xml:
+                        reject_xml_doctype(xml)
         wb = load_workbook(io.BytesIO(raw), read_only=True, data_only=False, keep_links=False)
         if 'Нормативы' not in wb or '_сведения' not in wb:
             raise ValueError('Нужен шаблон нормативов, скачанный из приложения.')
@@ -151,6 +160,9 @@ def parse(raw, lookup):
         raise
     except Exception as exc:
         raise ValueError('Не удалось прочитать файл Excel. Используйте скачанный шаблон .xlsx.') from exc
+    finally:
+        if wb is not None:
+            wb.close()
 
 
 def check_current(db, baseline, changes):

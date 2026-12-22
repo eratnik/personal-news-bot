@@ -28,14 +28,26 @@ CONFIRMED_PRODUCT_NAMES = {
 }
 
 
+def reject_xml_doctype(stream):
+    """Reject DTDs in UTF-8/16/32 XML before any XML parser handles the data."""
+    tail = b''
+    while True:
+        chunk = stream.read(65536)
+        if not chunk:
+            return
+        normalized = (tail + chunk.replace(b'\x00', b'')).upper()
+        if b'<!DOCTYPE' in normalized:
+            raise ValueError('Файл содержит неподдерживаемое объявление XML.')
+        tail = normalized[-8:]
+
+
 def parse_stock_workbook(raw, locations=None, require_all=False, aliases=None, unknown=None, excluded=None):
     """Return product names and regional excess, or reject an unsuitable report."""
     def read_xml(archive, name):
         if archive.getinfo(name).file_size > 24 * 1024 * 1024:
             raise ValueError("Лист Excel слишком большой")
         raw_xml = archive.read(name)
-        if b"<!DOCTYPE" in raw_xml.upper():
-            raise ValueError("Неподдерживаемый формат XML")
+        reject_xml_doctype(io.BytesIO(raw_xml))
         return ET.fromstring(raw_xml)
 
     def string(node):

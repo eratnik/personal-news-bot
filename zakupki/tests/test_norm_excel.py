@@ -7,8 +7,11 @@ import urllib.request
 import urllib.parse
 import urllib.error
 import re
+import warnings
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
+from zipfile import ZIP_DEFLATED, ZipFile
 from openpyxl import load_workbook
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -35,6 +38,29 @@ class NormExcelTests(unittest.TestCase):
     def tearDown(self):
         monitor.DATA = self.old
         self.tmp.cleanup()
+
+    def test_import_rejects_doctype_before_workbook_parser_for_utf16_and_chunk_boundary(self):
+        for filename, content in (('xl/worksheets/sheet1.xml', '<?xml version="1.0"?><!DOCTYPE sample><sample/>'.encode('utf-16')),
+                                  ('xl/worksheets/other.part', b' ' * 65532 + b'<!DOCTYPE sample><sample/>')):
+            output = io.BytesIO()
+            with ZipFile(output, 'w', ZIP_DEFLATED) as archive:
+                archive.writestr(filename, content)
+            with patch.object(norm_excel, 'load_workbook') as loader:
+                with self.assertRaisesRegex(ValueError, 'неподдерживаемое объявление XML'):
+                    norm_excel.parse(output.getvalue(), lambda _: self.baseline)
+                loader.assert_not_called()
+
+    def test_import_rejects_duplicate_zip_members_before_workbook_parser(self):
+        output = io.BytesIO()
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', UserWarning)
+            with ZipFile(output, 'w', ZIP_DEFLATED) as archive:
+                archive.writestr('xl/workbook.xml', b'<workbook/>')
+                archive.writestr('xl/workbook.xml', b'<workbook/>')
+        with patch.object(norm_excel, 'load_workbook') as loader:
+            with self.assertRaisesRegex(ValueError, 'повторяющиеся части'):
+                norm_excel.parse(output.getvalue(), lambda _: self.baseline)
+            loader.assert_not_called()
 
     def edit(self, changes):
         wb = load_workbook(io.BytesIO(norm_excel.workbook(self.baseline, self.template)))

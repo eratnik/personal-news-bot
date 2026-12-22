@@ -202,6 +202,31 @@ class AuditSecurityTests(unittest.TestCase):
         with monitor.database() as db:
             self.assertEqual(db.execute('SELECT target FROM alert_delivery_attempts').fetchone()[0], 456)
 
+    def test_mail_review_setting_is_opt_in_and_conflict_checked(self):
+        self.assertFalse(monitor.stock_mail_review_only())
+        revision = monitor.rows_revision([{'review':0}], ('review',))
+        data = {'token':monitor.TOKEN, 'action':'stock_mail_review_save', 'revision':revision, 'review':'1'}
+        with ThreadingHTTPServer(('127.0.0.1', 0), monitor.Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                url = f'http://127.0.0.1:{server.server_port}/'
+                with urllib.request.urlopen(url, data=urllib.parse.urlencode(data).encode(), timeout=5) as response:
+                    self.assertEqual(response.status, 200)
+                self.assertTrue(monitor.stock_mail_review_only())
+                with self.assertRaises(urllib.error.HTTPError) as error:
+                    urllib.request.urlopen(url, data=urllib.parse.urlencode(data).encode(), timeout=5)
+                self.assertIn('изменился в другом окне', error.exception.read().decode())
+            finally:
+                server.shutdown()
+                thread.join()
+        with monitor.database() as db:
+            self.assertEqual(db.execute("SELECT value FROM settings WHERE key='stock_mail_review_only'").fetchone()[0], '1')
+            saved = dict(db.execute('SELECT key,value FROM settings'))
+        monitor.OPTIONS.clear()
+        monitor.OPTIONS.update(saved)
+        self.assertTrue(monitor.stock_mail_review_only())
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1040,6 +1040,11 @@ def enabled_value(value):
     return value is not False and str(value).strip().lower() not in {'0', 'false', 'off', 'no'}
 
 
+def stock_mail_review_only(value=None):
+    value = OPTIONS.get('stock_mail_review_only', '0') if value is None else value
+    return str(value).strip().lower() in {'1', 'true', 'on', 'yes'}
+
+
 def reserve_alerts(kind, destination, items):
     """Reserve every item before a network request; unresolved attempts are never resent automatically."""
     now = int(time.time())
@@ -1879,6 +1884,7 @@ def poll_stock_mail():
     password = OPTIONS.get("stock_imap_password", "")
     sender = OPTIONS.get("stock_mail_sender", "").strip().casefold()
     subjects = [part.strip().casefold() for part in (OPTIONS.get("stock_mail_subject") or "").split(";") if part.strip()]
+    review_only = stock_mail_review_only()
     if not all((host, username, password, sender)):
         MAIL_CHECK.update(checked=int(time.time()), status="Не заполнены все параметры почты и правила отбора.", messages=[])
         return
@@ -1933,14 +1939,15 @@ def poll_stock_mail():
                       "Не совпадает тема" if not matched else
                       "Дата письма в будущем" if received > int(time.time()) else
                       "Уже загружено" if prior and prior['imported'] else
-                      "Получено не позже загруженного отчёта" if received <= latest else "Подходит по правилам")
+                      "Получено не позже загруженного отчёта" if received <= latest else
+                      "Ожидает ручной проверки" if review_only else "Подходит по правилам")
             entry = {"received": received, "sender": address[:200], "subject": title[:300],
                      "status": reason, "file": prior['filename'] if prior else "",
                      "scope": scope, "validity": event_validity, "uid": uid_text}
             observed.append(entry)
             if len(messages) < 20:
                 messages.append(entry)
-            if not matched or (prior and prior['imported']) or received <= latest or received > int(time.time()):
+            if not matched or (prior and prior['imported']) or received <= latest or received > int(time.time()) or review_only:
                 continue
             candidates.append((uid, record, received, entry))
         imported = None
@@ -1982,6 +1989,8 @@ def poll_stock_mail():
                 record_mail_event(db, entry)
             db.execute('DELETE FROM stock_mail_events WHERE updated<?', (int(time.time()) - 90 * 86400,))
         summary = "Подключение успешно. Проверены последние 100 писем."
+        if review_only:
+            summary += ' Включена ручная проверка: остатки из писем не загружаются автоматически.'
         if imported:
             summary += " " + imported["status"] + "."
         MAIL_CHECK.update(checked=int(time.time()), status=summary, messages=messages)
@@ -3067,6 +3076,18 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
             f'<td>{esc(row["filename"] or "—")}</td><td>{esc(row["status"])}</td></tr>'
             for row in saved_mail)
         check_button = render_form("check_stock_mail", '<button class="quiet">Проверить почту сейчас</button>')
+        review_form = ''
+        if not editor:
+            review_on = stock_mail_review_only()
+            revision = rows_revision([{'review': int(review_on)}], ('review',))
+            review_form = render_form('stock_mail_review_save',
+                f'<input type="hidden" name="revision" value="{esc(revision)}">'
+                f'<label><input type="checkbox" name="review" value="1"{" checked" if review_on else ""}> '
+                'Требовать ручной проверки писем с остатками</label> '
+                '<button>Сохранить режим</button>')
+            review_form += ('<p class="sub">В этом режиме проверьте письмо в почте и загрузите файл вручную. '
+                            'При возврате к автоимпорту ожидавшие письма могут быть загружены автоматически. '
+                            'Режим не проверяет подлинность отправителя.</p>')
         mail_options = ''.join(f'<option value="{key}"{" selected" if mail_result == key else ""}>{label}</option>' for key, label in
             (('all', 'Все письма'), ('imported', 'Загруженные'), ('rejected', 'Не распознаны / ошибка'), ('other', 'Остальные')))
         mail_filter = (f'<form method="get" class="fields"><input type="hidden" name="stocks" value="1">'
@@ -3084,7 +3105,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                       '<p class="sub">Проверка может загрузить новый подходящий отчёт. '
                       'На странице показано до 20 писем; журнал хранится 90 дней. '
                       'Адрес отправителя и тема сами по себе не подтверждают подлинность письма.</p>'
-                      f'{check_button}<div id="mail-log">{mail_filter}{mail_pagination}</div><div class="table"><table><thead><tr><th>Получено</th>'
+                      f'{check_button}{review_form}<div id="mail-log">{mail_filter}{mail_pagination}</div><div class="table"><table><thead><tr><th>Получено</th>'
                       '<th>Отправитель</th><th>Тема</th><th>Файл отчёта</th><th>Результат</th></tr></thead>'
                       f'<tbody>{mail_rows}</tbody></table></div>')
         structure_link = ('<p><a href="?manage_inventory=1">Товары и сопоставления</a>'
@@ -3401,6 +3422,24 @@ class Handler(BaseHTTPRequestHandler):
             if action == 'roles_save_all':
                 save_source_roles(data)
                 self.render({'settings': ['1']})
+                return
+            if action == 'stock_mail_review_save':
+                if not LOCK.acquire(blocking=False):
+                    raise FormError('Проверка почты или обновление уже выполняется. Попробуйте ещё раз.')
+                try:
+                    with database() as db:
+                        db.execute('BEGIN IMMEDIATE')
+                        stored = db.execute("SELECT value FROM settings WHERE key='stock_mail_review_only'").fetchone()
+                        current = stock_mail_review_only(stored['value']) if stored else stock_mail_review_only()
+                        expected = rows_revision([{'review': int(current)}], ('review',))
+                        if not hmac.compare_digest(data.get('revision', ''), expected):
+                            raise FormError('Режим обработки почты изменился в другом окне. Обновите страницу.')
+                        value = '1' if data.get('review') == '1' else '0'
+                        db.execute("REPLACE INTO settings VALUES('stock_mail_review_only',?)", (value,))
+                    OPTIONS['stock_mail_review_only'] = value
+                finally:
+                    LOCK.release()
+                self.render({'stocks': ['1']})
                 return
             if action == 'alert_resolve':
                 kind, destination, alert_item, outcome, attempt_id = (data.get(key, '') for key in ('kind', 'destination', 'item', 'outcome', 'attempt_id'))
@@ -3786,6 +3825,8 @@ class Handler(BaseHTTPRequestHandler):
                 query["stocks"] = ["1"]
                 query["stock_q"] = [data.get("stock_q", "")]
                 query["stock_page"] = [data.get("stock_page", "1")]
+            if data.get('action') == 'stock_mail_review_save':
+                query['stocks'] = ['1']
             if data.get("action") == "add":
                 query["add_error"] = ["1"]
             if data.get("q"):

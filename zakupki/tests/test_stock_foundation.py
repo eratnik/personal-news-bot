@@ -767,6 +767,30 @@ class StockFoundationTests(unittest.TestCase):
         with monitor.database() as db:
             self.assertEqual(db.execute('SELECT uid FROM stock_mail_events').fetchone()[0], '2')
 
+    def test_mail_review_mode_does_not_read_or_import_attachment(self):
+        class FakeMailbox:
+            def login(self, *args): pass
+            def select(self, *args, **kwargs): return 'OK', []
+            def response(self, name): return 'UIDVALIDITY', [b'42']
+            def uid(self, operation, uid, query=None):
+                if operation == 'search': return 'OK', [b'1']
+                if 'HEADER.FIELDS' in query:
+                    return 'OK', [(b'RFC822.SIZE 500', b'From: sender@example.test\r\nSubject: report\r\n\r\n')]
+                raise AssertionError('review mode must not download the message')
+            def logout(self): pass
+        options = {'stock_imap_host':'example.test', 'stock_imap_user':'user', 'stock_imap_password':'test',
+                   'stock_mail_sender':'sender@example.test', 'stock_mail_review_only':'1'}
+        with patch.dict(monitor.OPTIONS, options, clear=True), \
+             patch.object(monitor.imaplib, 'IMAP4_SSL', return_value=FakeMailbox()), \
+             patch.object(monitor.imaplib, 'Internaldate2tuple', return_value=time.localtime(time.time()-20)), \
+             patch.object(monitor, 'import_stock') as importer:
+            monitor.poll_stock_mail()
+            importer.assert_not_called()
+            self.assertIn('ручная проверка', monitor.MAIL_CHECK['status'])
+        with monitor.database() as db:
+            self.assertEqual(db.execute('SELECT status FROM stock_mail_events').fetchone()[0], 'Ожидает ручной проверки')
+            self.assertEqual(monitor.state(db, 'stock_checked'), 0)
+
     def test_large_zeroing_is_visible_without_rejecting_full_report(self):
         rows = []
         for location in LOCATIONS:

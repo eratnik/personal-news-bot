@@ -183,6 +183,36 @@ class AuditSecurityTests(unittest.TestCase):
                 monitor.send_due()
                 send.assert_called_once()
 
+    def test_goal_changes_and_recovery_notify_each_distinct_topic_once(self):
+        now = int(time.time())
+        with monitor.database() as db:
+            db.execute("INSERT OR REPLACE INTO state VALUES('checked',?)", (now,))
+        row = {'item':'SKU', 'name':'Товар', 'buy':9000, 'market':None,
+               'target':10000, 'target_type':'buy', 'buy_supplier':'Поставщик',
+               'stock_article':'ART', 'stock_deviation':-1, 'note':'Комментарий'}
+        options = {'goal_telegram_token':'test', 'goal_telegram_chat':'-1',
+                   'goal_telegram_topic_id':2, 'goal_app_url':'https://example.test/',
+                   'goal_telegram_destinations':[{'chat':'-1','topic_id':2},
+                                                 {'chat':'-1','topic_id':3}]}
+        with patch.dict(monitor.OPTIONS, options, clear=True), \
+             patch.object(monitor, 'results', return_value=[row]), \
+             patch.object(monitor, 'decision', return_value=('Цель достигнута', 1)) as decision, \
+             patch.object(monitor, 'send_telegram') as send:
+            monitor.send_goal_alerts()
+            self.assertEqual([call.args[3] for call in send.call_args_list], [2, 3])
+            self.assertTrue(all('Комментарий' in call.args[2] for call in send.call_args_list))
+            monitor.send_goal_alerts()
+            self.assertEqual(send.call_count, 2)
+            row['target'] = 11000
+            monitor.send_goal_alerts()
+            self.assertEqual(send.call_count, 4)
+            decision.return_value = ('', 0)
+            monitor.send_goal_alerts()
+            self.assertEqual(send.call_count, 4)
+            decision.return_value = ('Цель достигнута', 1)
+            monitor.send_goal_alerts()
+            self.assertEqual(send.call_count, 6)
+
     def test_future_feed_timestamp_does_not_clear_alert_or_advance_digest(self):
         now = int(time.time())
         old_digest = now - 4 * 86400

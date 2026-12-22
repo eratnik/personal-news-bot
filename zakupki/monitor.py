@@ -81,12 +81,17 @@ COMMENT_SCRIPT = r'''(() => {
       if (link) link.focus({preventScroll: true});
     }
   }
-  window.addEventListener('hashchange', syncDialog);
-  window.addEventListener('load', () => {
+  function restoreAfterNavigation() {
+    const expectedHash = location.hash;
     window.requestAnimationFrame(() => {
-      if (document.activeElement === document.body || document.activeElement === document.documentElement) syncDialog();
+      if (location.hash === expectedHash && (document.activeElement === document.body || document.activeElement === document.documentElement)) syncDialog();
     });
+  }
+  window.addEventListener('hashchange', () => {
+    syncDialog();
+    restoreAfterNavigation();
   });
+  window.addEventListener('load', restoreAfterNavigation);
   document.addEventListener('keydown', (event) => {
     if (!openDialog) return;
     if (event.key === 'Escape') {

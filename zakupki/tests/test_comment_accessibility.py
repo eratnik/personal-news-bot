@@ -82,6 +82,12 @@ events.keydown({key:'Escape', preventDefault:() => {}});
 assert(cancelled);
 location.hash = '#row-1'; events.hashchange();
 assert.equal(document.activeElement, controls.product);
+document.activeElement = document.body; frame();
+assert.equal(document.activeElement, controls.product);
+events.hashchange(); document.activeElement = controls.save; frame();
+assert.equal(document.activeElement, controls.save);
+events.hashchange(); location.hash = '#unrelated'; document.activeElement = document.body; frame();
+assert.equal(document.activeElement, document.body);
 '''.replace('SOURCE', json.dumps(monitor.COMMENT_SCRIPT))
         result = subprocess.run(['node', '-'], input=harness, text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)

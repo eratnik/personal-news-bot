@@ -544,13 +544,25 @@ def match_model(name, market):
     return matches[0] if len(matches) == 1 else None
 
 
+def timestamp_fresh(checked, now, max_age):
+    return bool(checked and 0 <= now - checked <= max_age)
+
+
+def poll_due(checked_times, now, interval):
+    return bool(checked_times) and any(not value or value > now or now - value >= interval for value in checked_times)
+
+
+def elapsed_or_clock_reset(now, previous, interval):
+    return not previous or now < previous or now - previous >= interval
+
+
 def results(db):
     now = time.time()
     threshold = 2 * int(OPTIONS.get("poll_hours", 6)) * 3600
     market_checked = state(db, 'market_checked')
-    fresh = bool(OPTIONS.get("competitor_url") and market_checked and 0 <= now - market_checked <= threshold)
+    fresh = bool(OPTIONS.get("competitor_url")) and timestamp_fresh(market_checked, now, threshold)
     price_checked = state(db, 'checked')
-    price_fresh = bool(price_checked and 0 <= now - price_checked <= threshold)
+    price_fresh = timestamp_fresh(price_checked, now, threshold)
     rows = db.execute("""
         WITH recent AS (SELECT max(id) AS id FROM snapshots),
         suppliers AS (
@@ -736,7 +748,7 @@ def enrich_stock_prices(db, snapshot, watched=None, now=None):
     now = time.time() if now is None else now
     latest = db.execute('SELECT id,captured FROM snapshots ORDER BY id DESC LIMIT 1').fetchone()
     checked = state(db, 'checked')
-    fresh = bool(latest and checked and 0 <= now - checked <= 2 * int(OPTIONS.get('poll_hours', 6)) * 3600)
+    fresh = bool(latest) and timestamp_fresh(checked, now, 2 * int(OPTIONS.get('poll_hours', 6)) * 3600)
     offers = {}
     if fresh:
         for row in db.execute('''SELECT o.item,o.cost,o.stock,s.name FROM offers o JOIN sources s ON s.id=o.source
@@ -1118,7 +1130,7 @@ def send_goal_alerts():
     if app.scheme != "https" or not app.hostname or app.username or app.password or app.query or app.fragment:
         raise ValueError("Invalid goal application URL")
     with database() as db:
-        if time.time() - state(db, "checked") > 2 * int(OPTIONS.get("poll_hours", 6)) * 3600:
+        if not timestamp_fresh(state(db, "checked"), time.time(), 2 * int(OPTIONS.get("poll_hours", 6)) * 3600):
             return
         rows = results(db)
         sent = {(row["chat"], row["item"]): (row["target_type"], row["target"]) for row in db.execute(
@@ -1249,13 +1261,16 @@ def send_due():
     now = int(time.time())
     with database() as db:
         last = state(db, "digest")
+        if last > now:
+            db.execute("REPLACE INTO state VALUES('digest',?)", (now,))
+            return
         if last and now - last < int(OPTIONS.get("digest_days", 3)) * 86400:
             return
         if not last:
             db.execute("REPLACE INTO state VALUES('digest',?)", (now,))
             return
         checked = state(db, "checked")
-        if now - checked > 2 * int(OPTIONS.get("poll_hours", 6)) * 3600:
+        if not timestamp_fresh(checked, now, 2 * int(OPTIONS.get("poll_hours", 6)) * 3600):
             return
         candidates = [row for row in results(db) if decision(row)[1]]
     if candidates:
@@ -1409,7 +1424,7 @@ def worker():
                                 ("catalog_url", "catalog_checked"))
                                if OPTIONS.get(option)]
                 now = time.time()
-                if now - last_maintenance_attempt >= 6 * 3600:
+                if elapsed_or_clock_reset(now, last_maintenance_attempt, 6 * 3600):
                     last_maintenance_attempt = now
                     try:
                         maintain_database(now)
@@ -1420,25 +1435,25 @@ def worker():
                                 db.execute("REPLACE INTO state VALUES('maintenance_error',1)")
                         except sqlite3.Error:
                             pass
-                if (checked and now - last_attempt >= 300
-                        and now - min(checked) >= int(OPTIONS.get("poll_hours", 6)) * 3600):
+                if (elapsed_or_clock_reset(now, last_attempt, 300)
+                        and poll_due(checked, now, int(OPTIONS.get("poll_hours", 6)) * 3600)):
                     last_attempt = now
                     LAST_ERROR = sync()
-                if now - last_stock_mail_attempt >= 300:
+                if elapsed_or_clock_reset(now, last_stock_mail_attempt, 300):
                     last_stock_mail_attempt = now
                     try:
                         poll_stock_mail()
                     except Exception as exc:
                         detail = str(exc) if isinstance(exc, FormError) else type(exc).__name__
                         print(f"Остатки 1С · ошибка почты: {detail}", flush=True)
-                if time.time() - last_alert_failure >= 300:
+                if elapsed_or_clock_reset(time.time(), last_alert_failure, 300):
                     try:
                         send_goal_alerts()
                     except Exception as exc:
                         detail = str(exc) if isinstance(exc, TelegramDeliveryError) else type(exc).__name__
                         print(f"Telegram alerts: {detail}", flush=True)
                         last_alert_failure = time.time()
-                if time.time() - last_stock_alert_failure >= 300:
+                if elapsed_or_clock_reset(time.time(), last_stock_alert_failure, 300):
                     try:
                         send_stock_alerts()
                     except Exception as exc:

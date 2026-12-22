@@ -119,6 +119,44 @@ class AuditSecurityTests(unittest.TestCase):
                 monitor.send_due()
                 send.assert_called_once()
 
+    def test_future_feed_timestamp_does_not_clear_alert_or_advance_digest(self):
+        now = int(time.time())
+        old_digest = now - 4 * 86400
+        with monitor.database() as db:
+            db.execute("INSERT OR REPLACE INTO state VALUES('digest',?)", (old_digest,))
+            db.execute("INSERT OR REPLACE INTO state VALUES('checked',?)", (now + 3600,))
+            db.execute("INSERT INTO stock_goal_alerts VALUES('-1','SKU','buy',100)")
+        row = {'item':'SKU', 'name':'Товар', 'buy':100, 'market':None, 'target':100,
+               'target_type':'buy', 'buy_supplier':'supplier', 'stock_article':'ART',
+               'stock_deviation':-1, 'note':''}
+        opts = {'telegram_token':'test', 'telegram_chat':'-1', 'goal_telegram_token':'test',
+                'goal_telegram_chat':'-1', 'goal_app_url':'https://example.test/'}
+        with patch.dict(monitor.OPTIONS, opts, clear=True), \
+             patch.object(monitor, 'results', return_value=[row]), \
+             patch.object(monitor, 'decision', return_value=('Цель', 0)), \
+             patch.object(monitor, 'deliver') as deliver, \
+             patch.object(monitor, 'send_telegram') as send:
+            monitor.send_goal_alerts()
+            monitor.send_due()
+            deliver.assert_not_called()
+            send.assert_not_called()
+            with monitor.database() as db:
+                self.assertEqual(monitor.state(db, 'digest'), old_digest)
+                self.assertEqual(db.execute('SELECT count(*) FROM stock_goal_alerts').fetchone()[0], 1)
+                db.execute("UPDATE state SET value=? WHERE key='checked'", (now,))
+            with patch.object(monitor, 'decision', return_value=('Цель', 1)):
+                monitor.send_goal_alerts()
+            send.assert_not_called()
+
+    def test_clock_rollback_triggers_a_fresh_source_check_without_future_freeze(self):
+        self.assertTrue(monitor.poll_due([1001, 999], 1000, 60))
+        self.assertTrue(monitor.poll_due([0], 1000, 60))
+        self.assertFalse(monitor.poll_due([999], 1000, 60))
+        self.assertFalse(monitor.poll_due([], 1000, 60))
+        self.assertTrue(monitor.elapsed_or_clock_reset(1000, 1001, 300))
+        self.assertFalse(monitor.timestamp_fresh(1001, 1000, 60))
+        self.assertTrue(monitor.timestamp_fresh(1000, 1000, 60))
+
     def test_notification_settings_are_independent_and_conflict_checked(self):
         revision = monitor.rows_revision([{'goal':1, 'stock':1}], ('goal', 'stock'))
         fields = {'token':monitor.TOKEN, 'action':'notification_types_save', 'revision':revision, 'goal':'1'}

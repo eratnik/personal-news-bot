@@ -494,6 +494,49 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(self.client.post('/api/import/plans?apply=true',headers=self.admin).status_code,422)
             self.assertEqual(self.client.post('/api/import/plans?apply=true&plan_day=2026-01-17',headers=self.admin).status_code,422)
 
+    def test_zero_plan_matches_absent_plan_in_dashboard_and_orders_export(self):
+        package=self.package_and_product()
+        with patch.object(app,'local_now',return_value=datetime(2026,12,21)):
+            self.client.post('/api/stocktakes',headers=self.worker,json={'day':'2026-11-27','items':[{'packaging_id':package,'quantity':0}]})
+            order=self.client.post('/api/orders',headers=self.admin,json={'packaging_id':package,'quantity':100,'day':'2026-11-27'}).json()['id']
+            with app.database() as db:
+                db.execute("UPDATE packaging SET monthly_consumption='6000' WHERE id=?",(package,))
+            absent=self.client.get('/api/dashboard',headers=self.admin).json()[0]
+            with app.database() as db:
+                db.execute('INSERT INTO mp_plans(imported_at,packaging_id,ozon,wb,plan_day) VALUES(?,?,?,?,?)',('2026-12-01',package,'0','0','2026-12-01'))
+            zero=self.client.get('/api/dashboard',headers=self.admin).json()[0]
+            for key in ('forecast','forecast_current','forecast_date','stock_deadline','critical','coverage'):
+                self.assertEqual(zero[key],absent[key],key)
+            self.assertEqual(float(zero['forecast']),-4800)
+            self.assertEqual(zero['forecast_date'],'2026-12-21')
+            self.assertEqual(zero['stock_deadline'],'Уже не хватает')
+            self.assertTrue(zero['critical'])
+            export=self.client.post('/api/export/orders-selected.xlsx',headers=self.admin,json={'order_ids':[order],'fields':['forecast','deadline']})
+            self.assertEqual(list(load_workbook(BytesIO(export.content)).active.values)[1],(-4800,'Уже не хватает'))
+            with app.database() as db:
+                db.execute("UPDATE mp_plans SET wb='1' WHERE packaging_id=?",(package,))
+            positive=self.client.get('/api/dashboard',headers=self.admin).json()[0]
+            self.assertEqual(positive['forecast_date'],'2027-01-15')
+            self.assertEqual(float(positive['forecast']),-9800)
+
+    def test_all_xlsx_exports_keep_user_text_as_text(self):
+        day=date.today().isoformat()
+        package=self.client.post('/api/packaging',headers=self.admin,json={'name':'=1+1'}).json()['id']
+        order=self.client.post('/api/orders',headers=self.admin,json={'packaging_id':package,'quantity':10,'day':day,'note':'=2+2'}).json()['id']
+        self.client.post('/api/deliveries',headers=self.worker,json={'day':day,'items':[{'order_id':order,'quantity':1,'price':'1.25'}]})
+        self.client.post('/api/payments',headers=self.admin,json={'day':day,'amount':'1.50','note':'=3+3'})
+        for kind,cell_ref,value,numeric_ref in [('orders','A2','=1+1','B2'),('deliveries','B2','=1+1','C2'),('payments','C2','=3+3','B2')]:
+            with self.subTest(kind=kind):
+                response=self.client.get(f'/api/export/{kind}.xlsx',headers=self.admin)
+                sheet=load_workbook(BytesIO(response.content)).active
+                self.assertEqual(sheet[cell_ref].value,value)
+                self.assertEqual(sheet[cell_ref].data_type,'s')
+                self.assertEqual(sheet[numeric_ref].data_type,'n')
+        selected=self.client.post('/api/export/orders-selected.xlsx',headers=self.admin,json={'order_ids':[order],'fields':['packaging','quantity','note']})
+        sheet=load_workbook(BytesIO(selected.content)).active
+        self.assertEqual((sheet['A2'].value,sheet['A2'].data_type),('=1+1','s'))
+        self.assertEqual((sheet['C2'].value,sheet['C2'].data_type),('=2+2','s'))
+
     def test_invoice_price_applies_by_date_and_rejects_stale_preview(self):
         package=self.package_and_product()
         invoice={'packaging_id':package,'day':date.today().isoformat(),'price':'2.50','expected_price':'0'}

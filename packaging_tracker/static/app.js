@@ -319,7 +319,7 @@ function reportsImportForm(){
   document.querySelectorAll('.report-import').forEach(form=>form.onsubmit=async e=>{e.preventDefault();await importPreview(form.dataset.kind,form.elements.file.files[0],form.elements.months?.value||12);});
 }
 function downloadIssues(issues){
-  const quote=value=>{let text=String(value??'');if(/^[=+\-@\t\r]/.test(text))text="'"+text;return '"'+text.replace(/"/g,'""')+'"';};
+  const quote=value=>{let text=String(value??'');if(/^[\t\r\n]|^\s*[=+\-@]/.test(text))text="'"+text;return '"'+text.replace(/"/g,'""')+'"';};
   const rows=[['Лист','Строка','Столбец','Ячейка','Значение','Артикул','Наименование','Упаковка из таблицы','Упаковка в справочнике','План Озон','План ВБ','Причина'],...issues.map(x=>[x.sheet,x.row,x.column,x.cell,x.value,x.sku,x.name,x.packaging,x.packaging_current,x.ozon,x.wb,x.message||x.reason])];
   const blob=new Blob(['\ufeff'+rows.map(row=>row.map(quote).join(';')).join('\r\n')],{type:'text/csv;charset=utf-8'});
   const url=URL.createObjectURL(blob),link=document.createElement('a');link.href=url;link.download='import-report.csv';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);

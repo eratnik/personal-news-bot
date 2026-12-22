@@ -6,6 +6,17 @@ from domain import Movement, allocated_delivery_totals, consumption, debt, deliv
 
 
 class DomainTests(unittest.TestCase):
+    def test_zero_plan_matches_absent_plan_and_is_calculated_today(self):
+        measured=date(2026,11,27); today=date(2026,12,21); plan_day=date(2026,12,1)
+        zero=plan_forecast(D(0),measured,[],D(6000),today,plan_day,D(0))
+        missing=plan_forecast(D(0),measured,[],D(6000),today,None,D(0))
+        self.assertEqual(zero,missing)
+        self.assertEqual(zero['forecast'],D(-4800))
+        self.assertEqual(zero['target'],today)
+        positive=plan_forecast(D(0),measured,[],D(6000),today,plan_day,D(1))
+        self.assertEqual(positive['target'],date(2027,1,15))
+        self.assertEqual(positive['forecast'],D(-9800))
+
     def test_plan_forecast_uses_larger_rate_once_over_45_days(self):
         start=date(2026,1,1); today=date(2026,1,16)
         result=plan_forecast(D(1000),start,[],D(600),today,start,D(1350))

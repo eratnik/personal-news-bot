@@ -2,6 +2,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from datetime import date, datetime
 from io import BytesIO
@@ -534,6 +535,45 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(orders[first]['remaining'],'0')
         self.assertEqual(orders[second]['remaining'],'1000')
         self.assertEqual(self.client.get('/api/finance',headers=self.admin).json()['deliveries'][0]['items'][0]['order_day'],'2026-01-01')
+
+    def test_delivery_retry_reuses_receipt_without_duplicate_effects(self):
+        package=self.package_and_product();day=date.today().isoformat()
+        order=self.client.post('/api/orders',headers=self.admin,json={'packaging_id':package,'quantity':100,'day':day}).json()['id']
+        payload={'day':day,'request_id':'test-delivery-request-001','items':[{'order_id':order,'expected_remaining':100,'quantity':30,'price':'1.00'}]}
+        first=self.client.post('/api/deliveries',headers=self.worker,json=payload)
+        self.assertEqual(first.status_code,201)
+        app.initialize() # Request identity survives an application restart.
+        retry=self.client.post('/api/deliveries',headers=self.worker,json=payload)
+        self.assertEqual((retry.status_code,retry.json()),(201,first.json()))
+        finance=self.client.get('/api/finance',headers=self.admin).json()
+        self.assertEqual(len(finance['deliveries']),1)
+        self.assertEqual(finance['debt'],'36.00')
+        self.assertEqual(self.client.get('/api/orders',headers=self.admin).json()[0]['remaining'],'70')
+        changed={**payload,'items':[{**payload['items'][0],'quantity':31}]}
+        self.assertEqual(self.client.post('/api/deliveries',headers=self.worker,json=changed).status_code,409)
+        self.assertEqual(self.client.patch(f"/api/deliveries/{first.json()['id']}/total",headers=self.worker,json={'total_override':'35.99'}).status_code,200)
+        self.assertEqual(self.client.post('/api/deliveries',headers=self.worker,json=payload).status_code,409)
+        self.assertEqual(len(self.client.get('/api/finance',headers=self.admin).json()['deliveries']),1)
+
+    def test_simultaneous_delivery_retries_are_atomic(self):
+        package=self.package_and_product();day=date.today().isoformat()
+        order=self.client.post('/api/orders',headers=self.admin,json={'packaging_id':package,'quantity':100,'day':day}).json()['id']
+        with app.database() as db: user={'id':db.execute("SELECT id FROM users WHERE login='worker'").fetchone()['id']}
+        data=app.DeliveryInput(day=day,request_id='test-parallel-request-001',items=[{'order_id':order,'expected_remaining':100,'quantity':30,'price':'1.00'}])
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results=list(pool.map(lambda _:app.create_delivery(data,user=user),range(2)))
+        self.assertEqual(results[0],results[1])
+        self.assertEqual(len(self.client.get('/api/finance',headers=self.admin).json()['deliveries']),1)
+        self.assertEqual(self.client.get('/api/orders',headers=self.admin).json()[0]['remaining'],'70')
+        self.assertEqual(self.client.delete(f"/api/deliveries/{results[0]['id']}",headers=self.admin).status_code,200)
+        with self.assertRaises(app.HTTPException) as deleted:
+            app.create_delivery(data,user=user)
+        self.assertEqual(deleted.exception.status_code,409)
+        new=app.create_delivery(data.model_copy(update={'request_id':'test-new-request-002'}),user=user)
+        self.assertEqual(len(self.client.get('/api/finance',headers=self.admin).json()['deliveries']),1)
+        with self.assertRaises(app.HTTPException) as reused_id:
+            app.create_delivery(data,user=user)
+        self.assertEqual(reused_id.exception.status_code,409)
 
     def test_dashboard_orders_match_order_list_for_similar_packages_and_statuses(self):
         first=self.client.post('/api/packaging',headers=self.admin,json={'name':'Ящик 730*630*30'}).json()['id']

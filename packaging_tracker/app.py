@@ -40,7 +40,7 @@ dummy_password_hash = passwords.hash(secrets.token_urlsafe(24))
 login_lock = threading.Lock()
 login_failures = {}
 bearer = HTTPBearer()
-app = FastAPI(title="Учёт упаковки", version="0.1.38",openapi_url=None)
+app = FastAPI(title="Учёт упаковки", version="0.1.39",openapi_url=None)
 app.mount('/static',StaticFiles(directory=Path(__file__).parent / 'static'),name='static')
 app.mount('/swagger-ui',StaticFiles(directory=swagger_ui_path),name='swagger-ui')
 
@@ -1276,39 +1276,98 @@ def test_telegram_notification(user=Depends(admin)):
     return {'ok':True}
 
 
-def backup_database():
-    target_dir = DATA / 'backups'
-    target_dir.mkdir(exist_ok=True)
-    target = target_dir / ('packaging-' + local_now().date().isoformat() + '.sqlite3')
-    if target.exists():
-        return
-    temporary = target.with_suffix('.tmp')
+def read_backup_status():
     try:
-        with closing(sqlite3.connect(DB)) as source, closing(sqlite3.connect(temporary)) as destination:
-            source.backup(destination)
-        temporary.replace(target)
-        for old in sorted(target_dir.glob('packaging-*.sqlite3'),reverse=True)[7:]:
-            old.unlink()
+        value=json.loads((DATA / 'backup-status.json').read_text(encoding='utf-8'))
+        if not isinstance(value,dict):
+            return {}
+        day=value.get('backup_day','')
+        value['available']=bool(isinstance(day,str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}',day) and (DATA/'backups'/f'packaging-{day}.sqlite3').is_file())
+        return value
+    except (OSError,ValueError):
+        return {}
+
+
+def write_backup_status(success, target=None):
+    status=read_backup_status()
+    now=datetime.now(timezone.utc).isoformat()
+    if success:
+        status.update({'last_verified_at':now,'backup_day':target.stem.removeprefix('packaging-'),
+                       'size_bytes':target.stat().st_size,'last_error_at':None})
+    else:
+        status['last_error_at']=now
+    temporary=DATA / ('backup-status-'+secrets.token_hex(8)+'.tmp')
+    try:
+        with os.fdopen(os.open(temporary,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600),'w',encoding='utf-8') as output:
+            json.dump(status,output,ensure_ascii=False)
+        temporary.replace(DATA / 'backup-status.json')
+    except OSError:
+        log.exception('Не удалось сохранить состояние резервной копии')
     finally:
-        temporary.unlink(missing_ok=True)
+        try: temporary.unlink(missing_ok=True)
+        except OSError: pass
+
+
+def verify_backup(db):
+    rows=[row[0] for row in db.execute('PRAGMA integrity_check')]
+    if rows != ['ok']:
+        raise sqlite3.DatabaseError('Проверка целостности резервной копии не пройдена')
+    tables={row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not {'users','packaging','products','orders','deliveries','delivery_items','stocktakes','stocktake_items','payments','settings','mp_plans'}.issubset(tables):
+        raise sqlite3.DatabaseError('В резервной копии отсутствуют таблицы приложения')
+
+
+def backup_database():
+    target_dir=DATA / 'backups'
+    target=target_dir / ('packaging-'+local_now().date().isoformat()+'.sqlite3')
+    temporary=target.with_suffix('.tmp')
+    try:
+        target_dir.mkdir(exist_ok=True)
+        if target.exists():
+            return
+        source_uri=DB.resolve().as_uri()+'?mode=ro'
+        with closing(sqlite3.connect(source_uri,uri=True)) as source, closing(sqlite3.connect(temporary)) as destination:
+            source.backup(destination)
+            verify_backup(destination)
+        temporary.replace(target)
+        write_backup_status(True,target)
+        for old in sorted(target_dir.glob('packaging-*.sqlite3'),reverse=True)[7:]:
+            try: old.unlink()
+            except OSError: log.exception('Не удалось удалить старую резервную копию')
+    except Exception:
+        write_backup_status(False)
+        raise
+    finally:
+        try: temporary.unlink(missing_ok=True)
+        except OSError: log.exception('Не удалось удалить временный файл копии')
 
 
 def scheduler_loop():
     try:
         backup_database()
+    except Exception:
+        log.exception('Ошибка создания резервной копии при запуске')
+    try:
         check_notifications()
     except Exception:
-        log.exception('Ошибка запуска фоновых задач')
+        log.exception('Ошибка проверки уведомлений при запуске')
     while not stop_scheduler.wait(60):
         try:
             now = local_now()
+        except Exception:
+            log.exception('Ошибка определения времени фоновых задач')
+            continue
+        try:
             if now.hour == 2:
                 backup_database()
+        except Exception:
+            log.exception('Ошибка создания резервной копии')
+        try:
             with database() as db:
                 row = db.execute("SELECT value FROM settings WHERE key='telegram_time'").fetchone()
             check_notifications(daily=now.strftime('%H:%M') >= (row['value'] if row else '09:00'))
         except Exception:
-            log.exception('Ошибка фоновой проверки уведомлений или резервной копии')
+            log.exception('Ошибка фоновой проверки уведомлений')
 
 
 @app.on_event('startup')
@@ -1782,7 +1841,8 @@ def read_settings(user=Depends(admin)):
         values = {row['key']:row['value'] for row in db.execute('SELECT key,value FROM settings')}
     return {'opening_debt':values.get('opening_debt','0'), 'telegram_configured':bool(values.get('telegram_token')),
             'telegram_chat':values.get('telegram_chat',''), 'telegram_topic_id':values.get('telegram_topic_id',''), 'telegram_time':values.get('telegram_time','09:00'),
-            'google_url':values.get('google_url',''), 'delivery_tolerance':values.get('delivery_tolerance','5')}
+            'google_url':values.get('google_url',''), 'delivery_tolerance':values.get('delivery_tolerance','5'),
+            'backup_status':read_backup_status()}
 
 
 @app.put('/api/settings')

@@ -1,7 +1,8 @@
 import os
+import shutil
 import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import date, datetime
 from io import BytesIO
 from pathlib import Path
@@ -90,6 +91,61 @@ class IntegrationTests(unittest.TestCase):
         self.assertTrue(changed)
         self.assertEqual(result[0]['stock']['quantity'],'100')
         self.assertEqual(app.dashboard(user=None)[0]['stock']['quantity'],'200')
+
+    def test_backup_verification_status_and_failure_preserve_previous_copy(self):
+        package=self.package_and_product()
+        with patch.object(app,'local_now',return_value=datetime(2026,1,10)):
+            app.backup_database()
+        status=self.client.get('/api/settings',headers=self.admin).json()['backup_status']
+        self.assertTrue(status['available'])
+        self.assertEqual(status['backup_day'],'2026-01-10')
+        self.assertTrue(status['last_verified_at'])
+        self.assertGreater(status['size_bytes'],0)
+        self.assertEqual(self.client.get('/api/settings',headers=self.worker).status_code,403)
+        old=app.DATA/'backups'/'packaging-2026-01-10.sqlite3'
+        self.assertTrue(old.exists())
+        with patch.object(app,'local_now',return_value=datetime(2026,1,11)),patch.object(app,'verify_backup',side_effect=app.sqlite3.DatabaseError('test')):
+            with self.assertRaises(app.sqlite3.DatabaseError): app.backup_database()
+        status=self.client.get('/api/settings',headers=self.admin).json()['backup_status']
+        self.assertTrue(status['available'])
+        self.assertEqual(status['backup_day'],'2026-01-10')
+        self.assertTrue(status['last_error_at'])
+        self.assertFalse((app.DATA/'backups'/'packaging-2026-01-11.sqlite3').exists())
+        self.assertFalse((app.DATA/'backups'/'packaging-2026-01-11.tmp').exists())
+        missing=Path(self.tmp.name)/'missing-source.sqlite3'
+        with patch.object(app,'DB',missing),patch.object(app,'local_now',return_value=datetime(2026,1,12)):
+            with self.assertRaises(app.sqlite3.OperationalError): app.backup_database()
+        self.assertFalse(missing.exists())
+        self.assertFalse((app.DATA/'backups'/'packaging-2026-01-12.sqlite3').exists())
+        with closing(app.sqlite3.connect(old)) as restored:
+            self.assertEqual(restored.execute('PRAGMA integrity_check').fetchone()[0],'ok')
+            self.assertEqual(restored.execute('SELECT name FROM packaging WHERE id=?',(package,)).fetchone()[0],'Коробка')
+        old.unlink()
+        self.assertFalse(self.client.get('/api/settings',headers=self.admin).json()['backup_status']['available'])
+
+    def test_backup_failure_does_not_block_notification_checks(self):
+        with app.database() as db:
+            db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('telegram_time','09:00')")
+        with patch.object(app.stop_scheduler,'wait',side_effect=[False,True]),patch.object(app,'local_now',return_value=datetime(2026,1,1,2)),patch.object(app,'backup_database',side_effect=OSError('disk')),patch.object(app,'check_notifications') as check:
+            with self.assertLogs('packaging_tracker',level='ERROR'):
+                app.scheduler_loop()
+        self.assertEqual(check.call_count,2)
+
+    def test_backup_restores_application_data_in_separate_database(self):
+        package=self.package_and_product();day='2026-01-10'
+        with patch.object(app,'local_now',return_value=datetime(2026,1,10)):
+            self.client.post('/api/stocktakes',headers=self.worker,json={'day':day,'items':[{'packaging_id':package,'quantity':50}]})
+            self.client.post('/api/orders',headers=self.admin,json={'packaging_id':package,'quantity':30,'day':day})
+            app.backup_database()
+            self.client.post('/api/packaging',headers=self.admin,json={'name':'Добавлена после копии'})
+            restored=Path(self.tmp.name)/'restored.sqlite3'
+            shutil.copyfile(app.DATA/'backups'/'packaging-2026-01-10.sqlite3',restored)
+            with patch.object(app,'DB',restored):
+                dashboard=self.client.get('/api/dashboard',headers=self.admin).json()
+                self.assertEqual(len(dashboard),1)
+                self.assertEqual((dashboard[0]['name'],dashboard[0]['stock']['quantity']),('Коробка','50'))
+                self.assertEqual(dashboard[0]['orders'][0]['remaining'],'30')
+            self.assertEqual(len(self.client.get('/api/dashboard',headers=self.admin).json()),2)
 
     def test_role_management_is_admin_only_and_persists_permissions(self):
         self.assertEqual(self.client.get('/api/roles',headers=self.worker).status_code,403)

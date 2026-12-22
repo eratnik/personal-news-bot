@@ -570,8 +570,8 @@ def results(db):
             WHERE role IN ('supplier','unassigned')
               AND name NOT LIKE 'Парсер%' AND name NOT LIKE 'парсер%'
         ), samples AS (
-            SELECT id AS snapshot,captured AS observed FROM snapshots WHERE captured>=?
-            UNION SELECT snapshot,observed FROM price_observations WHERE observed>=?
+            SELECT id AS snapshot,captured AS observed FROM snapshots WHERE captured BETWEEN ? AND ?
+            UNION SELECT snapshot,observed FROM price_observations WHERE observed BETWEEN ? AND ?
         ), historical AS (
             SELECT h.item, h.cost, t.observed AS captured, hs.name AS supplier,
                    row_number() OVER (
@@ -608,7 +608,7 @@ def results(db):
         LEFT JOIN watch_notes n ON n.item=w.item
         LEFT JOIN watch_metadata meta ON meta.item=w.item
         GROUP BY w.item ORDER BY w.name COLLATE NOCASE
-    """, (int(now) - 90 * 86400, int(now) - 90 * 86400)).fetchall()
+    """, (int(now) - 90 * 86400, int(now), int(now) - 90 * 86400, int(now))).fetchall()
     market = [(row["title"], model_key(row["title"]), row["price"]) for row in db.execute(
         "SELECT title,price FROM market_models")]
     prices = {title: price for title, _, price in market}
@@ -812,11 +812,12 @@ def low_price_date(row):
     return datetime.fromtimestamp(row["low_captured"] + 3 * 3600, timezone.utc).strftime("%d.%m.%Y")
 
 
-def purchase_history(db, item, cutoff):
+def purchase_history(db, item, cutoff, as_of=None):
+    as_of = int(time.time()) if as_of is None else int(as_of)
     rows = db.execute("""
         WITH samples AS (
-            SELECT id AS snapshot,captured AS observed FROM snapshots WHERE captured>=?
-            UNION SELECT snapshot,observed FROM price_observations WHERE observed>=?
+            SELECT id AS snapshot,captured AS observed FROM snapshots WHERE captured BETWEEN ? AND ?
+            UNION SELECT snapshot,observed FROM price_observations WHERE observed BETWEEN ? AND ?
         )
         SELECT date(t.observed,'unixepoch','+3 hours') AS day,
                time(t.observed,'unixepoch','+3 hours') AS stamp, s.name, o.retail, o.cost, o.stock,
@@ -825,7 +826,7 @@ def purchase_history(db, item, cutoff):
         FROM offers o JOIN samples t ON t.snapshot=o.snapshot JOIN sources s ON s.id=o.source
         WHERE o.item=?
         ORDER BY t.observed DESC, t.snapshot DESC, s.name, s.id
-        """, (cutoff, cutoff, item))
+        """, (cutoff, as_of, cutoff, as_of, item))
     days = {}
     for row in rows:
         days.setdefault(row["day"], []).append(row)
@@ -907,12 +908,13 @@ def market_history_view(rows):
             'Показаны только даты успешных наблюдений.</p>' + history_periods(groups))
 
 
-def price_charts(db, history, market_title, cutoff):
+def price_charts(db, history, market_title, cutoff, as_of=None):
+    as_of = int(time.time()) if as_of is None else int(as_of)
     purchase = [day for day in reversed(history) if day["price"] is not None]
     market = db.execute("""
         WITH prices AS (
         SELECT date(m.observed,'unixepoch','+3 hours') AS day, m.price, m.shop AS source
-        FROM market_history m WHERE m.title=? AND m.observed>=?
+        FROM market_history m WHERE m.title=? AND m.observed BETWEEN ? AND ?
           AND NOT EXISTS (SELECT 1 FROM hidden_market_shops h WHERE h.shop=m.shop)
         ), ranked AS (
             SELECT *, min(price) OVER (PARTITION BY day) AS minimum FROM prices
@@ -920,7 +922,7 @@ def price_charts(db, history, market_title, cutoff):
         SELECT day, price, group_concat(source, ', ') AS sources
         FROM (SELECT DISTINCT day, price, source FROM ranked WHERE price=minimum ORDER BY day, source)
         GROUP BY day, price ORDER BY day
-        """, (market_title, cutoff)).fetchall() if market_title else []
+        """, (market_title, cutoff, as_of)).fetchall() if market_title else []
     return ('<div class="price-charts">'
             + price_chart(purchase, "Минимальная закупка за 90 дней", "Лучшая цена в наличии за день",
                           "Пока нет цен с подтверждённым остатком.")
@@ -2400,7 +2402,8 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         or "import_result" in query or "add_error" in query
     )
     model_term = query.get("model_q", [""])[0].strip()[:120]
-    cutoff = int(time.time()) - 90 * 86400
+    as_of = int(time.time())
+    cutoff = as_of - 90 * 86400
     with database() as db:
         checked = state(db, "checked")
         market_checked = state(db, "market_checked")
@@ -2471,10 +2474,10 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         selected = next((row for row in rows if row["item"] == item), None)
         market_models = db.execute("SELECT title, price FROM market_models ORDER BY title").fetchall() if selected and choosing else []
         market_rows = db.execute("""SELECT datetime(observed,'unixepoch','+3 hours') AS stamp,
-            m.shop, m.price FROM market_history m WHERE title=? AND observed>=? AND m.price IS NOT NULL
+            m.shop, m.price FROM market_history m WHERE title=? AND observed BETWEEN ? AND ? AND m.price IS NOT NULL
             AND NOT EXISTS (SELECT 1 FROM hidden_market_shops h WHERE h.shop=m.shop)
             ORDER BY observed DESC,m.shop""",
-            (selected["market_title"], cutoff)).fetchall() if selected and selected["market_title"] else []
+            (selected["market_title"], cutoff, as_of)).fetchall() if selected and selected["market_title"] else []
         shops = db.execute("""SELECT m.shop, h.shop IS NOT NULL AS hidden
             FROM (SELECT shop FROM market UNION SELECT shop FROM hidden_market_shops) m
             LEFT JOIN hidden_market_shops h ON h.shop=m.shop ORDER BY m.shop COLLATE NOCASE
@@ -2490,8 +2493,8 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         """, (latest, search, search, search, search, search)).fetchall() if search else []
         known = db.execute("SELECT name FROM product_names WHERE item=?", (item,)).fetchone() if item else None
         sources = [] if editor else db.execute("SELECT * FROM sources ORDER BY name").fetchall()
-        details = purchase_history(db, item, cutoff) if item and not choosing else []
-        chart = price_charts(db, details, selected["market_title"] if selected else None, cutoff) if item and not choosing else ""
+        details = purchase_history(db, item, cutoff, as_of) if item and not choosing else []
+        chart = price_charts(db, details, selected["market_title"] if selected else None, cutoff, as_of) if item and not choosing else ""
     refreshed = datetime.fromtimestamp(checked, stock_delivery.MINSK).strftime("%d.%m.%Y %H:%M") if checked else "ожидается"
     stock_time = (datetime.fromtimestamp(stock_checked, stock_delivery.MINSK).strftime("%d.%m.%Y %H:%M")
                   if stock_checked else "ещё не загружены")

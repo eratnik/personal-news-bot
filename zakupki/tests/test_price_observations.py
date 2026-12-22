@@ -79,3 +79,23 @@ class PriceObservationsTests(unittest.TestCase):
         monitor.initialize()
         with monitor.database() as db:
             self.assertEqual(db.execute('SELECT count(*) FROM price_observations').fetchone()[0], 1)
+
+    def test_future_observations_are_not_shown_as_90_day_history(self):
+        now = int(time.time())
+        with monitor.database() as db:
+            db.execute("INSERT INTO watch VALUES('SKU','Товар',NULL,'buy')")
+            db.execute("INSERT INTO sources VALUES('src','Поставщик','supplier')")
+            db.execute("INSERT INTO snapshots VALUES(1,'old',?,'')", (now-3600,))
+            db.execute("INSERT INTO snapshots VALUES(2,'future',?,'')", (now+86400,))
+            db.execute("INSERT INTO offers VALUES(1,'SKU','src',20000,9000,1)")
+            db.execute("INSERT INTO offers VALUES(2,'SKU','src',20000,1000,1)")
+            db.execute("INSERT INTO market_history VALUES(?,'Модель','Магазин',12000)", (now-3600,))
+            db.execute("INSERT INTO market_history VALUES(?,'Модель','Магазин',1000)", (now+86400,))
+            with patch.object(monitor.time, 'time', return_value=now):
+                self.assertEqual(monitor.results(db)[0]['low_90'], 9000)
+                history = monitor.purchase_history(db, 'SKU', now-90*86400)
+                self.assertEqual([d['price'] for d in history], [9000])
+                with patch.object(monitor, 'price_chart', return_value='') as chart:
+                    monitor.price_charts(db, history, 'Модель', now-90*86400)
+                market_points = chart.call_args_list[1].args[0]
+                self.assertEqual([p['price'] for p in market_points], [12000])

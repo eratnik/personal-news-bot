@@ -36,9 +36,12 @@ class CommentAccessibilityTests(unittest.TestCase):
                 with urllib.request.urlopen(f'http://127.0.0.1:{server.server_port}/', timeout=5) as response:
                     policy = response.headers['Content-Security-Policy']
                     body = response.read().decode()
-                self.assertIn(f"script-src 'sha256-{monitor.COMMENT_SCRIPT_HASH}'", policy)
+                self.assertIn(f"'sha256-{monitor.COMMENT_SCRIPT_HASH}'", policy)
+                self.assertIn(f"'sha256-{monitor.WATCH_SCRIPT_HASH}'", policy)
+                self.assertIn("connect-src 'self'", policy)
                 self.assertNotIn("script-src 'unsafe-inline'", policy)
                 self.assertIn('<script>' + monitor.COMMENT_SCRIPT + '</script>', body)
+                self.assertIn('<script>' + monitor.WATCH_SCRIPT + '</script>', body)
             finally:
                 server.shutdown()
                 thread.join()

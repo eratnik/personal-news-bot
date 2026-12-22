@@ -113,6 +113,125 @@ COMMENT_SCRIPT = r'''(() => {
 })();'''
 COMMENT_SCRIPT_HASH = base64.b64encode(hashlib.sha256(COMMENT_SCRIPT.encode('utf-8')).digest()).decode('ascii')
 
+WATCH_SCRIPT = r'''(() => {
+  const form = document.getElementById('watch-filters');
+  if (!form || !window.fetch || !window.AbortController || !window.DOMParser) return;
+  const status = document.getElementById('watch-filter-status');
+  const topButton = document.getElementById('watch-top');
+  const mobileFilters = document.getElementById('watch-mobile-filters');
+  let timer = null, pending = null, serial = 0, dirty = false;
+  if (window.matchMedia('(max-width: 600px)').matches) mobileFilters.open = false;
+  document.documentElement.classList.add('watch-js');
+
+  function badge() {
+    let count = 0;
+    for (const field of form.querySelectorAll('select, input')) {
+      if (field.name === 'watch_q') continue;
+      if (field.value && !(field.name === 'order' && field.value === 'signal')) count++;
+    }
+    document.getElementById('watch-filter-count').textContent = count ? ` (${count})` : '';
+  }
+  function updateTop() {
+    const table = document.querySelector('.watch-scroll');
+    topButton.hidden = !(window.scrollY > 300 || (table && table.scrollTop > 250));
+  }
+  window.addEventListener('scroll', updateTop, {passive: true});
+  document.addEventListener('scroll', updateTop, true);
+  topButton.addEventListener('click', () => {
+    const table = document.querySelector('.watch-scroll');
+    if (table) table.scrollTo({top: 0, behavior: 'smooth'});
+    window.scrollTo({top: 0, behavior: 'smooth'});
+  });
+  function invalidate() {
+    serial++;
+    dirty = true;
+    if (timer !== null) clearTimeout(timer);
+    if (pending) pending.abort();
+    pending = null;
+    badge();
+    form.setAttribute('aria-busy', 'true');
+    status.textContent = 'Обновление списка…';
+    const link = document.getElementById('watch-export');
+    if (link) link.setAttribute('aria-disabled', 'true');
+  }
+  async function apply() {
+    const requestId = serial;
+    const controller = new AbortController();
+    pending = controller;
+    const url = new URL(form.action, window.location.href);
+    url.search = new URLSearchParams(new FormData(form)).toString();
+    url.hash = 'watchlist';
+    try {
+      const response = await fetch(url.href, {credentials: 'same-origin', signal: controller.signal});
+      if (!response.ok) throw new Error('request failed');
+      const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
+      if (requestId !== serial) return;
+      if (document.querySelector('.comment-overlay:target, .comment-overlay.visible')) {
+        status.textContent = 'Список обновится после закрытия комментария.';
+        return;
+      }
+      const result = doc.getElementById('watch-results');
+      const modals = doc.getElementById('watch-modals');
+      const counter = doc.getElementById('watch-count');
+      const exportLink = doc.getElementById('watch-export');
+      if (!result || !modals || !counter || !exportLink) throw new Error('invalid response');
+      document.getElementById('watch-results').replaceWith(result);
+      document.getElementById('watch-modals').replaceWith(modals);
+      document.getElementById('watch-count').textContent = counter.textContent;
+      document.getElementById('watch-export').setAttribute('href', exportLink.getAttribute('href'));
+      document.getElementById('watch-export').removeAttribute('aria-disabled');
+      history.replaceState(null, '', url.href);
+      dirty = false;
+      status.textContent = '';
+      form.removeAttribute('aria-busy');
+      updateTop();
+    } catch (error) {
+      if (requestId !== serial || error.name === 'AbortError') return;
+      document.documentElement.classList.remove('watch-js');
+      document.getElementById('watch-export').removeAttribute('aria-disabled');
+      form.removeAttribute('aria-busy');
+      status.textContent = 'Не удалось обновить список. Нажмите «Применить».';
+    }
+  }
+  form.addEventListener('input', event => {
+    if (!document.documentElement.classList.contains('watch-js') || event.target.tagName !== 'INPUT') return;
+    invalidate();
+    timer = setTimeout(apply, 400);
+  });
+  form.addEventListener('change', event => {
+    if (!document.documentElement.classList.contains('watch-js') || event.target.tagName !== 'SELECT') return;
+    invalidate();
+    apply();
+  });
+  form.addEventListener('submit', event => {
+    if (!document.documentElement.classList.contains('watch-js')) return;
+    event.preventDefault();
+    invalidate();
+    apply();
+  });
+  document.getElementById('watch-reset').addEventListener('click', event => {
+    if (!document.documentElement.classList.contains('watch-js')) return;
+    event.preventDefault();
+    for (const field of form.querySelectorAll('select, input')) {
+      field.value = field.name === 'order' ? 'signal' : '';
+    }
+    invalidate();
+    apply();
+  });
+  document.getElementById('watch-export').addEventListener('click', event => {
+    if (event.currentTarget.getAttribute('aria-disabled') === 'true') event.preventDefault();
+  });
+  window.addEventListener('hashchange', () => {
+    if (dirty && document.documentElement.classList.contains('watch-js') && !document.querySelector('.comment-overlay:target, .comment-overlay.visible')) {
+      invalidate();
+      apply();
+    }
+  });
+  badge();
+  updateTop();
+})();'''
+WATCH_SCRIPT_HASH = base64.b64encode(hashlib.sha256(WATCH_SCRIPT.encode('utf-8')).digest()).decode('ascii')
+
 
 class FormError(ValueError):
     pass
@@ -2317,16 +2436,18 @@ def watch_controls(rows, filters):
     ]
     opened = " open" if filters["price_from"] or filters["price_to"] or filters["order"] != "signal" else ""
     export_url = esc("?" + urllib.parse.urlencode({**filters, "export": "xlsx"}))
-    return (f'<form method="get" action="?#watchlist">'
-            f'<div class="fields watch-bar"><label>Поиск в списке<input name="watch_q" maxlength="120" '
+    return (f'<form id="watch-filters" method="get" action="?#watchlist">'
+            f'<div class="watch-sticky"><div class="watch-search"><label>Поиск в списке<input name="watch_q" maxlength="120" '
             f'value="{esc(filters["watch_q"])}" placeholder="Название или ID"></label>'
-            f'{"".join(catalog)}{select("stock", "Наличие", WATCH_STOCK.items())}'
+            f'<details id="watch-mobile-filters" class="watch-mobile-filters" open><summary>Фильтры<span id="watch-filter-count"></span></summary>'
+            f'<div class="fields watch-bar">{"".join(catalog)}{select("stock", "Наличие", WATCH_STOCK.items())}'
             f'{select("market_filter", "Цена конкурента", WATCH_MARKET.items())}'
             f'{select("signal_filter", "Сигнал", WATCH_SIGNALS.items())}</div>'
             f'<details class="watch-extra"{opened}><summary>Диапазон цен и сортировка</summary>'
-            f'<div class="fields">{"".join(extra)}</div></details>'
-            '<div class="fields watch-submit"><button>Применить</button><a href="?#watchlist">Сбросить</a>'
-            f'<a href="{export_url}">Скачать Excel</a></div></form>')
+            f'<div class="fields">{"".join(extra)}</div></details></details></div>'
+            '<div class="fields watch-submit"><button>Применить</button><a id="watch-reset" href="?#watchlist">Сбросить</a>'
+            f'<a id="watch-export" href="{export_url}">Скачать Excel</a></div>'
+            '<span id="watch-filter-status" class="sub" role="status" aria-live="polite"></span></div></form>')
 
 
 def watch_metrics(row):
@@ -2709,8 +2830,9 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                          '<p>Скрытые магазины исключаются из сравнения, истории в карточках и сводок.</p>'
                          + (shop_form if shop_forms else "<p>Список появится после загрузки CSV конкурентов.</p>")
                          + "</section>")
-    dashboard = (f'<section id="watchlist"><h2>Список наблюдения · {len(visible_rows)} из {len(rows)}</h2>'
-                 f'{controls}{table}</section>{"".join(comment_modals)}')
+    dashboard = (f'<section id="watchlist"><h2 id="watch-count">Список наблюдения · {len(visible_rows)} из {len(rows)}</h2>'
+                 f'{controls}<div id="watch-results">{table}</div></section><div id="watch-modals">{"".join(comment_modals)}</div>'
+                 '<button type="button" id="watch-top" class="watch-top" title="Наверх" aria-label="Вернуться наверх" hidden>↑</button>')
     location_settings = '<li><a href="?locations=1">Регионы, магазины и склады</a></li>'
     settings_page = ('<section><h2>Загрузка и настройки</h2><ul>'
                      '<li><a href="?stocks=1">Загрузить остатки 1С и проверить почту</a></li>'
@@ -3260,10 +3382,28 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     .price-trend{{font-weight:750}} .price-trend.down{{color:#16724e}} .price-trend.up{{color:#a72932}}
     .watch-bar label{{min-width:140px}}
     .watch-bar select{{display:block;width:100%;margin-top:5px}}
+    #watch-filters{{position:sticky;top:0;z-index:20;background:white;padding:8px 0 1px}}
+    .watch-search{{display:flex;flex-wrap:wrap;align-items:end;gap:12px}}
+    .watch-search>label{{flex:1 1 155px}}
+    .watch-mobile-filters{{display:contents}}
+    .watch-mobile-filters>summary{{display:none}}
+    .watch-bar{{flex:5 1 75%}}
     .watch-submit{{margin-bottom:12px;align-items:center}}
-    .watch-extra{{padding:10px 0;border:0;margin:8px 0 12px}}
+    .watch-extra{{flex:1 0 100%;padding:10px 0;border:0;margin:0 0 12px}}
     .watch-extra .fields{{margin-top:10px}} .watch-extra select{{display:block;width:100%;margin-top:5px}}
-    @media(max-width:600px){{section,details{{padding:12px}}}}
+    .watch-js .watch-submit button{{display:none}}
+    #watch-export[aria-disabled=true]{{opacity:.45;cursor:wait}}
+    .watch-top{{position:fixed;right:20px;bottom:20px;z-index:30;width:44px;height:44px;padding:0;
+      border:0;border-radius:50%;font-size:26px;line-height:1;background:rgba(18,76,60,.72);color:white}}
+    .watch-top:hover,.watch-top:focus-visible{{background:#124c3c}}
+    @media(max-width:600px){{section,details{{padding:12px}}
+      .watch-js #watch-filters{{max-height:60dvh;overflow-y:auto}}
+      .watch-js .watch-mobile-filters{{display:block;flex:0 0 auto;padding:0;border:0;margin:0}}
+      .watch-js .watch-mobile-filters>summary{{display:block;padding:9px 12px;border:1px solid #a9bcb5;border-radius:8px}}
+      .watch-js .watch-mobile-filters[open]{{flex:1 0 100%}}
+      .watch-js .watch-mobile-filters[open]>.watch-bar{{margin-top:10px}}
+      .watch-js .watch-extra{{margin-top:10px}}
+    }}
     h1 a{{color:inherit;text-decoration:none;font-weight:inherit}} h1 a:hover{{text-decoration:underline}}
     .model-options{{margin:14px 0;max-height:24rem;overflow:auto;border:1px solid #dce6e3}}
     .model-option{{display:grid;grid-template-columns:auto 1fr auto;gap:12px;align-items:center;
@@ -3299,7 +3439,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     <a href="?settings=1" class="quiet settings-link" aria-label="Загрузка и настройки" title="Загрузка и настройки">⚙</a></div></header>
     {navigation}{problem}{zeroing_alert}{form_problem if item else ""}
     {content}
-    </main><script>{COMMENT_SCRIPT}</script></html>"""
+    </main><script>{COMMENT_SCRIPT}</script><script>{WATCH_SCRIPT}</script></html>"""
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -3336,7 +3476,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         if self.editor:
             self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; "
-                             f"script-src 'sha256-{COMMENT_SCRIPT_HASH}'; "
+                             f"script-src 'sha256-{COMMENT_SCRIPT_HASH}' 'sha256-{WATCH_SCRIPT_HASH}'; connect-src 'self'; "
                              "form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
         self.send_header("Content-Length", str(len(content)))
         self.end_headers()

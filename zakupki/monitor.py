@@ -158,7 +158,7 @@ def initialize():
                 scope TEXT NOT NULL, validity TEXT NOT NULL, uid TEXT NOT NULL,
                 received INTEGER NOT NULL, sender TEXT NOT NULL, subject TEXT NOT NULL,
                 filename TEXT NOT NULL, status TEXT NOT NULL, imported INTEGER NOT NULL DEFAULT 0,
-                updated INTEGER NOT NULL, PRIMARY KEY(scope,validity,uid)
+                updated INTEGER NOT NULL, last_status TEXT NOT NULL DEFAULT '', PRIMARY KEY(scope,validity,uid)
             );
             CREATE TABLE IF NOT EXISTS stock_regions (
                 id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, active INTEGER NOT NULL DEFAULT 1
@@ -260,6 +260,9 @@ def initialize():
         if latest and checked and latest['captured'] <= checked <= now:
             day = datetime.fromtimestamp(checked, stock_delivery.MINSK).strftime('%Y-%m-%d')
             db.execute('INSERT OR IGNORE INTO price_observations VALUES(?,?,?)', (day, latest['id'], checked))
+        if 'last_status' not in {r['name'] for r in db.execute('PRAGMA table_info(stock_mail_events)')}:
+            db.execute("ALTER TABLE stock_mail_events ADD COLUMN last_status TEXT NOT NULL DEFAULT ''")
+            db.execute("UPDATE stock_mail_events SET last_status=status WHERE last_status=''")
         market_checked = state(db, 'market_checked')
         if market_checked and market_checked <= now:
             day = datetime.fromtimestamp(market_checked, stock_delivery.MINSK).strftime('%Y-%m-%d')
@@ -1580,14 +1583,14 @@ def stock_source_time(db):
 
 
 def record_mail_event(db, entry, *, imported=False):
-    db.execute('''INSERT INTO stock_mail_events(scope,validity,uid,received,sender,subject,filename,status,imported,updated)
-        VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(scope,validity,uid) DO UPDATE SET
+    db.execute('''INSERT INTO stock_mail_events(scope,validity,uid,received,sender,subject,filename,status,imported,updated,last_status)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(scope,validity,uid) DO UPDATE SET
         sender=excluded.sender,subject=excluded.subject,
         filename=CASE WHEN stock_mail_events.imported=1 THEN stock_mail_events.filename ELSE excluded.filename END,
         status=CASE WHEN stock_mail_events.imported=1 THEN stock_mail_events.status ELSE excluded.status END,
-        imported=max(stock_mail_events.imported,excluded.imported),updated=excluded.updated''',
+        imported=max(stock_mail_events.imported,excluded.imported),updated=excluded.updated,last_status=excluded.last_status''',
         (entry['scope'], entry['validity'], entry['uid'], entry['received'], entry['sender'], entry['subject'],
-         entry.get('file', ''), entry['status'], int(imported), int(time.time())))
+         entry.get('file', ''), entry['status'], int(imported), int(time.time()), entry['status']))
 
 
 def import_stock(raw, received=None, mail_event=None):
@@ -1952,10 +1955,10 @@ def poll_stock_mail():
             address = parseaddr(str(header.get("From", "")))[1]
             title = str(header.get("Subject", ""))
             matched = address.casefold() == sender and (not subjects or any(part in title.casefold() for part in subjects))
-            reason = ("Не совпадает отправитель" if address.casefold() != sender else
+            reason = ("Уже загружено" if prior and prior['imported'] else
+                      "Не совпадает отправитель" if address.casefold() != sender else
                       "Не совпадает тема" if not matched else
                       "Дата письма в будущем" if received > int(time.time()) else
-                      "Уже загружено" if prior and prior['imported'] else
                       "Получено не позже загруженного отчёта" if received <= latest else
                       "Ожидает ручной проверки" if review_only else "Подходит по правилам")
             entry = {"received": received, "sender": address[:200], "subject": title[:300],
@@ -3085,13 +3088,13 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
             mail_pages = max(1, (total_mail + 19) // 20)
             mail_page = min(max(1, mail_page), mail_pages)
             saved_mail = [dict(r) for r in db.execute(
-                'SELECT received,sender,subject,filename,status FROM stock_mail_events' + mail_where
+                'SELECT received,sender,subject,filename,status,imported,last_status FROM stock_mail_events' + mail_where
                 + ' ORDER BY received DESC,updated DESC,validity DESC,uid DESC LIMIT 20 OFFSET ?',
                 (mail_scope, mail_sender.casefold(), (mail_page - 1) * 20))]
         mail_rows = "".join(
             f'<tr><td>{datetime.fromtimestamp(row["received"] + 3 * 3600, timezone.utc):%d.%m.%Y %H:%M}</td>'
             f'<td>{esc(row["sender"])}</td><td>{esc(row["subject"])}</td>'
-            f'<td>{esc(row["filename"] or "—")}</td><td>{esc(row["status"])}</td></tr>'
+            f'<td>{esc(row["filename"] or "—")}</td><td>{esc(("Уже загружено · " + row["status"]) if row["imported"] and row["last_status"] == "Уже загружено" else row["status"])}</td></tr>'
             for row in saved_mail)
         check_button = render_form("check_stock_mail", '<button class="quiet">Проверить почту сейчас</button>')
         review_form = ''

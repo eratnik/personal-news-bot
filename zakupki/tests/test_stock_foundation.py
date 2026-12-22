@@ -707,12 +707,28 @@ class StockFoundationTests(unittest.TestCase):
             monitor.poll_stock_mail()
             self.assertEqual(mailbox.body_reads, 1)
             self.assertEqual(monitor.MAIL_CHECK['messages'][0]['status'], 'Уже загружено')
+            page = monitor.page({'stocks':['1'], 'mail_result':['imported']})
+            self.assertIn('Уже загружено · Импортировано артикулов: 1', page)
+            self.assertIn('stock.xlsx', page)
             mailbox.validity = b'11'
             monitor.poll_stock_mail()
         with monitor.database() as db:
             events = db.execute('SELECT validity,imported,filename FROM stock_mail_events ORDER BY validity').fetchall()
             self.assertEqual([(r['validity'], r['imported']) for r in events], [('10', 1), ('11', 0)])
             self.assertEqual(events[0]['filename'], 'stock.xlsx')
+
+    def test_mail_log_migration_preserves_imported_result_and_filename(self):
+        with monitor.database() as db:
+            db.execute('DROP TABLE stock_mail_events')
+            db.execute('''CREATE TABLE stock_mail_events (
+                scope TEXT NOT NULL,validity TEXT NOT NULL,uid TEXT NOT NULL,received INTEGER NOT NULL,
+                sender TEXT NOT NULL,subject TEXT NOT NULL,filename TEXT NOT NULL,status TEXT NOT NULL,
+                imported INTEGER NOT NULL DEFAULT 0,updated INTEGER NOT NULL,PRIMARY KEY(scope,validity,uid))''')
+            db.execute("INSERT INTO stock_mail_events VALUES('scope','42','7',200,'sender','report','stock.xlsx','Импортировано артикулов: 1',1,300)")
+        monitor.initialize()
+        with monitor.database() as db:
+            row = db.execute('SELECT status,last_status,filename,imported FROM stock_mail_events').fetchone()
+            self.assertEqual(tuple(row), ('Импортировано артикулов: 1', 'Импортировано артикулов: 1', 'stock.xlsx', 1))
 
     def test_mail_log_keeps_all_inspected_messages_and_rejected_older_attachment(self):
         invalid = EmailMessage()

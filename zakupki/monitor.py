@@ -2677,6 +2677,10 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     add_error = error if query.get("add_error") else ""
     problem_text = (error if not add_error else "") or LAST_ERROR
     problem = f'<p class="error" role="alert">{esc(problem_text)}</p>' if problem_text else ""
+    zeroing_alert = (f'<p class="error" role="alert">В последнем отчёте остаток стал нулевым у '
+                     f'{stock_zeroed_warning} ранее ненулевых артикулов. '
+                     '<a href="?stocks=1">Проверьте полноту отчёта 1С</a>.</p>'
+                     if stock_zeroed_warning and (on_dashboard or stock_category) else '')
     form_problem = f'<p class="error" role="alert">{esc(add_error)}</p>' if add_error else ""
     table = (f'<div class="table watch-scroll" role="region" aria-label="Список наблюдения" tabindex="0">'
              f'<table class="watch-table"><thead><tr><th>Товар</th><th>Закупка</th>'
@@ -3288,7 +3292,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     <div class="header-actions"><a class="quiet primary-link" href="?stock_view=appliances">Запас техники</a>
     <a class="quiet primary-link" href="?stock_view=parts">Запас запчастей</a>{registry_link}{add_link}{sync_button}
     <a href="?settings=1" class="quiet settings-link" aria-label="Загрузка и настройки" title="Загрузка и настройки">⚙</a></div></header>
-    {navigation}{problem}{form_problem if item else ""}
+    {navigation}{problem}{zeroing_alert}{form_problem if item else ""}
     {content}
     </main><script>{COMMENT_SCRIPT}</script></html>"""
 

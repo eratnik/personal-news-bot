@@ -832,6 +832,13 @@ class StockFoundationTests(unittest.TestCase):
         with monitor.database() as db:
             self.assertEqual(monitor.state(db, 'stock_zeroed_warning'), 12)
             self.assertEqual(db.execute('SELECT count(*) FROM stock_articles').fetchone()[0], 1)
+        for query in ({}, {'stock_view':['parts']}, {'stock_view':['appliances']}, {'stocks':['1']}):
+            page = monitor.page(query)
+            self.assertIn('остаток стал нулевым у 12 ранее ненулевых артикулов', page)
+            self.assertEqual(page.count('остаток стал нулевым у 12 ранее ненулевых артикулов'), 1)
+        self.assertIn('href="?stocks=1"', monitor.page({}))
+        monitor.import_stock(workbook(rows))
+        self.assertNotIn('остаток стал нулевым у', monitor.page({}))
 
     def test_stock_import_rejects_doctype_in_utf16_sheet(self):
         output = io.BytesIO()

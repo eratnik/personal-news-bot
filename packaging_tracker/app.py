@@ -40,7 +40,7 @@ dummy_password_hash = passwords.hash(secrets.token_urlsafe(24))
 login_lock = threading.Lock()
 login_failures = {}
 bearer = HTTPBearer()
-app = FastAPI(title="Учёт упаковки", version="0.1.39",openapi_url=None)
+app = FastAPI(title="Учёт упаковки", version="0.1.40",openapi_url=None)
 app.mount('/static',StaticFiles(directory=Path(__file__).parent / 'static'),name='static')
 app.mount('/swagger-ui',StaticFiles(directory=swagger_ui_path),name='swagger-ui')
 
@@ -128,6 +128,9 @@ def initialize():
         CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY, packaging_id INTEGER NOT NULL REFERENCES packaging(id),
           quantity TEXT NOT NULL, day TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', cancelled INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS deliveries(id INTEGER PRIMARY KEY, day TEXT NOT NULL, author INTEGER NOT NULL REFERENCES users(id));
+        CREATE TABLE IF NOT EXISTS delivery_requests(user_id INTEGER NOT NULL REFERENCES users(id), request_id TEXT NOT NULL,
+          payload TEXT NOT NULL, delivery_id INTEGER NOT NULL, audit_id INTEGER NOT NULL, result TEXT NOT NULL,
+          PRIMARY KEY(user_id,request_id));
         CREATE TABLE IF NOT EXISTS delivery_items(id INTEGER PRIMARY KEY, delivery_id INTEGER NOT NULL REFERENCES deliveries(id) ON DELETE CASCADE,
           packaging_id INTEGER NOT NULL REFERENCES packaging(id), order_id INTEGER REFERENCES orders(id),
           quantity TEXT NOT NULL, price TEXT NOT NULL, force_closed INTEGER NOT NULL DEFAULT 0);
@@ -391,6 +394,7 @@ class DeliveryInput(BaseModel):
     day: date
     items: list[DeliveryItemInput] = Field(min_length=1)
     total_override: Decimal | None = Field(default=None,ge=0,decimal_places=2,allow_inf_nan=False)
+    request_id: str | None = Field(default=None,min_length=8,max_length=128,pattern=r'^[A-Za-z0-9_-]+$')
 
 
 class DeliveryTotalInput(BaseModel):
@@ -489,6 +493,17 @@ def create_delivery(data: DeliveryInput, user=Depends(require('delivery'))):
     if any(item.order_id is None for item in data.items) or len({item.order_id for item in data.items}) != len(data.items):
         raise HTTPException(422, 'Заявка указана несколько раз')
     with database() as db:
+        db.execute('BEGIN IMMEDIATE')
+        request_payload=json.dumps(data.model_dump(mode='json',exclude={'request_id'}),ensure_ascii=False,sort_keys=True,separators=(',',':'))
+        if data.request_id:
+            previous=db.execute('SELECT * FROM delivery_requests WHERE user_id=? AND request_id=?',(user['id'],data.request_id)).fetchone()
+            if previous:
+                if previous['payload'] != request_payload:
+                    raise HTTPException(409,'Этот запрос уже использован для другого прихода; проверьте историю приходов')
+                changed=db.execute("SELECT 1 FROM audit_log WHERE entity='deliveries' AND entity_id=? AND id>? AND action IN ('update','update_total','delete') LIMIT 1",(previous['delivery_id'],previous['audit_id'])).fetchone()
+                if changed or not db.execute('SELECT 1 FROM deliveries WHERE id=?',(previous['delivery_id'],)).fetchone():
+                    raise HTTPException(409,'Ранее сохранённый приход был изменён или удалён; проверьте историю приходов')
+                return json.loads(previous['result'])
         cursor = db.execute('INSERT INTO deliveries(day,author,created_at,total_override) VALUES(?,?,?,?)',(data.day.isoformat(),user['id'],datetime.now(timezone.utc).isoformat(),str(data.total_override) if data.total_override is not None else None))
         for item in data.items:
             order = db.execute('SELECT * FROM orders WHERE id=?',(item.order_id,)).fetchone()
@@ -503,7 +518,12 @@ def create_delivery(data: DeliveryInput, user=Depends(require('delivery'))):
                        (cursor.lastrowid,order['packaging_id'],order['id'],str(item.quantity),str(item.price),int(item.force_closed)))
             price_event(db,user['id'],order['packaging_id'],'delivery',day=data.day.isoformat(),delivery_id=cursor.lastrowid,new=item.price,quantity=item.quantity)
         audit(db,user['id'],'deliveries',cursor.lastrowid,'create',new=data.model_dump(mode='json'))
-        return {'id':cursor.lastrowid,'total':str(data.total_override if data.total_override is not None else delivery_total((i.quantity,i.price) for i in data.items))}
+        result={'id':cursor.lastrowid,'total':str(data.total_override if data.total_override is not None else delivery_total((i.quantity,i.price) for i in data.items))}
+        if data.request_id:
+            audit_id=db.execute('SELECT last_insert_rowid()').fetchone()[0]
+            db.execute('INSERT INTO delivery_requests(user_id,request_id,payload,delivery_id,audit_id,result) VALUES(?,?,?,?,?,?)',
+                       (user['id'],data.request_id,request_payload,cursor.lastrowid,audit_id,json.dumps(result)))
+        return result
 
 
 @app.delete('/api/deliveries/{delivery_id}')
@@ -1313,7 +1333,7 @@ def verify_backup(db):
     if rows != ['ok']:
         raise sqlite3.DatabaseError('Проверка целостности резервной копии не пройдена')
     tables={row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    if not {'users','packaging','products','orders','deliveries','delivery_items','stocktakes','stocktake_items','payments','settings','mp_plans'}.issubset(tables):
+    if not {'users','access_roles','audit_log','packaging','products','orders','deliveries','delivery_items','delivery_requests','stocktakes','stocktake_items','payments','settings','mp_plans','price_history','price_invoices'}.issubset(tables):
         raise sqlite3.DatabaseError('В резервной копии отсутствуют таблицы приложения')
 
 

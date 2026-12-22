@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZIP_DEFLATED, ZipFile
 from openpyxl import load_workbook
+from openpyxl.xml import DEFUSEDXML
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import inventory
@@ -38,6 +39,9 @@ class NormExcelTests(unittest.TestCase):
     def tearDown(self):
         monitor.DATA = self.old
         self.tmp.cleanup()
+
+    def test_openpyxl_xml_protection_is_enabled(self):
+        self.assertTrue(DEFUSEDXML, 'Установите и включите defusedxml для импорта Excel')
 
     def test_import_rejects_doctype_before_workbook_parser_for_utf16_and_chunk_boundary(self):
         for filename, content in (('xl/worksheets/sheet1.xml', '<?xml version="1.0"?><!DOCTYPE sample><sample/>'.encode('utf-16')),

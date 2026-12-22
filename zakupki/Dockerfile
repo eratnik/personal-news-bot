@@ -1,5 +1,5 @@
 FROM python:3.13-alpine
-RUN pip install --no-cache-dir PyYAML==6.0.3 openpyxl==3.1.5 tzdata==2025.2
+RUN pip install --no-cache-dir PyYAML==6.0.3 openpyxl==3.1.5 et-xmlfile==2.0.0 defusedxml==0.7.1 tzdata==2025.2 && pip check
 WORKDIR /app
 COPY monitor.py .
 COPY stock_import.py .

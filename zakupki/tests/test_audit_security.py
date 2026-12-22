@@ -59,6 +59,43 @@ class AuditSecurityTests(unittest.TestCase):
                 monitor.download('http://example.test/feed')
             opener.assert_not_called()
 
+    def test_feed_download_size_and_timeout_limits(self):
+        class FakeResponse:
+            url = 'https://other.example/feed'
+            def __init__(self, content):
+                self.content = content
+                self.read_limit = None
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+            def read(self, size):
+                self.read_limit = size
+                return self.content[:size]
+
+        with patch.object(monitor, 'LIMIT', 4), patch.object(monitor.urllib.request, 'build_opener') as build:
+            good = FakeResponse(b'1234')
+            build.return_value.open.return_value = good
+            self.assertEqual(monitor.download('https://supplier.example/feed'), b'1234')
+            build.return_value.open.assert_called_with('https://supplier.example/feed', timeout=30)
+            self.assertEqual(good.read_limit, 5)
+            oversized = FakeResponse(b'12345more')
+            build.return_value.open.return_value = oversized
+            with self.assertRaisesRegex(ValueError, 'Feed too large'):
+                monitor.download('https://supplier.example/feed')
+            self.assertEqual(oversized.read_limit, 5)
+            build.return_value.open.side_effect = TimeoutError()
+            with self.assertRaises(TimeoutError):
+                monitor.download('https://supplier.example/feed')
+
+    def test_every_redirect_is_checked_in_a_chain(self):
+        handler = monitor.FeedRedirectHandler()
+        initial = urllib.request.Request('https://supplier.example/feed')
+        redirected = handler.redirect_request(initial, None, 302, 'Found', {}, 'https://other.example/feed')
+        self.assertEqual(redirected.full_url, 'https://other.example/feed')
+        with self.assertRaises(ValueError):
+            handler.redirect_request(redirected, None, 302, 'Found', {}, 'http://third.example/feed')
+
     def test_maintenance_and_wal_backup_preserve_essential_data(self):
         now = 1760000000
         old = now - 100 * 86400

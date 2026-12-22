@@ -2420,7 +2420,9 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         stock_source_received = state(db, 'stock_source_received') if managing_stock else 0
         stock_zeroed_warning = state(db, 'stock_zeroed_warning')
         latest = db.execute("SELECT max(id) FROM snapshots").fetchone()[0]
-        rows = results(db)
+        # Parts have no link to price monitoring; avoid scanning price history
+        # when rendering their stock page. Other views retain the full data.
+        rows = [] if stock_category == 'parts' and addition is None else results(db)
         unmatched = db.execute("""SELECT a.article,a.name FROM stock_articles a
             LEFT JOIN stock_bindings b ON b.article=a.article
             LEFT JOIN inventory_links l ON l.article=a.article

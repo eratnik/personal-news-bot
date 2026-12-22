@@ -96,6 +96,14 @@ class AuditSecurityTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             handler.redirect_request(redirected, None, 302, 'Found', {}, 'http://third.example/feed')
 
+    def test_parts_stock_page_does_not_query_price_history(self):
+        with monitor.database() as db:
+            db.execute("INSERT INTO inventory_products(name,category) VALUES('Тестовая запчасть','parts')")
+        with patch.object(monitor, 'results', side_effect=AssertionError('unexpected price query')):
+            page = monitor.page({'stock_view':['parts']})
+        self.assertIn('Тестовая запчасть', page)
+        self.assertIn('Запас запчастей', page)
+
     def test_maintenance_and_wal_backup_preserve_essential_data(self):
         now = 1760000000
         old = now - 100 * 86400

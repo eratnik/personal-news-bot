@@ -82,6 +82,11 @@ COMMENT_SCRIPT = r'''(() => {
     }
   }
   window.addEventListener('hashchange', syncDialog);
+  window.addEventListener('load', () => {
+    window.requestAnimationFrame(() => {
+      if (document.activeElement === document.body || document.activeElement === document.documentElement) syncDialog();
+    });
+  });
   document.addEventListener('keydown', (event) => {
     if (!openDialog) return;
     if (event.key === 'Escape') {

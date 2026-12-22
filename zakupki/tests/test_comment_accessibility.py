@@ -50,7 +50,7 @@ const vm = require('vm');
 const assert = require('assert');
 const events = {};
 const location = {hash:'#row-1'};
-const document = {activeElement:null, addEventListener:(name, fn) => {events[name]=fn;}};
+const document = {activeElement:null, body:{}, documentElement:{}, addEventListener:(name, fn) => {events[name]=fn;}};
 function control(name) {return {name, focus:() => {document.activeElement = controls[name];}};}
 const controls = {field:control('field'), save:control('save'), cancel:control('cancel'), product:control('product')};
 let cancelled = false;
@@ -62,9 +62,14 @@ const row = {classList:{contains:() => false}, matches:(selector) => selector ==
  querySelector:() => controls.product};
 document.getElementById = id => id === 'row-1' ? row : id === 'comment-1' ? dialog : null;
 document.querySelector = () => null;
-const window = {addEventListener:(name, fn) => {events[name]=fn;}};
+let frame;
+const window = {addEventListener:(name, fn) => {events[name]=fn;}, requestAnimationFrame:fn => {frame=fn;}};
 vm.runInNewContext(SOURCE, {document, location, window, Array});
 assert.equal(document.activeElement, controls.product);
+document.activeElement = document.body; events.load(); frame();
+assert.equal(document.activeElement, controls.product);
+document.activeElement = controls.save; events.load(); frame();
+assert.equal(document.activeElement, controls.save);
 location.hash = '#comment-1'; events.hashchange();
 assert.equal(document.activeElement, controls.field);
 let prevented = false;

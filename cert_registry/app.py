@@ -2,21 +2,16 @@ import html
 import json
 import os
 import re
-import socket
-import ssl
 import sqlite3
-import tempfile
 import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
-from urllib.request import urlopen
-from urllib.error import HTTPError, URLError
-
-from collector import collect
-from api_bridge import blocked_until, remember_limit, registry_tls_context
+from collector import get_xml
+from api_bridge import blocked_until, registry_tls_context
+from registry_sync import initialize, stats, tick, stamp
 
 OPTIONS = os.environ.get('CERT_REGISTRY_OPTIONS', '/data/options.json')
 DB = os.environ.get('CERT_REGISTRY_DB', '/data/certificates.sqlite3')
@@ -45,14 +40,18 @@ def db():
         conn.close()
 
 
-def save(url, data):
+def persist(c, url, data, now):
     raw_xml = data.get('raw_xml')
     compact = {key: value for key, value in data.items() if key != 'raw_xml'}
+    c.execute('INSERT INTO cert_registry_documents (url, updated, data) VALUES (?, ?, ?) ON CONFLICT(url) DO UPDATE SET updated=excluded.updated, data=excluded.data',
+              (url, datetime.fromtimestamp(now, timezone.utc).isoformat(), json.dumps(compact, ensure_ascii=False)))
+    if raw_xml is not None:
+        c.execute('INSERT INTO cert_registry_raw_xml (url, raw_xml) VALUES (?, ?) ON CONFLICT(url) DO UPDATE SET raw_xml=excluded.raw_xml', (url, raw_xml))
+
+
+def save(url, data):
     with db() as c:
-        c.execute('INSERT INTO cert_registry_documents (url, updated, data) VALUES (?, ?, ?) ON CONFLICT(url) DO UPDATE SET updated=excluded.updated, data=excluded.data',
-                  (url, datetime.now(timezone.utc).isoformat(), json.dumps(compact, ensure_ascii=False)))
-        if raw_xml is not None:
-            c.execute('INSERT INTO cert_registry_raw_xml (url, raw_xml) VALUES (?, ?) ON CONFLICT(url) DO UPDATE SET raw_xml=excluded.raw_xml', (url, raw_xml))
+        persist(c, url, data, time.time())
 
 
 def already_saved_since(url, since):
@@ -62,68 +61,19 @@ def already_saved_since(url, since):
         return bool(row and row[0] >= since)
 
 
-def check_api():
-    """Probe a public dictionary endpoint using normal DNS and TLS verification."""
-    host = 'api.belgiss.by'
+def run_collection(manual=False):
     try:
-        addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
-        if not addresses:
-            return 'DNS: адрес не найден'
-    except OSError as exc:
-        return f'DNS: {type(exc).__name__}: {exc}'
-    try:
-        context = registry_tls_context()
-        with urlopen(f'https://{host}/tsouz/applicant-type', timeout=20, context=context) as response:
-            return f'DNS: OK; HTTPS: HTTP {response.status}'
-    except HTTPError as exc:
-        if exc.code == 429:
-            remember_limit(exc.headers.get('Retry-After'))
-        return f'DNS: OK; HTTPS: HTTP {exc.code}'
-    except (OSError, URLError) as exc:
-        result = f'DNS: OK; HTTPS: {type(exc).__name__}: {exc}'
-        # Inspect the certificate offered by the endpoint for diagnostics only.
-        # It is untrusted until independently verified; no data is accepted from it.
-        try:
-            pem = ssl.get_server_certificate((host, 443), timeout=10)
-            with tempfile.NamedTemporaryFile(mode='w', encoding='ascii', suffix='.pem') as file:
-                file.write(pem)
-                file.flush()
-                cert = ssl._ssl._test_decode_cert(file.name)
-            issuer = ', '.join(f'{key}={value}' for group in cert.get('issuer', ()) for key, value in group)
-            subject = ', '.join(f'{key}={value}' for group in cert.get('subject', ()) for key, value in group)
-            issuing_urls = ', '.join(cert.get('caIssuers', ())) or 'не указано'
-            return f'{result}; предоставленный сертификат (не проверен): {subject}; издатель: {issuer}; сертификат издателя: {issuing_urls}'
-        except Exception as diagnostic_exc:
-            return f'{result}; описание сертификата недоступно: {type(diagnostic_exc).__name__}'
-
-
-def run_collection():
-    try:
-        if blocked_until() > time.time():
-            when = datetime.fromtimestamp(blocked_until(), timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
-            state['message'] = f'Реестр ограничил запросы (HTTP 429). Повтор не ранее {when}.'
-            return
-        state['message'] = 'Проверка соединения с реестром'
-        state['network'] = check_api()
-        if blocked_until() > time.time():
-            when = datetime.fromtimestamp(blocked_until(), timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
-            state['message'] = f'Реестр ограничил запросы (HTTP 429). Повтор не ранее {when}.'
-            return
-        time.sleep(8)
         try:
             settings = options()
             limit = max(1, min(10000, int(settings.get('max_records_per_query', 10000))))
             hours = max(1, min(168, int(settings.get('refresh_hours', 24))))
         except (OSError, ValueError, TypeError):
-            limit = 10000
-            hours = 24
-        def progress(message):
-            state['message'] = message
-        found, errors = collect(save, limit, progress, already_saved=already_saved_since, refresh_hours=hours)
-        state['message'] = f'Обработано ссылок: {len(found)}. ' + ('Ошибки: ' + '; '.join(errors[:5]) if errors else 'Загрузка завершена.')
+            limit, hours = 10000, 24
+        due, message = tick(db, persist, get_xml, hours, limit, manual)
+        state.update(due=due, message=message)
     except Exception as exc:
-        state['message'] = 'Ошибка загрузки. Проверьте подключение к базе и журнал приложения.'
-        print('Ошибка загрузки:', type(exc).__name__, flush=True)
+        state.update(due=time.time()+300, message='Ошибка синхронизации: '+type(exc).__name__)
+        print('Ошибка синхронизации:', exc, flush=True)
     finally:
         with lock:
             state['running'] = False
@@ -149,27 +99,49 @@ def render(params):
     model = params.get('model', [''])[0].strip()
     manufacturer = params.get('manufacturer', [''])[0].strip()
     category = params.get('category', [''])[0]
-    with db() as c:
-        c.execute('SELECT url, updated, data FROM cert_registry_documents ORDER BY updated DESC')
-        rows = c.fetchall()
-    results = [(url, updated, json.loads(data)) for url, updated, data in rows]
-    results = [r for r in results if matches(r[2], model, category, manufacturer)]
-    total = len(results)
-    try:
-        page = max(1, int(params.get('page', ['1'])[0]))
-    except ValueError:
-        page = 1
-    pages = max(1, (total + 24) // 25)
-    page = min(page, pages)
-    results = results[(page - 1) * 25:page * 25]
     e = html.escape
+    with db() as c:
+        metrics, warning, message = stats(c, time.time())
+        count = c.execute('SELECT count(*) FROM cert_registry_documents').fetchone()[0]
+        sql = """SELECT d.url,d.updated,d.data,q.pending
+                 FROM cert_registry_documents d LEFT JOIN registry_queue q USING(url)
+                 ORDER BY d.updated DESC,d.url"""
+        filtered = bool(model or manufacturer or category)
+        try:
+            page = max(1, int(params.get('page', ['1'])[0]))
+        except ValueError:
+            page = 1
+        if not filtered:
+            page = min(page, max(1, (count+24)//25))
+            rows = c.execute(sql+' LIMIT 25 OFFSET ?', ((page-1)*25,))
+        else:
+            rows = c.execute(sql)
+        results = []
+        total = 0
+        for url, updated, raw, pending in rows:
+            data = json.loads(raw)
+            if not filtered or matches(data, model, category, manufacturer):
+                total += 1
+                if not filtered or (page-1)*25 < total <= page*25:
+                    results.append((url,updated,data,pending))
+        if not filtered:
+            total = count
+        pages = max(1,(total+24)//25)
+        if page>pages:
+            return render(dict(params,page=[str(pages)]))
+    metrics_html = ''.join(f'<div><dt>{e(label)}</dt><dd>{e(str(value))}</dd></div>' for label,value in metrics)
+    until = blocked_until()
+    if until > time.time() and '429' not in message:
+        message = 'HTTP 429. Пауза до '+stamp(until)
+    if state['message'].startswith('Ошибка синхронизации'):
+        message = state['message']
     options = ''.join(f'<option value="{v}" {"selected" if category == v else ""}>{name}</option>' for v, name in [('', 'Все категории'), ('fridge', 'Холодильники'), ('freezer', 'Морозильники'), ('washer', 'Стиральные машины')])
     cards = []
-    for url, updated, data in results:
+    for url, updated, data, pending in results:
         def field(label, section=None):
             return '<br>'.join(e(v).replace('\n', '<br>') for v in values(data, label, section)) or '—'
         cards.append(f'''<article><h2><a href="{e(url, quote=True)}" target="_blank" rel="noopener">{field('Регистрационный номер', 'Сведения о документе')}</a></h2>
-        <p><b>Статус:</b> {field('Статус действия сертификата (декларации)')}</p>
+        <p>{"⚠ Ожидается перепроверка. " if pending else ""}<b>Статус при загрузке:</b> {field('Статус действия сертификата (декларации)')}</p>
         <p><b>Изготовитель:</b> {field('Наименование хозяйствующего субъекта', 'Изготовитель')}</p>
         <p><b>Наименование объекта:</b> {field('Наименование объекта оценки соответствия')}</p>
         <p><b>Идентификатор:</b> {field('Идентификатор объекта оценки соответствия')}</p>
@@ -182,8 +154,9 @@ def render(params):
         <p><b>Документы об испытаниях:</b> {field('Документ, подтверждающий соответствие')}</p>
         <p><b>Даты в карточке:</b> {e(' / '.join(data.get('headings', []))) or '—'}</p><small>Проверено: {e(updated)}</small></article>''')
     return f'''<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Реестр сертификатов</title>
-    <style>body{{font:16px system-ui;max-width:1000px;margin:auto;padding:20px;background:#f4f6f9;color:#203047}}h1{{font-size:28px}}form,.status,article{{background:white;padding:18px;border-radius:12px;margin:12px 0}}form{{display:flex;gap:12px;flex-wrap:wrap;align-items:end}}label{{display:grid;gap:5px;flex:1;min-width:180px}}input,select,button{{font:inherit;padding:10px;border:1px solid #aebaca;border-radius:6px;max-width:100%}}button{{background:#275f97;color:white;cursor:pointer}}article h2{{font-size:19px}}p{{line-height:1.4;overflow-wrap:anywhere}}small{{color:#586679}}</style>
-    <h1>Реестр сертификатов НСПС</h1><div class="status"><b>Пилот:</b> база может быть неполной. {e(state['message'])}<br>Соединение с API: {e(state.get('network', 'не проверено'))}<br>Всего документов: {len(rows)}. Для проверки откройте исходную карточку.</div>
+    <style>body{{font:16px system-ui;max-width:1000px;margin:auto;padding:20px;background:#f4f6f9;color:#203047}}h1{{font-size:28px}}form,.status,article{{background:white;padding:18px;border-radius:12px;margin:12px 0}}form{{display:flex;gap:12px;flex-wrap:wrap;align-items:end}}label{{display:grid;gap:5px;flex:1;min-width:180px}}input,select,button{{font:inherit;padding:10px;border:1px solid #aebaca;border-radius:6px;max-width:100%}}button{{background:#275f97;color:white;cursor:pointer}}article h2{{font-size:19px}}p{{line-height:1.4;overflow-wrap:anywhere}}small{{color:#586679}}dl{{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:12px}}dl div{{padding:10px;background:#f4f6f9;border-radius:8px}}dt{{font-size:14px;color:#44566a}}dd{{margin:6px 0 0;font-weight:bold}}</style>
+    <h1>Реестр сертификатов НСПС</h1><div class="status"><h2>Состояние синхронизации</h2>{e(message)} {e(warning)}
+    <dl>{metrics_html}</dl><small>Время по Минску. Всего документов: {count}. Поиск по загруженным карточкам. Пока идёт сверка, показатели могут быть неполными. Прогноз зависит от ограничений реестра.</small></div>
     <form method="post" action="update"><button type="submit" {"disabled" if state['running'] else ""}>Обновить из реестра</button></form>
     <form method="get"><label>Модель или часть модели<input name="model" value="{e(model, quote=True)}"></label><label>Изготовитель<input name="manufacturer" value="{e(manufacturer, quote=True)}"></label><label>Категория<select name="category">{options}</select></label><button>Найти</button></form>
     <p>Найдено: {total}. Страница {page} из {pages}.</p><form method="get"><input type="hidden" name="model" value="{e(model, quote=True)}"><input type="hidden" name="manufacturer" value="{e(manufacturer, quote=True)}"><input type="hidden" name="category" value="{e(category, quote=True)}"><button name="page" value="{page - 1}" {"disabled" if page <= 1 else ""}>Назад</button><button name="page" value="{page + 1}" {"disabled" if page >= pages else ""}>Вперёд</button></form>{''.join(cards) or '<p>Совпадений нет. Это не означает, что сертификат отсутствует.</p>'}</html>'''
@@ -204,32 +177,31 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path.rstrip('/') != '/update':
             self.send_error(404); return
-        start_collection()
+        start_collection(manual=True)
         self.send_response(303); self.send_header('Location', './'); self.end_headers()
 
 
-def start_collection():
+def start_collection(manual=False):
     with lock:
         if not state['running']:
             state.update(running=True, message='Загрузка запущена')
-            threading.Thread(target=run_collection, daemon=True).start()
+            threading.Thread(target=run_collection, args=(manual,), daemon=True).start()
 
 
 def scheduler():
     while True:
         schedule_changed.wait()
         schedule_changed.clear()
-        try:
-            hours = max(1, min(168, int(options().get('refresh_hours', 24))))
-        except (OSError, ValueError, TypeError):
-            hours = 24
         now = time.time()
-        delay = max(1, blocked_until() - now + 5) if blocked_until() > now else hours * 3600
+        until = blocked_until()
+        delay = max(1, state.get('due', now)-now, until-now+5 if until>now else 0)
         if not schedule_changed.wait(delay):
             start_collection()
 
 
 if __name__ == '__main__':
+    with db() as cursor:
+        initialize(cursor)
     threading.Thread(target=scheduler, daemon=True).start()
     start_collection()
     ThreadingHTTPServer(('0.0.0.0', int(os.environ.get('PORT', '8099'))), Handler).serve_forever()

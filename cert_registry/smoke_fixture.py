@@ -5,7 +5,8 @@ from urllib.parse import parse_qs, urlsplit
 import xml.etree.ElementTree as ET
 
 import app
-import collector
+import registry_sync as sync
+import time
 
 LIST = '''<response><items><item><documents_id>2999539</documents_id></item></items>
 <_meta><totalCount>1</totalCount><pageCount>1</pageCount><currentPage>1</currentPage><perPage>100</perPage></_meta></response>'''
@@ -35,18 +36,22 @@ def fake_fetch(url):
 
 with tempfile.TemporaryDirectory() as tmp:
     app.DB = str(Path(tmp) / 'certificates.sqlite3')
-    collector.CURSOR_FILE = Path(tmp) / 'cursor.json'
-    found, errors = collector.collect(app.save, 100, print, fetch=fake_fetch)
-    assert not errors, errors
-    assert found == {'2999539'}, found
+    now = time.time()
+    for _ in range(4):
+        now, message = sync.tick(app.db, app.persist, fake_fetch, 24, 100, clock=lambda:now)
+        assert 'Ошибка' not in message, message
     html = app.render({'model': ['U8F082'], 'manufacturer': ['smeg'], 'category': ['freezer']})
     assert 'BY/112 03.13. 003.02 04296' in html and 'U8F082DF1' in html
     assert 'протокол испытаний' in html and 'Найдено: 1' in html
-    collector.collect(app.save, 100, print, fetch=fake_fetch)
+    assert 'Состояние синхронизации' in html and 'Действуют по известному статусу' in html
+    for _ in range(3):
+        now, message = sync.tick(app.db, app.persist, fake_fetch, 24, 100, clock=lambda:now)
+        assert 'Ошибка' not in message, message
+    assert len(requests) == 7
     with app.db() as cursor:
         cursor.execute('SELECT count(*) FROM cert_registry_documents')
         assert cursor.fetchone()[0] == 1
         cursor.execute('SELECT raw_xml FROM cert_registry_raw_xml')
         assert 'U8F082DF1' in cursor.fetchone()[0]
-    assert sum('/tsouz-certifs/2999539' in url for url in requests) == 2
+    assert sum('/tsouz-certifs/2999539' in url for url in requests) == 1
 print('Structured import, model search and repeat import passed')

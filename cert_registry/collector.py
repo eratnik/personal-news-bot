@@ -30,7 +30,7 @@ def get_xml(url):
     if delay > 0:
         time.sleep(delay)
     _last_request = time.monotonic()
-    request = Request(url, headers={'Accept': 'application/xml, text/xml;q=0.9', 'User-Agent': 'CertRegistry/0.1.8'})
+    request = Request(url, headers={'Accept': 'application/xml, text/xml;q=0.9', 'User-Agent': 'CertRegistry/0.2.0'})
     opener = build_opener(ApiRedirects(), HTTPSHandler(context=registry_tls_context()))
     try:
         with opener.open(request, timeout=60) as response:

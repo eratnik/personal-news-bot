@@ -2588,6 +2588,14 @@ def registry_matches_view(name):
             f'<ul>{entries}</ul></section>')
 
 
+def favicon_link():
+    try:
+        icon = Path(__file__).with_name('icon.png').read_bytes()
+    except OSError:
+        return ''
+    return '<link rel="icon" type="image/png" href="data:image/png;base64,' + base64.b64encode(icon).decode('ascii') + '">'
+
+
 def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     render_form = partial(form, token=csrf_token)
     search = query.get("q", [""])[0].strip()[:120]
@@ -3415,6 +3423,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         else:
             content = inventory_views.summary(stock_snapshot, stock_category, query, csrf_token)
     return f"""<!doctype html><html lang="ru"><meta charset="utf-8">
+    {favicon_link()}
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <title>Монитор закупок</title><style>
     *{{box-sizing:border-box}} body{{margin:0;background:#f1f5f4;color:#182d28;font:16px system-ui,sans-serif}}
@@ -3578,7 +3587,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         if self.editor:
-            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; "
+            self.send_header("Content-Security-Policy", "default-src 'none'; img-src data:; style-src 'unsafe-inline'; "
                              f"script-src 'sha256-{COMMENT_SCRIPT_HASH}' 'sha256-{WATCH_SCRIPT_HASH}' 'sha256-{NAME_SCRIPT_HASH}'; connect-src 'self'; "
                              "form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
         self.send_header("Content-Length", str(len(content)))
@@ -4433,6 +4442,7 @@ class EditorHandler(Handler):
         token = secrets.token_urlsafe(32)
         alert = f'<p role="alert">{esc(error)}</p>' if error else ""
         content = f"""<!doctype html><html lang="ru"><meta charset="utf-8">
+        {favicon_link()}
         <meta name="viewport" content="width=device-width,initial-scale=1">
         <title>Вход · Монитор закупок</title><style>
         body{{font:16px system-ui,sans-serif;background:#f1f5f4;color:#182d28;margin:0;padding:24px}}
@@ -4447,7 +4457,7 @@ class EditorHandler(Handler):
         self.send_response(status)
         self.set_cookie(EDITOR_LOGIN, token, 600)
         self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; "
+        self.send_header("Content-Security-Policy", "default-src 'none'; img-src data:; style-src 'unsafe-inline'; "
                          "form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cache-Control", "no-store")

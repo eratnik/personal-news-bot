@@ -3,10 +3,14 @@ import os
 import ssl
 import tempfile
 import unittest
+from unittest.mock import patch
+from email.message import Message
+from types import SimpleNamespace
 
 tmp = tempfile.TemporaryDirectory()
 os.environ['CERT_REGISTRY_DB'] = os.path.join(tmp.name, 'test.sqlite3')
 import app
+import api_bridge
 
 
 def item(section, label, value):
@@ -14,6 +18,33 @@ def item(section, label, value):
 
 
 class RegistryTest(unittest.TestCase):
+    def test_api_bridge_restricts_destinations_and_forwards_response(self):
+        self.assertTrue(api_bridge.allowed_url('https://api.belgiss.by/nsps/example'))
+        for url in ('http://api.belgiss.by/x', 'https://api.belgiss.by.evil.test/x',
+                    'https://user@api.belgiss.by/x', 'https://api.belgiss.by:444/x'):
+            self.assertFalse(api_bridge.allowed_url(url))
+        with self.assertRaises(ValueError):
+            api_bridge.ApiRedirects().redirect_request(None, None, 302, '', {}, 'https://evil.test/')
+        class FakeResponse:
+            status = 200
+            headers = Message()
+            headers['Content-Type'] = 'application/json'
+            headers['Access-Control-Allow-Origin'] = 'https://tsouz.belgiss.by'
+            def __enter__(self): return self
+            def __exit__(self, *_): pass
+            def read(self, _): return b'{"ok":true}'
+        class Route:
+            request = SimpleNamespace(url='https://api.belgiss.by/nsps/example', method='GET',
+                                      headers={'accept': 'application/json'}, post_data_buffer=None)
+            def fulfill(self, **kwargs): self.result = kwargs
+            def abort(self, *_): self.result = 'aborted'
+        route = Route()
+        with patch.object(api_bridge, 'build_opener', return_value=SimpleNamespace(open=lambda *_a, **_kw: FakeResponse())):
+            api_bridge.forward(route)
+        self.assertEqual(route.result['status'], 200)
+        self.assertEqual(route.result['body'], b'{"ok":true}')
+        self.assertEqual(route.result['headers']['Access-Control-Allow-Origin'], 'https://tsouz.belgiss.by')
+
     def test_tls_verifies_hostname_and_complete_chain(self):
         context = app.registry_tls_context()
         self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)

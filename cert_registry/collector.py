@@ -1,6 +1,7 @@
 """Read the public rendered registry. Never treat missing data as a negative result."""
 import time
 from urllib.parse import urljoin, urlsplit
+from api_bridge import forward
 
 BASE = 'https://tsouz.belgiss.by/'
 SEARCH = BASE + '#!/nsps/certifs'
@@ -14,8 +15,10 @@ def collect(save, limit, progress):
     errors = []
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True, args=['--no-sandbox'])
-        page = browser.new_page()
-        detail = browser.new_page()
+        context = browser.new_context()
+        context.route('https://api.belgiss.by/**', forward)
+        page = context.new_page()
+        detail = context.new_page()
         failures = []
         def remember_response(response):
             if response.status >= 400:
@@ -32,6 +35,7 @@ def collect(save, limit, progress):
         detail.set_default_timeout(45000)
         try:
             for term in TERMS:
+                progress(f'Поиск в реестре: {term}')
                 failures.clear()
                 http_status = None
                 try:

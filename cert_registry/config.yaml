@@ -1,6 +1,6 @@
 name: "Реестр сертификатов"
 description: "Поиск документов НСПС на бытовую технику"
-version: "0.1.5"
+version: "0.1.6"
 slug: cert_registry
 arch:
   - amd64

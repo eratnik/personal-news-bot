@@ -11,12 +11,12 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 from urllib.request import urlopen
 from urllib.error import HTTPError, URLError
 
 from collector import collect
+from api_bridge import registry_tls_context
 
 OPTIONS = os.environ.get('CERT_REGISTRY_OPTIONS', '/data/options.json')
 DB = os.environ.get('CERT_REGISTRY_DB', '/data/certificates.sqlite3')
@@ -47,15 +47,6 @@ def save(url, data):
     with db() as c:
         c.execute('INSERT INTO cert_registry_documents (url, updated, data) VALUES (?, ?, ?) ON CONFLICT(url) DO UPDATE SET updated=excluded.updated, data=excluded.data',
                   (url, datetime.now(timezone.utc).isoformat(), json.dumps(data, ensure_ascii=False)))
-
-
-def registry_tls_context():
-    context = ssl.create_default_context()
-    if hasattr(ssl, 'VERIFY_X509_PARTIAL_CHAIN'):
-        context.verify_flags &= ~ssl.VERIFY_X509_PARTIAL_CHAIN
-    context.load_verify_locations(cafile=str(Path(__file__).with_name('globalsign-r46-root.pem')))
-    context.load_verify_locations(cafile=str(Path(__file__).with_name('globalsign-r46-intermediate.pem')))
-    return context
 
 
 def check_api():

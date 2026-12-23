@@ -3,8 +3,13 @@ import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from email.message import Message
+from types import SimpleNamespace
+from unittest.mock import patch
+from playwright.sync_api import sync_playwright
 
 import app
+import api_bridge
 import collector
 
 HTML = '''<!doctype html><meta charset="utf-8"><div id="root"></div><script>
@@ -62,3 +67,22 @@ with tempfile.TemporaryDirectory() as tmp:
         assert cursor.fetchone()[0] == 13
     print('Fixture import, pagination, search and repeat import passed')
 server.shutdown()
+
+class ApiResponse:
+    status = 200
+    headers = Message()
+    headers['Content-Type'] = 'text/html; charset=utf-8'
+    def __enter__(self): return self
+    def __exit__(self, *_): pass
+    def read(self, _): return b'<html><body>Verified API bridge</body></html>'
+
+with patch.object(api_bridge, 'build_opener', return_value=SimpleNamespace(open=lambda *_a, **_kw: ApiResponse())):
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True, args=['--no-sandbox'])
+        context = browser.new_context()
+        context.route('https://api.belgiss.by/**', api_bridge.forward)
+        page = context.new_page()
+        response = page.goto('https://api.belgiss.by/tsouz/applicant-type')
+        assert response.status == 200 and 'Verified API bridge' in page.locator('body').inner_text()
+        browser.close()
+print('Browser API bridge passed')

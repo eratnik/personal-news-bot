@@ -51,6 +51,8 @@ vm.createContext(renderContext);
 vm.runInContext(source.slice(renderStart,renderEnd),renderContext);
 renderContext.renderDashboard();
 assert(element('#workspace').innerHTML.includes('План пора обновить'));
+assert(element('#workspace').innerHTML.includes('только последний сохранённый план'));
+assert(element('#workspace').innerHTML.includes('до даты нового плана'));
 view.dashboard[0].plan.plan_day='2025-12-17';
 renderContext.renderDashboard();
 assert(element('#workspace').innerHTML.includes('План устарел'));

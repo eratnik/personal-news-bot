@@ -786,6 +786,23 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(self.client.post('/api/import/plans?apply=true',headers=self.admin).status_code,422)
             self.assertEqual(self.client.post('/api/import/plans?apply=true&plan_day=2026-01-17',headers=self.admin).status_code,422)
 
+    def test_new_plan_replaces_previous_rate_for_entire_calculation(self):
+        package=self.package_and_product()
+        with patch.object(app,'local_now',return_value=datetime(2026,1,31)):
+            self.client.post('/api/stocktakes',headers=self.worker,json={'day':'2026-01-01','items':[{'packaging_id':package,'quantity':2000}]})
+            with app.database() as db:
+                db.execute("UPDATE packaging SET monthly_consumption='300' WHERE id=?",(package,))
+                db.execute('INSERT INTO mp_plans(imported_at,packaging_id,ozon,wb,plan_day) VALUES(?,?,?,?,?)',('2026-01-01',package,'1800','0','2026-01-01'))
+            old=self.client.get('/api/dashboard',headers=self.admin).json()[0]
+            self.assertEqual(float(old['forecast_current']),800)
+            with app.database() as db:
+                db.execute('INSERT INTO mp_plans(imported_at,packaging_id,ozon,wb,plan_day) VALUES(?,?,?,?,?)',('2026-01-31',package,'450','0','2026-01-31'))
+            current=self.client.get('/api/dashboard',headers=self.admin).json()[0]
+            self.assertEqual(float(current['forecast_current']),1700)
+            self.assertEqual(float(current['forecast']),1250)
+            self.assertEqual(current['forecast_date'],'2026-03-17')
+            self.assertEqual(len(self.client.get('/api/plan-history',headers=self.admin).json()),2)
+
     def test_zero_plan_matches_absent_plan_in_dashboard_and_orders_export(self):
         package=self.package_and_product()
         with patch.object(app,'local_now',return_value=datetime(2026,12,21)):

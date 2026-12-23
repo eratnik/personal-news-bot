@@ -4,12 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Учёт упаковки</title>
+  <link rel="icon" type="image/png" href="static/favicon.png?v=__APP_VERSION__">
   <link rel="stylesheet" href="static/app.css?v=__APP_VERSION__">
 </head>
 <body>
   <main id="login-view" class="login-wrap" hidden>
     <form id="login-form" class="login-card">
-      <div class="brand-mark">▦</div>
+      <img class="brand-mark" src="static/favicon.png?v=__APP_VERSION__" alt="">
       <h1>Учёт упаковки</h1>
       <p class="muted">Войдите под своей учётной записью</p>
       <label>Логин<input name="login" autocomplete="username" required></label>
@@ -21,7 +22,7 @@
   </main>
   <div id="app-view" hidden>
     <header class="topbar">
-      <div class="brand"><span class="brand-mark">▦</span><span>Учёт упаковки</span></div>
+      <div class="brand"><img class="brand-mark" src="static/favicon.png?v=__APP_VERSION__" alt=""><span>Учёт упаковки</span></div>
       <div class="top-actions">
         <span id="user-name" class="user-name"></span>
         <button data-view="audit" data-permission="audit" title="Журнал изменений" aria-label="Журнал изменений" hidden>log</button>

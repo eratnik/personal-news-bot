@@ -772,7 +772,7 @@ class IntegrationTests(unittest.TestCase):
                 db.execute('INSERT INTO mp_plans(imported_at,packaging_id,ozon,wb,plan_day) VALUES(?,?,?,?,?)',(imported,package,ozon,wb,day))
         with patch.object(app,'local_now',return_value=datetime(2026,1,10)):
             endpoint=f'/api/packaging/{package}/forecast-details'
-            self.assertEqual(self.client.get(endpoint).status_code,401)
+            self.assertEqual(self.client.get(endpoint).status_code,403)
             response=self.client.get(endpoint,headers=self.worker)
             self.assertEqual(response.status_code,200)
             detail=response.json();calc=detail['calculation'];dashboard=self.client.get('/api/dashboard',headers=self.worker).json()[0]

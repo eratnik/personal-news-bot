@@ -1,4 +1,6 @@
 import html
+import quality
+import alerts
 import json
 import os
 import sqlite3
@@ -103,6 +105,7 @@ def render(params):
             metrics, warning, message = [], 'Проверьте журнал приложения.', 'Статистика недоступна'
         count = c.execute('SELECT count(*) FROM cert_registry_documents').fetchone()[0]
         total,pages,page,results = query(c,filters,page,stamp_iso(now))
+        histories={row[0]:quality.render_history(c,row[0],stamp) for row in results}
         kinds = [row[0] for row in c.execute("SELECT DISTINCT kind FROM registry_catalog WHERE kind<>'' ORDER BY kind LIMIT 100")]
     kind_options = ''.join(f'<option value="{e(x)}"></option>' for x in kinds)
     hidden = ''.join(f'<input type="hidden" name="{key}" value="{e(value)}">' for key,value in filters.items() if value)
@@ -147,7 +150,7 @@ def render(params):
             {hint}<p><b>Наименование объекта:</b> {field('Наименование объекта оценки соответствия')}</p>
             <p><b>Вид объекта:</b> {field(KIND)}</p>
             <p><b>Дата регистрации:</b> {e(data['headings'][0] or '—')} · <b>По:</b> {e(data['headings'][1] or '—')}</p>
-            <small>Список проверен {stamp(seen)}</small>{issue}{action}</article>""")
+            <small>Список проверен {stamp(seen)}</small>{issue}{action}{histories[url]}</article>""")
             continue
         cards.append(f'''<article><h2><a href="{e(url, quote=True)}" target="_blank" rel="noopener">{field('Регистрационный номер', 'Сведения о документе')}</a></h2>
         <p><strong class="{validity}">{labels[validity]}</strong> {"⚠ Ожидается перепроверка. " if pending else ""}<b>Статус при загрузке:</b> {field('Статус действия сертификата (декларации)')}</p>
@@ -161,12 +164,12 @@ def render(params):
         <p><b>Вид объекта:</b> {field(KIND)}</p>
         <p><b>Другие сведения:</b> {field('Иная дополнительная информация')}</p>
         <p><b>Документы об испытаниях:</b> {field('Документ, подтверждающий соответствие')}</p>
-        <p><b>Даты в карточке:</b> {e(' / '.join(data.get('headings', []))) or '—'}</p><small>Карточка проверена {stamp(datetime.fromisoformat(updated).timestamp())} · список {stamp(seen)}</small>{issue}</article>''')
+        <p><b>Даты в карточке:</b> {e(' / '.join(data.get('headings', []))) or '—'}</p><small>Карточка проверена {stamp(datetime.fromisoformat(updated).timestamp())} · список {stamp(seen)}</small>{issue}{histories[url]}</article>''')
     return f'''<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Реестр сертификатов</title>
     <style>body{{font:16px system-ui;max-width:1000px;margin:auto;padding:20px;background:#f4f6f9;color:#203047}}h1{{font-size:28px}}form,.status,article{{background:white;padding:18px;border-radius:12px;margin:12px 0}}form{{display:flex;gap:12px;flex-wrap:wrap;align-items:end}}label{{display:grid;gap:5px;flex:1;min-width:180px}}input,select,button{{font:inherit;padding:10px;border:1px solid #aebaca;border-radius:6px;max-width:100%}}button{{background:#275f97;color:white;cursor:pointer}}article h2{{font-size:19px}}p{{line-height:1.4;overflow-wrap:anywhere}}small{{color:#586679}}dl{{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:12px}}dl div{{padding:10px;background:#f4f6f9;border-radius:8px}}dt{{font-size:14px;color:#44566a}}dd{{margin:6px 0 0;font-weight:bold}}*{{box-sizing:border-box}}.status{{font-size:13px;padding:10px 14px}}summary{{cursor:pointer;font-weight:600}}.status form{{margin:6px 0 0;padding:0}}.status dt,.status small{{font-size:12px}}.status dl{{gap:6px}}.status dl div{{padding:7px}}.filters{{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}}label,input,select{{min-width:0;width:100%}}.filters div{{display:flex;align-items:center;gap:15px}}.nav{{align-items:center;padding:10px 14px}}.nav span{{margin-right:auto}}button:disabled{{opacity:.45;cursor:default}}.active{{color:#166749}}.inactive{{color:#9e342b}}.unknown{{color:#845100}}article{{overflow-wrap:anywhere}}a{{color:#225d92}}@media(max-width:720px){{body{{padding:10px}}.filters{{grid-template-columns:1fr}}h1{{font-size:23px}}.nav span{{width:100%}}}}.urgent{{padding:0;margin:10px 0 0}}.urgent button{{font-size:14px}}.status dd{{overflow-wrap:anywhere}}.status dl>div:last-child{{grid-column:1/-1}}.filters div{{flex-wrap:wrap}}.match{{padding:8px 12px;background:#edf5ff;border-left:3px solid #275f97;font-size:14px}}</style>
     <h1>Реестр сертификатов НСПС</h1><details class="status"><summary>Состояние синхронизации · загружено {count}</summary><p>{e(message)} {e(warning)}</p>
     <dl>{metrics_html}</dl><small>Время по Минску. Полных карточек: {count}. Пока идёт сверка, показатели могут быть неполными. Прогноз зависит от ограничений реестра.</small>
-    <form method="post" action="update"><button type="submit" {"disabled" if state['running'] else ""}>Обновить из реестра</button></form></details>
+    <p><a href="notifications">Настроить уведомление о простое</a></p><form method="post" action="update"><button type="submit" {"disabled" if state['running'] else ""}>Обновить из реестра</button></form></details>
     <form method="get" class="filters">
     <label>Модель или часть модели<input name="model" value="{e(model)}"></label>
     <label>Изготовитель<input name="manufacturer" value="{e(manufacturer)}"></label>
@@ -185,6 +188,16 @@ def render(params):
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urlparse(self.path)
+        if parsed.path.rstrip('/')=='/notifications':
+            with db() as c:
+                body=alerts.automation(c).encode()
+            self.send_response(200)
+            self.send_header('Cache-Control','no-store')
+            self.send_header('Content-Type','text/html; charset=utf-8')
+            self.send_header('Content-Length',str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if parsed.path.rstrip('/') not in ('', '/index.html'):
             self.send_error(404); return
         try:
@@ -252,6 +265,7 @@ def scheduler():
 if __name__ == '__main__':
     with db() as cursor:
         initialize(cursor)
+    threading.Thread(target=alerts.monitor,args=(db,),daemon=True).start()
     threading.Thread(target=scheduler, daemon=True).start()
     start_collection()
     ThreadingHTTPServer(('0.0.0.0', int(os.environ.get('PORT', '8099'))), Handler).serve_forever()

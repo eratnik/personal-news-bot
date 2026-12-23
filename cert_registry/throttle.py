@@ -32,7 +32,8 @@ def record(c,s,now,result,operation):
             # Do not keep probing a speed that has recently caused throttling.
             failed = c.execute("""SELECT max(spacing) FROM registry_requests
                            WHERE result='429' AND ts>=?""",(now-DAY,)).fetchone()[0] or 0
-            floor = max(30,failed+10)
+            first=c.execute('SELECT min(ts) FROM registry_requests').fetchone()[0]
+            floor = max(90 if now-first<DAY else 30,failed+10)
             s.update(successes=0,strikes=0,interval=min(s['interval'],max(floor,int(s['interval']*.95))))
     elif result=='429':
         previous = c.execute("""SELECT count(*) FROM registry_requests

@@ -149,11 +149,18 @@ class QueueTest(unittest.TestCase):
             s=sync.load(c)
             self.assertEqual((s['term'],s['page'],s['last_scan']),(0,1,0))
 
+    def scan_page(self,root):
+        with app.db() as c:
+            s=sync.load(c)
+            sync.scan(c,s,root,self.now,10000,24)
+            sync.store(c,s)
+        self.now+=90
+
     def test_10000_cached_and_25_changed(self):
         for term, size in enumerate([5000,3000,2000]):
             for n in range(size//100):
                 first = [0,5000,8000][term]+100*n
-                self.step(lambda _:page({i:'01' for i in range(first,first+100)},n+1,size//100))
+                self.scan_page(page({i:'01' for i in range(first,first+100)},n+1,size//100))
         self.assertEqual(self.metrics()['Осталось загрузить'],10000)
         with app.db() as c:
             c.execute('UPDATE registry_queue SET checked=?,pending=0',(self.now,))
@@ -161,6 +168,6 @@ class QueueTest(unittest.TestCase):
         for term,size in enumerate([5000,3000,2000]):
             for n in range(size//100):
                 first = [0,5000,8000][term]+100*n
-                self.step(lambda _:page({i:'03' if i<25 else '01' for i in range(first,first+100)},n+1,size//100))
+                self.scan_page(page({i:'03' if i<25 else '01' for i in range(first,first+100)},n+1,size//100))
         self.assertEqual(self.metrics()['В очереди с учётом перепроверок'],25)
 

@@ -1,5 +1,6 @@
 """Persistent listing scan and priority queue. Each tick issues at most one HTTP request."""
 import json
+import quality
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
@@ -64,6 +65,7 @@ def initialize(c):
     c.execute('CREATE TABLE IF NOT EXISTS registry_control(id INTEGER PRIMARY KEY, data TEXT)')
     c.execute('CREATE INDEX IF NOT EXISTS queue_retry ON registry_queue(retry) WHERE pending=1')
     migrate(c)
+    quality.initialize(c)
     c.execute('CREATE INDEX IF NOT EXISTS queue_priority ON registry_queue(urgent,retry,url) WHERE pending=1 AND urgent>0')
     c.execute('CREATE INDEX IF NOT EXISTS queue_ready ON registry_queue(retry,checked,changed,code,begins,expires,discovered,url) WHERE pending=1')
     if c.execute('SELECT 1 FROM registry_control WHERE id=1').fetchone():
@@ -115,9 +117,12 @@ def scan(c, s, root, now, limit, hours, quick=False):
             (entries and int(pages) < cursor['page']) or (not entries and int(pages) >= cursor['page'])):
         raise ValueError('Некорректная страница списка')
     if not quick and s['term'] == 0 and s['page'] == 1:
+        s.update(skipped=0,suspect=False,force_all=s.pop('force_next',False) or now-s.get('last_complete',0)>=30*DAY)
         s['warning'] = ''
         s['scan_start'] = now
         s['scan_errors'] = 0
+    quality.validate_list(c,s,now,root,entries,cursor['term'],cursor['page'])
+    info, same, digests = [], [], []
     if entries:
         s['tags'] = ', '.join(sorted({n.tag for n in entries[0].iter()}))[:650]
     for entry in entries[:max(0, limit - cursor['count'])]:
@@ -129,9 +134,22 @@ def scan(c, s, root, now, limit, hours, quick=False):
         # Compare all fields, including any newly introduced by the registry.
         xml = ET.canonicalize(ET.tostring(entry, encoding='unicode'), strip_text=True)
         code, start, end = status(entry)
-        old = c.execute('SELECT checked,listing FROM registry_queue WHERE url=?',(url,)).fetchone()
+        info.append((code,start,end))
+        digest=quality.checksum(xml)
+        old=c.execute('SELECT checked,checksum FROM registry_queue LEFT JOIN registry_digest USING(url) WHERE url=?',(url,)).fetchone()
         if old:
-            previous = True
+            previous=True
+            if old[1]==digest:
+                same.append((now,url))
+                continue
+        digests.append((url,digest))
+        if old:
+            before=c.execute('SELECT listing FROM registry_queue WHERE url=?',(url,)).fetchone()[0]
+            if before and before!=xml:
+                quality.listing_history(c,url,now,before,entry,status)
+            if before==xml:
+                same.append((now,url))
+                continue
         c.execute("""INSERT INTO registry_queue(url,listing,code,begins,expires,discovered,seen)
                      VALUES(?,?,?,?,?,?,?)
                      ON CONFLICT(url) DO UPDATE SET
@@ -144,8 +162,10 @@ def scan(c, s, root, now, limit, hours, quick=False):
                      begins=COALESCE(NULLIF(excluded.begins,''),begins),
                      expires=COALESCE(NULLIF(excluded.expires,''),expires)""",
                   (url, xml, code, start, end, now, now, now-hours*3600))
-        if not old or (not old[0] and old[1]!=xml):
+        if not old or not old[0]:
             index_preview(c,url,now,entry,(code,start,end))
+    c.executemany('UPDATE registry_queue SET seen=? WHERE url=?',same)
+    c.executemany('INSERT OR REPLACE INTO registry_digest VALUES(?,?)',digests)
     cursor['count'] += len(entries)
     if quick:
         s['message'] = f"Проверка новых записей «{TERMS[cursor['term']]}», страница {cursor['page']}"
@@ -161,9 +181,11 @@ def scan(c, s, root, now, limit, hours, quick=False):
                 s['last_quick']=now
             s.update(quick_due=now+6*3600,quick=None)
         return
+    c.execute('INSERT OR REPLACE INTO registry_pages VALUES(?,?,?)',
+              (s['term'],s['page'],quality.page_due(info,now)))
     s['message'] = f"Список «{TERMS[s['term']]}», страница {s['page']} из {pages}"
     if s['page'] < int(pages) and s['count'] < limit:
-        s['page'] += 1
+        s['page']=quality.next_page(c,s,now,s['term'],s['page']+1,int(pages),limit)
         return
     if s['count'] > limit or s['page'] < int(pages):
         s['warning'] += f" Достигнут лимит {limit} для «{TERMS[s['term']]}»."
@@ -172,7 +194,10 @@ def scan(c, s, root, now, limit, hours, quick=False):
         s.update(term=0, scan_due=now+hours*3600, last_scan=now, quick_due=now+6*3600,quick=None)
         if s['scan_errors']:
             s['warning'] += f" Пропущено строк без корректного идентификатора НСПС: {s['scan_errors']}."
-        if not s['warning']:
+        if s.get('suspect'):
+            s['warning']+=' Требуется контрольная сверка объёма.'
+            s['force_next']=True
+        if not s['warning'] and not s.get('skipped'):
             s['last_complete'] = now
             # A missing row is not proof of revocation. Verify it directly.
             c.execute("""UPDATE registry_queue SET pending=1 WHERE (seen IS NULL OR seen<?)
@@ -195,6 +220,13 @@ def work(c, s, now):
             cursor = s
         else:
             cursor = None
+        slot='D'
+        if cursor is s and not s['last_scan']:
+            cycle='LLLDLDLDLR'
+            slot=cycle[s.get('slot',0)]
+            s['slot']=(s.get('slot',0)+1)%len(cycle)
+            if slot!='L' and c.execute('SELECT 1 FROM registry_queue WHERE pending=1 AND retry<=? LIMIT 1',(now,)).fetchone():
+                cursor=None
         if cursor is not None:
             query = urlencode([('page', cursor['page']), ('per-page', 100), ('sort', '-certdecltr_id'),
                                ('filter[ProductName][like][]', TERMS[cursor['term']]), ('query[nsps]', '1')])
@@ -202,7 +234,7 @@ def work(c, s, now):
         today = stamp_iso(now)
         row = c.execute("""SELECT q.url FROM registry_queue q LEFT JOIN registry_catalog a USING(url)
             WHERE pending=1 AND retry<=:now
-            ORDER BY CASE WHEN q.changed>checked AND checked>0 THEN 0
+            ORDER BY CASE WHEN :slot='R' AND (checked>0 OR q.failures>0) THEN -1 WHEN q.changed>checked AND checked>0 THEN 0
                           WHEN checked>0 THEN 7
                           WHEN q.expires<>'' AND q.expires<:today THEN 6
                           WHEN q.code='01' AND q.begins<=:today THEN
@@ -211,7 +243,7 @@ def work(c, s, now):
                                  WHEN a.kind LIKE '%парти%' THEN 3 ELSE 4 END
                           WHEN q.code='03' THEN 6 ELSE 5 END,
                      a.registered DESC, checked, q.discovered, q.rowid LIMIT 1""",
-                        dict(now=now,today=today,recent=stamp_iso(now-7*DAY),since=now-DAY,
+                        dict(slot=slot,now=now,today=today,recent=stamp_iso(now-7*DAY),since=now-DAY,
                              first=s.get('first_scan',now))).fetchone()
     if row:
         identifier = row[0].split('/')[-2]
@@ -235,12 +267,23 @@ def detail(c, url, root, now, save):
     if text(root, 'documents_id') != url.split('/')[-2] or text(root, 'nsps') != '1':
         raise ValueError('Идентификатор или тип карточки не совпадает')
     data = parse_detail(root)
+    if not any(f['label'] in ('Наименование объекта оценки соответствия','Идентификатор объекта оценки соответствия','Наименование единицы объекта оценки соответствия') for f in data['fields']):
+        raise ValueError('Пустая карточка без объекта или идентификатора. Исходная запись сохранена')
     old = c.execute('SELECT data FROM cert_registry_documents WHERE url=?', (url,)).fetchone()
     try:
         different = old and json.loads(old[0]) != {k:v for k,v in data.items() if k!='raw_xml'}
     except ValueError:
         different = True
-    save(c, url, data, now)
+    if different:
+        try:
+            quality.history(c,url,now,'Карточка',json.loads(old[0]),data)
+        except (ValueError,TypeError,AttributeError,KeyError):
+            quality.event(c,now,'Восстановлена повреждённая карточка')
+    if not old or different:
+        save(c,url,data,now)
+    else:
+        c.execute('UPDATE cert_registry_documents SET updated=? WHERE url=?',(datetime.fromtimestamp(now,timezone.utc).isoformat(),url))
+        c.execute('UPDATE cert_registry_raw_xml SET raw_xml=? WHERE url=? AND raw_xml<>?',(data['raw_xml'],url,data['raw_xml']))
     c.execute("""UPDATE registry_queue SET checked=?, code=?, begins=?, expires=?, pending=0,
                  retry=0, urgent=0, failures=0, error='', changed=CASE WHEN ? THEN ? ELSE changed END WHERE url=?""",
               (now, *status(root.find('certdecltr_ConformityDocDetails')), bool(different), now, url))
@@ -260,12 +303,20 @@ def tick(db, save, fetch, hours, limit, manual=False, clock=time.time):
             store(c,s)
             return s['next_request'],s['message']
         store(c,s)
+        quality.sample_size(c,now)
+        if manual:
+            if s['scan_due']>now:
+                s['force_next']=True
+            else:
+                s['force_all']=True
+                store(c,s)
         if manual and s['scan_due'] > now:
             s['scan_due'] = 0
             store(c, s)
         due = next_time(c, s, now)
         if due > now:
             return due, s['message']
+        previous_slot=s.get('slot',0)
         endpoint, url, quick = work(c, s, now)
         op = "detail" if url else ("quick" if quick else "list")
         if not endpoint:
@@ -301,7 +352,9 @@ def tick(db, save, fetch, hours, limit, manual=False, clock=time.time):
     except RateLimited:
         with db() as c:
             s = load(c)
+            s['slot']=previous_slot
             record(c,s,clock(),'429',op)
+            quality.event(c,clock(),'HTTP 429 · '+op)
             pause = max(blocked_until(),clock()+900*2**(s['strikes']-1))
             s.update(next_request=pause,message='HTTP 429. Автоматическая пауза до '+stamp(pause))
             store(c,s)
@@ -310,6 +363,7 @@ def tick(db, save, fetch, hours, limit, manual=False, clock=time.time):
             s = load(c)
             record(c,s,clock(),'error',op)
             s['message'] = f'Ошибка {type(exc).__name__}: {str(exc)[:180]}'
+            quality.event(c,clock(),(url or op)+' · '+s['message'])
             if url:
                 c.execute('UPDATE registry_queue SET retry=?+min(82800,3600*failures*failures),failures=failures+1,error=? WHERE url=?',
                           (clock()+3600, s['message'],url))
@@ -338,7 +392,11 @@ def stats(c, now):
         (today,today,now-DAY,now-DAY)).fetchone()
     due = next_time(c,s,now)
     eta = estimate(c,now,due,missing,s,stamp)
-    extra = counters(c,now)
+    extra = counters(c,now)+quality.metrics(c,s,now,stamp)
+    if eta.startswith('около '):
+        from datetime import datetime as DateTime
+        target=DateTime.strptime(eta[6:],'%d.%m.%Y %H:%M:%S').replace(tzinfo=MINSK)
+        extra.append(('Осталось дней',round(max(0,target.timestamp()-now)/DAY,1)))
     if s.get('list_fault'):
         extra.append(('Повтор страницы '+stamp(s['list_retry']),s['list_fault']))
     if (pending or s['scan_due']<=now) and now-max(s['last_ok'],s['started'])>6*3600:

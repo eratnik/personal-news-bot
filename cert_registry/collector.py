@@ -22,7 +22,7 @@ class RateLimited(Exception):
     pass
 
 
-def get_xml(url):
+def get_xml(url, metadata=None):
     global _last_request
     if blocked_until() > time.time():
         raise RateLimited('Сохраняется пауза после HTTP 429')
@@ -30,10 +30,13 @@ def get_xml(url):
     if delay > 0:
         time.sleep(delay)
     _last_request = time.monotonic()
-    request = Request(url, headers={'Accept': 'application/xml, text/xml;q=0.9', 'User-Agent': 'CertRegistry/0.2.1'})
+    request = Request(url, headers={'Accept': 'application/xml, text/xml;q=0.9', 'User-Agent': 'CertRegistry/0.3.0'})
     opener = build_opener(ApiRedirects(), HTTPSHandler(context=registry_tls_context()))
     try:
         with opener.open(request, timeout=60) as response:
+            if metadata is not None:
+                metadata.extend(k for k in ('ETag','Last-Modified','X-RateLimit-Limit','X-RateLimit-Remaining')
+                                if response.headers.get(k))
             data = response.read(MAX_BYTES + 1)
     except HTTPError as exc:
         if exc.code == 429:
@@ -195,3 +198,21 @@ def collect(save, limit, progress, fetch=get_xml, already_saved=None, refresh_ho
             write_cursor(cursor)
     CURSOR_FILE.unlink(missing_ok=True)
     return found, errors
+
+
+if __name__ == '__main__':
+    import sys
+    from api_bridge import allowed_url
+    url = sys.argv[1]
+    if not allowed_url(url) or not url.startswith(API+'tsouz-certifs'):
+        raise SystemExit(2)
+    headers = []
+    try:
+        root = get_xml(url, headers)
+    except RateLimited:
+        raise SystemExit(29)
+    except Exception as exc:
+        print(type(exc).__name__,str(exc)[:120],file=sys.stderr)
+        raise SystemExit(1)
+    sys.stdout.buffer.write((', '.join(headers) or 'none').encode('ascii')+b'\n')
+    ET.ElementTree(root).write(sys.stdout.buffer,encoding='utf-8')

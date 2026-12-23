@@ -8,7 +8,7 @@ import app
 import registry_sync as sync
 import time
 
-LIST = '''<response><items><item><documents_id>2999539</documents_id></item></items>
+LIST = '''<response><items><item><documents_id>2999539</documents_id><DocId>BY/112 03.13. 003.02 04296</DocId><ProductName>Приборы холодильные бытовые</ProductName></item></items>
 <_meta><totalCount>1</totalCount><pageCount>1</pageCount><currentPage>1</currentPage><perPage>100</perPage></_meta></response>'''
 DETAIL = '''<response><documents_id>2999539</documents_id><nsps>1</nsps><certdecltr_ConformityDocDetails>
 <DocId>BY/112 03.13. 003.02 04296</DocId><DocStartDate>29.12.2022</DocStartDate><DocValidityDate/>
@@ -37,7 +37,9 @@ def fake_fetch(url):
 with tempfile.TemporaryDirectory() as tmp:
     app.DB = str(Path(tmp) / 'certificates.sqlite3')
     now = time.time()
-    for _ in range(4):
+    now, message = sync.tick(app.db, app.persist, fake_fetch, 24, 100, clock=lambda:now)
+    assert 'Предварительная запись' in app.render({'number':['04296'],'name':['холодиль']})
+    for _ in range(3):
         now, message = sync.tick(app.db, app.persist, fake_fetch, 24, 100, clock=lambda:now)
         assert 'Ошибка' not in message, message
     html = app.render({'model': ['U8F082'], 'manufacturer': ['smeg'], 'category': ['freezer']})

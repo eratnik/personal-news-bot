@@ -60,32 +60,45 @@ def dates(data):
     return code[1].zfill(2) if code else '', max(starts,default=''), min(ends,default='')
 
 
-def index_card(c,url,updated,data):
+def index_card(c,url,updated,data,preview=False):
     p = project(data)
-    c.execute('INSERT OR REPLACE INTO registry_search VALUES(?,?,?,?,?,?,?,?,?,?)',
-              (url,updated,p['model'],p['manufacturer'],p['category'],p['kind'],p['name'],*dates(data)))
+    number = norm(' '.join(values(data,'Регистрационный номер')))
+    registered, valid_to = (data.get('headings',[])+['',''])[:2]
+    code,start,end = dates(data)
+    if preview:
+        starts,ends = data['period']
+        start = max(start,starts or '')
+        end = min(filter(None,[end,ends]),default='')
+    c.execute('INSERT OR REPLACE INTO registry_catalog VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+              (url,updated,p['model'],p['manufacturer'],p['category'],p['kind'],p['name'],
+               code,start,end,number,valid_date(registered),valid_date(valid_to),
+               json.dumps(data,ensure_ascii=False) if preview else None))
 
 
 def prepare(c):
-    if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='registry_search'").fetchone():
+    if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='registry_catalog'").fetchone():
         return
     c.execute('BEGIN IMMEDIATE')
-    c.execute("""CREATE TABLE IF NOT EXISTS registry_search(
-        url TEXT PRIMARY KEY REFERENCES cert_registry_documents(url) ON DELETE CASCADE,
-        updated TEXT, model TEXT, manufacturer TEXT, category TEXT, kind TEXT, name TEXT,
-        code TEXT, begins TEXT, expires TEXT)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS registry_catalog(
+        url TEXT PRIMARY KEY, updated TEXT, model TEXT, manufacturer TEXT, category TEXT,
+        kind TEXT, name TEXT, code TEXT, begins TEXT, expires TEXT, number TEXT,
+        registered TEXT, valid_to TEXT, preview TEXT)""")
+    c.execute("""CREATE TRIGGER IF NOT EXISTS clear_catalog AFTER DELETE ON cert_registry_documents
+                 BEGIN DELETE FROM registry_catalog WHERE url=OLD.url; END""")
     for url,updated,raw in c.connection.execute('SELECT url,updated,data FROM cert_registry_documents'):
         try:
             index_card(c,url,updated,json.loads(raw))
         except (ValueError,TypeError,AttributeError,KeyError):
             print('Ошибка индексации карточки',url,flush=True)
-    c.execute('CREATE INDEX IF NOT EXISTS search_order ON registry_search(updated DESC,url)')
-    c.execute('CREATE INDEX IF NOT EXISTS search_kind ON registry_search(kind)')
+    c.execute('DROP TABLE IF EXISTS registry_search')
+    c.execute('CREATE INDEX IF NOT EXISTS catalog_order ON registry_catalog(updated DESC,url)')
+    c.execute('CREATE INDEX IF NOT EXISTS search_kind ON registry_catalog(kind)')
+    c.execute('CREATE INDEX IF NOT EXISTS catalog_priority ON registry_catalog(url,registered,kind)')
     c.connection.commit()
 
 
 STATE = """CASE
- WHEN q.pending=1 AND (q.changed>q.checked OR q.error<>'' OR (q.code<>'' AND q.code<>s.code)) THEN 'unknown'
+ WHEN s.preview IS NULL AND q.pending=1 AND (q.changed>q.checked OR q.error<>'' OR (q.code<>'' AND q.code<>s.code)) THEN 'unknown'
  WHEN s.code IN ('03','inactive') OR s.begins>:today OR (s.expires<>'' AND s.expires<:today) THEN 'inactive'
  WHEN s.code='01' THEN 'active' ELSE 'unknown' END"""
 
@@ -93,17 +106,26 @@ STATE = """CASE
 def query(c, filters, page, today):
     args = {'today':today}
     clauses = []
-    for key in ('model','manufacturer','kind','name','category'):
+    for key in ('model','manufacturer','kind','name','category','number'):
         value = filters.get(key,'')
         if value:
-            args[key] = norm(value) if key in ('model','manufacturer') else fold(value)
+            args[key] = norm(value) if key in ('model','manufacturer','number') else fold(value)
             if not args[key] or (key=='category' and value not in STEMS):
                 clauses.append('0')
             else:
                 clauses.append(f'instr(s.{key}, :{key})>0')
-    source = ' FROM registry_search s'
-    if filters.get('status'):
+    for key in ('registered','valid_to'):
+        if filters.get(key):
+            clauses.append(f's.{key}=:{key}')
+            args[key] = valid_date(filters[key]) or '-'
+    if filters.get('scope') in ('full','preview'):
+        clauses.append('s.preview IS NULL' if filters['scope']=='full' else 's.preview IS NOT NULL')
+    source = ' FROM registry_catalog s'
+    if filters.get('status') or filters.get('scope')=='errors':
         source += ' LEFT JOIN registry_queue q USING(url)'
+    if filters.get('scope')=='errors':
+        clauses.append("q.error<>''")
+    if filters.get('status'):
         clauses.append(STATE+'=:status')
         args['status'] = filters['status']
     where = ' WHERE '+' AND '.join(clauses) if clauses else ''
@@ -113,8 +135,8 @@ def query(c, filters, page, today):
     args.update(skip=(page-1)*SIZE, size=SIZE)
     sql = f"""WITH chosen AS (
         SELECT s.url {source}{where} ORDER BY s.updated DESC,s.url LIMIT :size OFFSET :skip)
-        SELECT d.url,d.updated,d.data,q.pending,{STATE}
-        FROM chosen JOIN cert_registry_documents d USING(url)
-        JOIN registry_search s USING(url) LEFT JOIN registry_queue q USING(url)
-        ORDER BY d.updated DESC,d.url"""
+        SELECT s.url,s.updated,coalesce(s.preview,d.data),q.pending,{STATE},s.preview IS NOT NULL,q.urgent,q.error,q.seen,q.retry
+        FROM chosen LEFT JOIN cert_registry_documents d USING(url)
+        JOIN registry_catalog s USING(url) LEFT JOIN registry_queue q USING(url)
+        ORDER BY s.updated DESC,s.url"""
     return total,pages,page,c.execute(sql,args).fetchall()

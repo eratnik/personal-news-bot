@@ -70,7 +70,7 @@ class QueueTest(unittest.TestCase):
         self.step()
         self.assertEqual([x[-1] for x in self.calls if 'light?' not in x],['2','1','2'])
         self.assertEqual(self.metrics()['Изменились за 24 ч'],1)
-        self.now += 31*sync.DAY
+        self.now += 181*sync.DAY
         for _ in range(3):
             self.step()
         self.assertEqual(self.metrics()['В очереди с учётом перепроверок'],2)
@@ -100,7 +100,7 @@ class QueueTest(unittest.TestCase):
         self.step(fail)
         self.assertEqual(self.now,start+2700)
         with app.db() as c:
-            self.assertEqual(sync.load(c)['interval'],32)
+            self.assertEqual(sync.load(c)['interval'],202)
         self.step(lambda _:listing(2))
         with app.db() as c:
             self.assertEqual(sync.load(c)['term'],1)
@@ -123,7 +123,7 @@ class QueueTest(unittest.TestCase):
         self.step()
         self.assertTrue(self.calls[-1].endswith('/2'))
         with app.db() as c:
-            self.assertEqual(sync.load(c)['interval'],14)
+            self.assertEqual(sync.load(c)['interval'],128)
 
     def test_failed_card_does_not_block_others(self):
         for _ in range(3):

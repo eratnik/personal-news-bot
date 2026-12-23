@@ -59,6 +59,7 @@ def initialize(c):
         checked REAL DEFAULT 0, pending INTEGER DEFAULT 1, retry REAL DEFAULT 0,
         discovered REAL, changed REAL, seen REAL, error TEXT DEFAULT '')""")
     c.execute('CREATE TABLE IF NOT EXISTS registry_control(id INTEGER PRIMARY KEY, data TEXT)')
+    c.execute('CREATE INDEX IF NOT EXISTS queue_retry ON registry_queue(retry) WHERE pending=1')
     if c.execute('SELECT 1 FROM registry_control WHERE id=1').fetchone():
         return
     # Adopt existing cards without touching the old document and XML tables.
@@ -174,7 +175,10 @@ def detail(c, url, root, now, save):
         raise ValueError('Идентификатор или тип карточки не совпадает')
     data = parse_detail(root)
     old = c.execute('SELECT data FROM cert_registry_documents WHERE url=?', (url,)).fetchone()
-    different = old and json.loads(old[0]) != {k:v for k,v in data.items() if k!='raw_xml'}
+    try:
+        different = old and json.loads(old[0]) != {k:v for k,v in data.items() if k!='raw_xml'}
+    except ValueError:
+        different = True
     save(c, url, data, now)
     c.execute("""UPDATE registry_queue SET checked=?, code=?, begins=?, expires=?, pending=0,
                  retry=0, error='', changed=CASE WHEN ? THEN ? ELSE changed END WHERE url=?""",

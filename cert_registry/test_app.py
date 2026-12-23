@@ -150,5 +150,58 @@ class RegistryTest(unittest.TestCase):
         self.assertNotIn('<script>alert(1)</script>', app.render({}))
 
 
+    def test_six_filters_and_paging(self):
+        self.data['headings'] = ['01.01.2010','31.12.2099']
+        self.data['fields'].append(item('Объект','Наименованиe вида объекта оценки соответствия','Партия'))
+        with app.db() as c:
+            for n in range(21):
+                self.data['fields'][0]['value'] = f'BY-{n:03}'
+                app.persist(c,f'https://tsouz.belgiss.by/#!/nsps/certifs/{n}/view',self.data,1700000000+n)
+        filters = dict(model=['488 B'],manufacturer=['Factory two'],category=['fridge'],
+                       kind=['паРТ'],name=['ХОЛОДИЛЬНЫЕ'],status=['active'])
+        first = app.render(filters)
+        self.assertIn('<details class="status"><summary>',first)
+        self.assertIn('Найдено: 21. Страница 1 из 2.', first)
+        self.assertEqual(first.count('<article>'),20)
+        self.assertNotIn('BY-000',first)
+        for k,v in filters.items():
+            self.assertIn(f'type="hidden" name="{k}" value="{v[0]}"',first)
+        second = app.render(dict(filters,page=['999']))
+        self.assertIn('BY-000',second)
+        self.assertEqual(second.count('<article>'),1)
+        for k in filters:
+            self.assertIn('Найдено: 0', app.render(dict(filters, **{k:['не существует']})))
+        self.assertNotIn('<script>',app.render({'kind':['"><script>']}))
+
+    def test_status_dates_and_pending(self):
+        url = 'https://tsouz.belgiss.by/#!/nsps/certifs/999/view'
+        for status,end,expected in [('01','23.12.2026','active'),('01','','active'),
+                                   ('01','22.12.2026','inactive'),('03','','inactive'),('88','','unknown')]:
+            self.data['fields'][1]['value'] = f'({status})'
+            self.data['headings'] = ['01.12.2026',end]
+            app.save(url,self.data)
+            with patch.object(app,'stamp_iso',return_value='2026-12-23'):
+                self.assertIn('Найдено: 1',app.render({'status':[expected]}))
+        with app.db() as c:
+            c.execute("INSERT OR REPLACE INTO registry_queue(url,pending,checked,changed) VALUES(?,1,1,2)",(url,))
+        self.data['fields'][1]['value']='(01) действует'
+        app.save(url,self.data)
+        self.assertIn('Найдено: 1',app.render({'status':['unknown']}))
+        self.assertIn('Найдено: 0',app.render({'status':['active']}))
+
+    def test_upgrade_and_rollback(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(app,'DB',str(Path(folder)/'old.db')):
+            with app.sqlite3.connect(app.DB) as conn:
+                conn.execute('CREATE TABLE cert_registry_documents(url TEXT PRIMARY KEY, updated TEXT, data TEXT)')
+                conn.execute('INSERT INTO cert_registry_documents VALUES(?,?,?)',('source','2026-12-01',json.dumps(self.data)))
+            conn.close()
+            with patch.object(app,'stats',side_effect=ValueError):
+                self.assertIn('RF-488W',app.render({'name':['бытовые']}))
+            with self.assertRaises(RuntimeError), app.db() as c:
+                app.persist(c,'source',{'fields':[]},12345)
+                raise RuntimeError('interrupted')
+            self.assertIn('RF-488W',app.render({'name':['бытовые']}))
+
+
 if __name__ == '__main__':
     unittest.main()

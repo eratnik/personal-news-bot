@@ -1,7 +1,6 @@
 import html
 import json
 import os
-import re
 import sqlite3
 import threading
 import time
@@ -10,6 +9,8 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 from collector import get_xml
+from search import prepare, index_card, matches, values, query, KIND
+from registry_sync import stamp_iso
 from api_bridge import blocked_until, registry_tls_context
 from registry_sync import initialize, stats, tick, stamp
 
@@ -31,10 +32,12 @@ def db():
     conn = sqlite3.connect(DB, timeout=30)
     try:
         conn.execute('PRAGMA journal_mode=WAL')
+        conn.execute('PRAGMA foreign_keys=ON')
         conn.execute('CREATE TABLE IF NOT EXISTS cert_registry_documents (url TEXT PRIMARY KEY, updated TEXT NOT NULL, data TEXT NOT NULL)')
         conn.execute('CREATE TABLE IF NOT EXISTS cert_registry_raw_xml (url TEXT PRIMARY KEY, raw_xml TEXT NOT NULL)')
         with conn:
             cur = conn.cursor()
+            prepare(cur)
             yield cur
     finally:
         conn.close()
@@ -45,6 +48,7 @@ def persist(c, url, data, now):
     compact = {key: value for key, value in data.items() if key != 'raw_xml'}
     c.execute('INSERT INTO cert_registry_documents (url, updated, data) VALUES (?, ?, ?) ON CONFLICT(url) DO UPDATE SET updated=excluded.updated, data=excluded.data',
               (url, datetime.fromtimestamp(now, timezone.utc).isoformat(), json.dumps(compact, ensure_ascii=False)))
+    index_card(c, url, datetime.fromtimestamp(now, timezone.utc).isoformat(), compact)
     if raw_xml is not None:
         c.execute('INSERT INTO cert_registry_raw_xml (url, raw_xml) VALUES (?, ?) ON CONFLICT(url) DO UPDATE SET raw_xml=excluded.raw_xml', (url, raw_xml))
 
@@ -80,55 +84,33 @@ def run_collection(manual=False):
         schedule_changed.set()
 
 
-def values(data, label, section=None):
-    return [x['value'] for x in data.get('fields', []) if x.get('label', '').strip().casefold() == label.casefold() and x.get('value') and (section is None or x.get('section', '').strip() == section)]
-
-
-def matches(data, model='', category='', manufacturer=''):
-    # Search all identifiers and descriptions, preserving unusual free-text model lists.
-    model_text = ' '.join(values(data, 'Идентификатор объекта оценки соответствия') + values(data, 'Заводской номер единичного изделия или обозначение у группы одинаковых единиц продукции') + values(data, 'Иные сведения об объекте оценки соответствия, обеспечивающие его идентификацию') + values(data, 'Иные сведения о единице объекта оценки соответствия, обеспечивающие ее идентификацию'))
-    product_text = ' '.join(values(data, 'Наименование объекта оценки соответствия') + values(data, 'Наименование единицы объекта оценки соответствия') + values(data, 'Иные сведения об объекте оценки соответствия, обеспечивающие его идентификацию'))
-    manufacturer_text = ' '.join(values(data, 'Наименование хозяйствующего субъекта', 'Изготовитель'))
-    def norm(s):
-        return re.sub(r'[^\w]+', '', s.casefold())
-    stems = {'fridge': ('холодиль', 'холодильн'), 'freezer': ('морозиль',), 'washer': ('стираль',)}
-    return (not model or norm(model) in norm(model_text)) and (not manufacturer or norm(manufacturer) in norm(manufacturer_text)) and (not category or any(s in product_text.casefold() for s in stems.get(category, ())))
-
-
 def render(params):
-    model = params.get('model', [''])[0].strip()
-    manufacturer = params.get('manufacturer', [''])[0].strip()
-    category = params.get('category', [''])[0]
+    filters = {k:params.get(k,[''])[0].strip() for k in ('model','manufacturer','category','kind','name','status')}
+    model, manufacturer, category, kind, name, status = filters.values()
     e = html.escape
+    try:
+        page = int(params.get('page',['1'])[0])
+    except ValueError:
+        page = 1
+    now = time.time()
     with db() as c:
-        metrics, warning, message = stats(c, time.time())
-        count = c.execute('SELECT count(*) FROM cert_registry_documents').fetchone()[0]
-        sql = """SELECT d.url,d.updated,d.data,q.pending
-                 FROM cert_registry_documents d LEFT JOIN registry_queue q USING(url)
-                 ORDER BY d.updated DESC,d.url"""
-        filtered = bool(model or manufacturer or category)
+        c.execute('BEGIN')
+        initialize(c)
         try:
-            page = max(1, int(params.get('page', ['1'])[0]))
-        except ValueError:
-            page = 1
-        if not filtered:
-            page = min(page, max(1, (count+24)//25))
-            rows = c.execute(sql+' LIMIT 25 OFFSET ?', ((page-1)*25,))
-        else:
-            rows = c.execute(sql)
-        results = []
-        total = 0
-        for url, updated, raw, pending in rows:
-            data = json.loads(raw)
-            if not filtered or matches(data, model, category, manufacturer):
-                total += 1
-                if not filtered or (page-1)*25 < total <= page*25:
-                    results.append((url,updated,data,pending))
-        if not filtered:
-            total = count
-        pages = max(1,(total+24)//25)
-        if page>pages:
-            return render(dict(params,page=[str(pages)]))
+            metrics, warning, message = stats(c, now)
+        except (ValueError, KeyError, TypeError, OverflowError):
+            metrics, warning, message = [], 'Проверьте журнал приложения.', 'Статистика недоступна'
+        count = c.execute('SELECT count(*) FROM cert_registry_documents').fetchone()[0]
+        total,pages,page,results = query(c,filters,page,stamp_iso(now))
+        kinds = [row[0] for row in c.execute("SELECT DISTINCT kind FROM registry_search WHERE kind<>'' ORDER BY kind LIMIT 100")]
+    kind_options = ''.join(f'<option value="{e(x)}"></option>' for x in kinds)
+    hidden = ''.join(f'<input type="hidden" name="{key}" value="{e(value)}">' for key,value in filters.items() if value)
+    labels = {'active':'Действует', 'inactive':'Не действует', 'unknown':'Требует проверки'}
+    statuses = ''.join(f'<option value="{key}" {"selected" if key==status else ""}>{label}</option>'
+                       for key,label in [('', 'Все статусы'),*labels.items()])
+    nav = f"""<form method="get" class="nav">{hidden}<span>Найдено: {total}. Страница {page} из {pages}.</span>
+        <button name="page" value="{page-1}" {"disabled" if page<=1 else ""}>Назад</button>
+        <button name="page" value="{page+1}" {"disabled" if page>=pages else ""}>Вперёд</button></form>"""
     metrics_html = ''.join(f'<div><dt>{e(label)}</dt><dd>{e(str(value))}</dd></div>' for label,value in metrics)
     until = blocked_until()
     if until > time.time() and '429' not in message:
@@ -137,11 +119,18 @@ def render(params):
         message = state['message']
     options = ''.join(f'<option value="{v}" {"selected" if category == v else ""}>{name}</option>' for v, name in [('', 'Все категории'), ('fridge', 'Холодильники'), ('freezer', 'Морозильники'), ('washer', 'Стиральные машины')])
     cards = []
-    for url, updated, data, pending in results:
+    for url, updated, raw, pending, validity in results:
+        try:
+            data = json.loads(raw)
+            if not isinstance(data,dict) or not isinstance(data.get('fields'),list):
+                raise ValueError('Некорректные поля')
+        except ValueError:
+            cards.append('<article>Не удалось прочитать карточку. Проверьте журнал приложения.</article>')
+            continue
         def field(label, section=None):
             return '<br>'.join(e(v).replace('\n', '<br>') for v in values(data, label, section)) or '—'
         cards.append(f'''<article><h2><a href="{e(url, quote=True)}" target="_blank" rel="noopener">{field('Регистрационный номер', 'Сведения о документе')}</a></h2>
-        <p>{"⚠ Ожидается перепроверка. " if pending else ""}<b>Статус при загрузке:</b> {field('Статус действия сертификата (декларации)')}</p>
+        <p><strong class="{validity}">{labels[validity]}</strong> {"⚠ Ожидается перепроверка. " if pending else ""}<b>Статус при загрузке:</b> {field('Статус действия сертификата (декларации)')}</p>
         <p><b>Изготовитель:</b> {field('Наименование хозяйствующего субъекта', 'Изготовитель')}</p>
         <p><b>Наименование объекта:</b> {field('Наименование объекта оценки соответствия')}</p>
         <p><b>Идентификатор:</b> {field('Идентификатор объекта оценки соответствия')}</p>
@@ -149,17 +138,24 @@ def render(params):
         <p><b>Наименование единиц:</b> {field('Наименование единицы объекта оценки соответствия')}</p>
         <p><b>Иные сведения об объекте:</b> {field('Иные сведения об объекте оценки соответствия, обеспечивающие его идентификацию')}</p>
         <p><b>Иные сведения о единице:</b> {field('Иные сведения о единице объекта оценки соответствия, обеспечивающие ее идентификацию')}</p>
-        <p><b>Вид объекта:</b> {field('Наименованиe вида объекта оценки соответствия')}</p>
+        <p><b>Вид объекта:</b> {field(KIND)}</p>
         <p><b>Другие сведения:</b> {field('Иная дополнительная информация')}</p>
         <p><b>Документы об испытаниях:</b> {field('Документ, подтверждающий соответствие')}</p>
         <p><b>Даты в карточке:</b> {e(' / '.join(data.get('headings', []))) or '—'}</p><small>Проверено: {e(updated)}</small></article>''')
     return f'''<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Реестр сертификатов</title>
-    <style>body{{font:16px system-ui;max-width:1000px;margin:auto;padding:20px;background:#f4f6f9;color:#203047}}h1{{font-size:28px}}form,.status,article{{background:white;padding:18px;border-radius:12px;margin:12px 0}}form{{display:flex;gap:12px;flex-wrap:wrap;align-items:end}}label{{display:grid;gap:5px;flex:1;min-width:180px}}input,select,button{{font:inherit;padding:10px;border:1px solid #aebaca;border-radius:6px;max-width:100%}}button{{background:#275f97;color:white;cursor:pointer}}article h2{{font-size:19px}}p{{line-height:1.4;overflow-wrap:anywhere}}small{{color:#586679}}dl{{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:12px}}dl div{{padding:10px;background:#f4f6f9;border-radius:8px}}dt{{font-size:14px;color:#44566a}}dd{{margin:6px 0 0;font-weight:bold}}</style>
-    <h1>Реестр сертификатов НСПС</h1><div class="status"><h2>Состояние синхронизации</h2>{e(message)} {e(warning)}
-    <dl>{metrics_html}</dl><small>Время по Минску. Всего документов: {count}. Поиск по загруженным карточкам. Пока идёт сверка, показатели могут быть неполными. Прогноз зависит от ограничений реестра.</small></div>
-    <form method="post" action="update"><button type="submit" {"disabled" if state['running'] else ""}>Обновить из реестра</button></form>
-    <form method="get"><label>Модель или часть модели<input name="model" value="{e(model, quote=True)}"></label><label>Изготовитель<input name="manufacturer" value="{e(manufacturer, quote=True)}"></label><label>Категория<select name="category">{options}</select></label><button>Найти</button></form>
-    <p>Найдено: {total}. Страница {page} из {pages}.</p><form method="get"><input type="hidden" name="model" value="{e(model, quote=True)}"><input type="hidden" name="manufacturer" value="{e(manufacturer, quote=True)}"><input type="hidden" name="category" value="{e(category, quote=True)}"><button name="page" value="{page - 1}" {"disabled" if page <= 1 else ""}>Назад</button><button name="page" value="{page + 1}" {"disabled" if page >= pages else ""}>Вперёд</button></form>{''.join(cards) or '<p>Совпадений нет. Это не означает, что сертификат отсутствует.</p>'}</html>'''
+    <style>body{{font:16px system-ui;max-width:1000px;margin:auto;padding:20px;background:#f4f6f9;color:#203047}}h1{{font-size:28px}}form,.status,article{{background:white;padding:18px;border-radius:12px;margin:12px 0}}form{{display:flex;gap:12px;flex-wrap:wrap;align-items:end}}label{{display:grid;gap:5px;flex:1;min-width:180px}}input,select,button{{font:inherit;padding:10px;border:1px solid #aebaca;border-radius:6px;max-width:100%}}button{{background:#275f97;color:white;cursor:pointer}}article h2{{font-size:19px}}p{{line-height:1.4;overflow-wrap:anywhere}}small{{color:#586679}}dl{{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:12px}}dl div{{padding:10px;background:#f4f6f9;border-radius:8px}}dt{{font-size:14px;color:#44566a}}dd{{margin:6px 0 0;font-weight:bold}}*{{box-sizing:border-box}}.status{{font-size:13px;padding:10px 14px}}summary{{cursor:pointer;font-weight:600}}.status form{{margin:6px 0 0;padding:0}}.status dt,.status small{{font-size:12px}}.status dl{{gap:6px}}.status dl div{{padding:7px}}.filters{{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}}label,input,select{{min-width:0;width:100%}}.filters div{{display:flex;align-items:center;gap:15px}}.nav{{align-items:center;padding:10px 14px}}.nav span{{margin-right:auto}}button:disabled{{opacity:.45;cursor:default}}.active{{color:#166749}}.inactive{{color:#9e342b}}.unknown{{color:#845100}}article{{overflow-wrap:anywhere}}a{{color:#225d92}}@media(max-width:720px){{body{{padding:10px}}.filters{{grid-template-columns:1fr}}h1{{font-size:23px}}.nav span{{width:100%}}}}</style>
+    <h1>Реестр сертификатов НСПС</h1><details class="status"><summary>Состояние синхронизации · загружено {count}</summary><p>{e(message)} {e(warning)}</p>
+    <dl>{metrics_html}</dl><small>Время по Минску. Всего документов: {count}. Поиск по загруженным карточкам. Пока идёт сверка, показатели могут быть неполными. Прогноз зависит от ограничений реестра.</small>
+    <form method="post" action="update"><button type="submit" {"disabled" if state['running'] else ""}>Обновить из реестра</button></form></details>
+    <form method="get" class="filters">
+    <label>Модель или часть модели<input name="model" value="{e(model)}"></label>
+    <label>Изготовитель<input name="manufacturer" value="{e(manufacturer)}"></label>
+    <label>Категория<select name="category">{options}</select></label>
+    <label>Вид объекта<input name="kind" list="kinds" value="{e(kind)}" placeholder="Например, партия"></label>
+    <label>Наименование объекта<input name="name" value="{e(name)}" placeholder="Часть наименования"></label>
+    <label>Статус<select name="status">{statuses}</select></label>
+    <datalist id="kinds">{kind_options}</datalist><div><button>Найти</button><a href="./">Сбросить</a></div></form>
+    {nav}{''.join(cards) or '<p>Совпадений нет. Это не означает, что сертификат отсутствует.</p>'}{nav if pages>1 else ''}</html>'''
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -171,7 +167,8 @@ class Handler(BaseHTTPRequestHandler):
             body = render(parse_qs(parsed.query)).encode('utf-8')
         except Exception as exc:
             print('Ошибка базы:', type(exc).__name__, flush=True)
-            body = '<h1>Нет доступа к базе приложения</h1><p>Проверьте журнал приложения.</p>'.encode('utf-8')
+            self.send_error(503, 'Registry temporarily unavailable')
+            return
         self.send_response(200); self.send_header('Content-Type', 'text/html; charset=utf-8'); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
 
     def do_POST(self):

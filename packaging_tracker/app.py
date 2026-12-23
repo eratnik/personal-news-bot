@@ -40,7 +40,7 @@ dummy_password_hash = passwords.hash(secrets.token_urlsafe(24))
 login_lock = threading.Lock()
 login_failures = {}
 bearer = HTTPBearer()
-app = FastAPI(title="Учёт упаковки", version="0.1.40",openapi_url=None)
+app = FastAPI(title="Учёт упаковки", version="0.1.41",openapi_url=None)
 app.mount('/static',StaticFiles(directory=Path(__file__).parent / 'static'),name='static')
 app.mount('/swagger-ui',StaticFiles(directory=swagger_ui_path),name='swagger-ui')
 
@@ -1185,6 +1185,7 @@ from starlette.background import BackgroundTasks
 
 log = logging.getLogger('packaging_tracker')
 notification_lock = threading.Lock()
+backup_lock = threading.Lock()
 stop_scheduler = threading.Event()
 
 
@@ -1302,7 +1303,13 @@ def read_backup_status():
         if not isinstance(value,dict):
             return {}
         day=value.get('backup_day','')
-        value['available']=bool(isinstance(day,str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}',day) and (DATA/'backups'/f'packaging-{day}.sqlite3').is_file())
+        filename=value.get('backup_file') or (f'packaging-{day}.sqlite3' if isinstance(day,str) else '')
+        value['available']=bool(isinstance(filename,str) and re.fullmatch(r'packaging-\d{4}-\d{2}-\d{2}(?:-(?:00|12))?\.sqlite3',filename) and (DATA/'backups'/filename).is_file())
+        try:
+            verified=datetime.fromisoformat(value['last_verified_at'])
+            value['stale']=datetime.now(timezone.utc)-verified>timedelta(hours=24)
+        except (KeyError,ValueError,TypeError):
+            value['stale']=True
         return value
     except (OSError,ValueError):
         return {}
@@ -1312,8 +1319,8 @@ def write_backup_status(success, target=None):
     status=read_backup_status()
     now=datetime.now(timezone.utc).isoformat()
     if success:
-        status.update({'last_verified_at':now,'backup_day':target.stem.removeprefix('packaging-'),
-                       'size_bytes':target.stat().st_size,'last_error_at':None})
+        status.update({'last_verified_at':now,'backup_day':target.stem.removeprefix('packaging-')[:10],
+                       'backup_file':target.name,'size_bytes':target.stat().st_size,'last_error_at':None})
     else:
         status['last_error_at']=now
     temporary=DATA / ('backup-status-'+secrets.token_hex(8)+'.tmp')
@@ -1338,9 +1345,21 @@ def verify_backup(db):
 
 
 def backup_database():
+    # Avoid concurrent attempts in this process; each attempt has its own temp file.
+    if not backup_lock.acquire(blocking=False):
+        return
+    try:
+        return create_scheduled_backup()
+    finally:
+        backup_lock.release()
+
+
+def create_scheduled_backup():
     target_dir=DATA / 'backups'
-    target=target_dir / ('packaging-'+local_now().date().isoformat()+'.sqlite3')
-    temporary=target.with_suffix('.tmp')
+    now=local_now()
+    slot='00' if now.hour<12 else '12'
+    target=target_dir / ('packaging-'+now.date().isoformat()+'-'+slot+'.sqlite3')
+    temporary=target.with_name(target.stem+'-'+secrets.token_hex(8)+'.tmp')
     try:
         target_dir.mkdir(exist_ok=True)
         if target.exists():
@@ -1351,7 +1370,8 @@ def backup_database():
             verify_backup(destination)
         temporary.replace(target)
         write_backup_status(True,target)
-        for old in sorted(target_dir.glob('packaging-*.sqlite3'),reverse=True)[7:]:
+        owned=[path for path in target_dir.glob('packaging-*.sqlite3') if re.fullmatch(r'packaging-\d{4}-\d{2}-\d{2}(?:-(?:00|12))?\.sqlite3',path.name)]
+        for old in sorted((path for path in owned if path != target),reverse=True)[13:]:
             try: old.unlink()
             except OSError: log.exception('Не удалось удалить старую резервную копию')
     except Exception:
@@ -1363,10 +1383,18 @@ def backup_database():
 
 
 def scheduler_loop():
-    try:
-        backup_database()
-    except Exception:
-        log.exception('Ошибка создания резервной копии при запуске')
+    retry_at=0
+    def try_backup():
+        nonlocal retry_at
+        if time.monotonic()<retry_at:
+            return
+        try:
+            backup_database()
+            retry_at=0
+        except Exception:
+            retry_at=time.monotonic()+900
+            log.exception('Ошибка создания резервной копии; следующая попытка не ранее чем через 15 минут')
+    try_backup()
     try:
         check_notifications()
     except Exception:
@@ -1377,11 +1405,7 @@ def scheduler_loop():
         except Exception:
             log.exception('Ошибка определения времени фоновых задач')
             continue
-        try:
-            if now.hour == 2:
-                backup_database()
-        except Exception:
-            log.exception('Ошибка создания резервной копии')
+        try_backup()
         try:
             with database() as db:
                 row = db.execute("SELECT value FROM settings WHERE key='telegram_time'").fetchone()

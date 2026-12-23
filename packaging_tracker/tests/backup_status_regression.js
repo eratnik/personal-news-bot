@@ -21,5 +21,7 @@ vm.createContext(context);vm.runInContext(source.slice(start,end),context);
   await context.renderSettings();assert(workspace.innerHTML.includes('завершилась ошибкой'));
   backup.available=false;backup.last_error_at=null;
   await context.renderSettings();assert(workspace.innerHTML.includes('файл не найден'));
+  backup.available=true;backup.stale=true;
+  await context.renderSettings();assert(workspace.innerHTML.includes('прошло более суток'));
   console.log('Backup status distinguishes unknown, success, error, and missing file');
 })().catch(err=>{console.error(err);process.exitCode=1;});

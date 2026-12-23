@@ -1,6 +1,6 @@
 """Read the public rendered registry. Never treat missing data as a negative result."""
 import time
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 BASE = 'https://tsouz.belgiss.by/'
 SEARCH = BASE + '#!/nsps/certifs'
@@ -16,10 +16,20 @@ def collect(save, limit, progress):
         browser = p.chromium.launch(headless=True, args=['--no-sandbox'])
         page = browser.new_page()
         detail = browser.new_page()
+        failures = []
+        def remember_response(response):
+            if response.status >= 400 and urlsplit(response.url).hostname == 'tsouz.belgiss.by':
+                failures.append(f'HTTP {response.status} {urlsplit(response.url).path}')
+        def remember_failure(request):
+            if urlsplit(request.url).hostname == 'tsouz.belgiss.by':
+                failures.append(f'{urlsplit(request.url).path}: {request.failure}')
+        page.on('response', remember_response)
+        page.on('requestfailed', remember_failure)
         page.set_default_timeout(45000)
         detail.set_default_timeout(45000)
         try:
             for term in TERMS:
+                failures.clear()
                 try:
                     response = page.goto(SEARCH, wait_until='domcontentloaded', timeout=60000)
                     if response is not None and response.status >= 400:
@@ -78,7 +88,8 @@ def collect(save, limit, progress):
                         next_item.locator('a').click()
                         page.wait_for_function('previous => { const a = document.querySelector(\'a[href*="/nsps/certifs/"][href*="/view"]\'); return a && a.getAttribute("href") !== previous; }', arg=previous, timeout=90000)
                 except Exception as exc:
-                    errors.append(f'{term}: {exc}')
+                    reason = '; '.join(dict.fromkeys(failures[-5:]))
+                    errors.append(f'{term}: {exc}' + (f'; ошибки сайта: {reason}' if reason else ''))
         finally:
             browser.close()
     return found, errors

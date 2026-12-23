@@ -21,7 +21,9 @@ def collect(save, limit, progress):
         try:
             for term in TERMS:
                 try:
-                    page.goto(SEARCH, wait_until='domcontentloaded', timeout=60000)
+                    response = page.goto(SEARCH, wait_until='domcontentloaded', timeout=60000)
+                    if response is not None and response.status >= 400:
+                        raise ConnectionError(f'Реестр вернул HTTP {response.status}')
                     page.locator('#ProductName').fill(term)
                     page.get_by_text('Применить', exact=True).click()
                     # The count is populated asynchronously; do not mistake the initial 0 for completion.
@@ -44,7 +46,9 @@ def collect(save, limit, progress):
                             found.add(href)
                             try:
                                 url = urljoin(BASE, href)
-                                detail.goto(url, wait_until='domcontentloaded', timeout=60000)
+                                response = detail.goto(url, wait_until='domcontentloaded', timeout=60000)
+                                if response is not None and response.status >= 400:
+                                    raise ConnectionError(f'Реестр вернул HTTP {response.status}')
                                 detail.get_by_text('Сведения об объекте оценки соответствия', exact=True).first.wait_for(timeout=90000)
                                 data = detail.evaluate('''() => {
                               let section = ''; const fields = [];
@@ -61,7 +65,7 @@ def collect(save, limit, progress):
                                 save(url, data)
                                 progress('Обработано карточек: %s' % len(found))
                             except Exception as exc:
-                                errors.append(f'{href}: {type(exc).__name__}')
+                                errors.append(f'{href}: {type(exc).__name__}: {exc}')
                             time.sleep(2)
                         next_item = page.locator('li.paginate_button.next').first
                         if processed >= limit:

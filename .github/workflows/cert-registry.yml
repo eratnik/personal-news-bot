@@ -25,4 +25,4 @@ jobs:
       - run: python -m unittest -v test_app
         working-directory: cert_registry
       - run: docker build -t cert-registry-test ./cert_registry
-      - run: docker run --rm --entrypoint python cert-registry-test smoke_import.py
+      - run: docker run --rm --entrypoint python cert-registry-test smoke_fixture.py

@@ -6,6 +6,11 @@ from pathlib import Path
 
 class ProductFormTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('node'), 'Node.js is required for the frontend regression test')
+    def test_forecast_details_show_inputs_and_missing_data(self):
+        root = Path(__file__).resolve().parents[1]
+        subprocess.run(['node', 'tests/forecast_details_regression.js'], cwd=root, check=True, capture_output=True, text=True)
+
+    @unittest.skipUnless(shutil.which('node'), 'Node.js is required for the frontend regression test')
     def test_delivery_retry_and_double_submit(self):
         root = Path(__file__).resolve().parents[1]
         subprocess.run(['node', 'tests/delivery_retry_regression.js'], cwd=root, check=True, capture_output=True, text=True)

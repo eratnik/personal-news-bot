@@ -40,7 +40,7 @@ dummy_password_hash = passwords.hash(secrets.token_urlsafe(24))
 login_lock = threading.Lock()
 login_failures = {}
 bearer = HTTPBearer()
-app = FastAPI(title="Учёт упаковки", version="0.1.43",openapi_url=None)
+app = FastAPI(title="Учёт упаковки", version="0.1.44",openapi_url=None)
 app.mount('/static',StaticFiles(directory=Path(__file__).parent / 'static'),name='static')
 app.mount('/swagger-ui',StaticFiles(directory=swagger_ui_path),name='swagger-ui')
 
@@ -1653,6 +1653,57 @@ def dashboard(user=Depends(require('view'))):
                     item['coverage']='stock' if measured>=demand else ('order' if measured+ordered>=demand else 'shortage')
             item['products']=products[pid];item['last_delivery']=last_deliveries.get(pid)
             result.append(item)
+        return result
+
+
+@app.get('/api/packaging/{packaging_id}/forecast-details')
+def forecast_details(packaging_id: int, user=Depends(require('view'))):
+    """Explain one freshly calculated forecast using one consistent database snapshot."""
+    today=local_now().date()
+    with database() as db:
+        db.execute('BEGIN')
+        package=db.execute("SELECT id,name,monthly_consumption FROM packaging WHERE id=? AND status='active'",(packaging_id,)).fetchone()
+        if not package:
+            raise HTTPException(status_code=404,detail='Активная упаковка не найдена')
+        stock=db.execute('''SELECT s.id,s.day,s.created_at,si.quantity FROM stocktake_items si
+            JOIN stocktakes s ON s.id=si.stocktake_id WHERE si.packaging_id=? AND s.day<=?
+            ORDER BY s.day DESC,s.id DESC LIMIT 1''',(packaging_id,today.isoformat())).fetchone()
+        plan=db.execute('''SELECT ozon,wb,imported_at,plan_day FROM mp_plans WHERE packaging_id=?
+            ORDER BY imported_at DESC,id DESC LIMIT 1''',(packaging_id,)).fetchone()
+        plan=dict(plan) if plan else None
+        if plan:
+            plan['total']=str(decimal(plan['ozon'])+decimal(plan['wb']))
+        result={'packaging_id':package['id'],'name':package['name'],'calculation_date':today.isoformat(),
+                'monthly_consumption':package['monthly_consumption'],'stock':dict(stock) if stock else None,'plan':plan}
+        if not stock:
+            return {**result,'calculation':None}
+        movements=[]
+        for r in db.execute('''SELECT d.id AS delivery_id,di.id AS item_id,d.day,d.created_at,di.quantity
+            FROM delivery_items di JOIN deliveries d ON d.id=di.delivery_id
+            WHERE di.packaging_id=? AND d.day BETWEEN ? AND ? ORDER BY d.day,d.id,di.id''',
+                            (packaging_id,stock['day'],today.isoformat())):
+            movements.append(Movement(date.fromisoformat(r['day']),decimal(r['quantity']),
+                datetime.fromisoformat(r['created_at']) if r['created_at'] else None,r['delivery_id'],r['item_id']))
+        recorded=datetime.fromisoformat(stock['created_at']) if stock['created_at'] else None
+        plan_date=date.fromisoformat(plan['plan_day']) if plan and plan['plan_day'] else None
+        projection=plan_forecast(decimal(stock['quantity']),date.fromisoformat(stock['day']),movements,
+            decimal(package['monthly_consumption']),today,plan_date,decimal(plan['total']) if plan else Decimal(0),recorded,include_details=True)
+        details=projection['details']
+        included_ids={x.item_id for x in details['included']}
+        def movement_json(movement):
+            return {'delivery_id':movement.document_id,'item_id':movement.item_id,'day':movement.day.isoformat(),
+                    'quantity':str(movement.quantity),'recorded_at':movement.recorded_at.isoformat() if movement.recorded_at else None}
+        def period_json(period):
+            return {key:(value.isoformat() if isinstance(value,date) else str(value) if isinstance(value,Decimal) else value)
+                    for key,value in period.items()}
+        result['calculation']={'current':str(projection['current']),'forecast':str(projection['forecast']),
+            'forecast_date':projection['target'].isoformat(),'plan_end':projection['plan_end'].isoformat() if projection['plan_end'] else None,
+            'baseline_rate':str(details['baseline_rate']),'plan_daily_rate':str(details['plan_daily_rate']) if details['plan_daily_rate'] is not None else None,
+            'plan_rate':str(details['plan_rate']) if details['plan_rate'] is not None else None,
+            'incoming_total':str(details['incoming']),'past_usage':str(details['past_usage']),'future_usage':str(projection['future_usage']),
+            'past':period_json(details['past']),'future':period_json(details['future']),
+            'included_deliveries':[movement_json(x) for x in details['included']],
+            'excluded_same_day':[movement_json(x) for x in movements if x.day.isoformat()==stock['day'] and x.item_id not in included_ids]}
         return result
 
 

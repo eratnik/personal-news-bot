@@ -26,35 +26,52 @@ class Movement:
     day: date
     quantity: Decimal
     recorded_at: datetime | None = None
+    document_id: int | None = None
+    item_id: int | None = None
+
+
+def included_after_stock(movement: Movement, stock_date: date, today: date, stock_recorded_at: datetime | None) -> bool:
+    return movement.day <= today and (movement.day > stock_date or
+        (movement.day == stock_date and movement.recorded_at is not None and stock_recorded_at is not None and movement.recorded_at > stock_recorded_at))
 
 
 def forecast(stock: Decimal, stock_date: date, deliveries: Iterable[Movement], monthly: Decimal, today: date, stock_recorded_at: datetime | None = None) -> Decimal:
     if stock_date > today:
         raise ValueError("Дата остатка находится в будущем")
-    incoming = sum((x.quantity for x in deliveries if x.day <= today and
-                    (x.day > stock_date or (x.day == stock_date and x.recorded_at is not None and stock_recorded_at is not None and x.recorded_at > stock_recorded_at))), ZERO)
+    incoming = sum((x.quantity for x in deliveries if included_after_stock(x, stock_date, today, stock_recorded_at)), ZERO)
     return stock + incoming - monthly * Decimal((today - stock_date).days) / Decimal(30)
 
 
-def plan_forecast(stock: Decimal, stock_date: date, deliveries: Iterable[Movement], monthly: Decimal, today: date, plan_day: date | None, plan_total: Decimal, stock_recorded_at: datetime | None = None) -> dict:
+def plan_forecast(stock: Decimal, stock_date: date, deliveries: Iterable[Movement], monthly: Decimal, today: date, plan_day: date | None, plan_total: Decimal, stock_recorded_at: datetime | None = None, include_details: bool = False) -> dict:
     """Estimate today's stock and the balance at the end of the current plan."""
     baseline = monthly / Decimal(30)
     plan_end = plan_day + timedelta(days=45) if plan_day and plan_day <= today and plan_total > ZERO else None
     rate = max(baseline, plan_total / Decimal(45)) if plan_end else baseline
-    incoming = sum((x.quantity for x in deliveries if x.day <= today and
-                    (x.day > stock_date or (x.day == stock_date and x.recorded_at and stock_recorded_at and x.recorded_at > stock_recorded_at))), ZERO)
+    movements = list(deliveries)
+    included = [x for x in movements if included_after_stock(x, stock_date, today, stock_recorded_at)]
+    incoming = sum((x.quantity for x in included), ZERO)
 
-    def usage(start: date, end: date) -> Decimal:
+    def usage(start: date, end: date) -> tuple[Decimal, dict]:
         days = max(0, (end - start).days)
         overlap = max(0, (min(end, plan_end) - max(start, plan_day)).days) if plan_end else 0
-        return baseline * Decimal(days - overlap) + rate * Decimal(overlap)
+        base_usage = baseline * Decimal(days - overlap)
+        plan_usage = rate * Decimal(overlap)
+        return base_usage + plan_usage, {'start':start, 'end':end, 'baseline_days':days-overlap,
+                                         'plan_days':overlap, 'baseline_usage':base_usage, 'plan_usage':plan_usage}
 
-    current = stock + incoming - usage(stock_date, today)
+    past_usage, past_details = usage(stock_date, today)
+    current = stock + incoming - past_usage
     target = max(today, plan_end) if plan_end else today
-    future_usage = usage(today, target)
+    future_usage, future_details = usage(today, target)
     result = current - future_usage
     active_rate = rate if plan_end and today < plan_end else baseline
-    return {'current':current, 'forecast':result, 'target':target, 'daily_rate':active_rate, 'future_usage':future_usage, 'plan_end':plan_end}
+    projection = {'current':current, 'forecast':result, 'target':target, 'daily_rate':active_rate, 'future_usage':future_usage, 'plan_end':plan_end}
+    if include_details:
+        projection['details'] = {'incoming':incoming, 'included':included, 'baseline_rate':baseline,
+                                 'plan_daily_rate':plan_total / Decimal(45) if plan_end else None,
+                                 'plan_rate':rate if plan_end else None, 'past_usage':past_usage,
+                                 'past':past_details, 'future':future_details}
+    return projection
 
 
 def stock_deadline(current: Decimal, today: date, daily_rate: Decimal, plan_end: date | None, monthly: Decimal) -> str:

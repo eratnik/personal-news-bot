@@ -753,6 +753,54 @@ class IntegrationTests(unittest.TestCase):
         self.client.delete(f'/api/orders/{first}',headers=self.admin)
         self.assertEqual(self.client.post('/api/export/orders-selected.xlsx',headers=self.admin,json={'order_ids':[first],'fields':fields}).status_code,409)
 
+    def test_forecast_details_match_dashboard_and_reflect_stock_and_delivery_changes(self):
+        package=self.package_and_product()
+        with app.database() as db:
+            user=db.execute("SELECT id FROM users WHERE login='boss'").fetchone()['id']
+            db.execute("UPDATE packaging SET monthly_consumption='300' WHERE id=?",(package,))
+            stock=db.execute("INSERT INTO stocktakes(day,author,created_at) VALUES('2026-01-01',?,'2026-01-01T12:00:00+00:00')",(user,)).lastrowid
+            db.execute("INSERT INTO stocktake_items(stocktake_id,packaging_id,quantity) VALUES(?,?,'1000')",(stock,package))
+            ids=[]
+            for day,stamp,quantity in [('2025-12-31','2025-12-31T12:00:00+00:00','500'),
+                    ('2026-01-01','2026-01-01T09:00:00+00:00','10'),('2026-01-01','2026-01-01T18:00:00+00:00','20'),
+                    ('2026-01-01',None,'30'),('2026-01-05','2026-01-05T12:00:00+00:00','100'),
+                    ('2026-01-11','2026-01-11T12:00:00+00:00','200')]:
+                did=db.execute('INSERT INTO deliveries(day,author,created_at) VALUES(?,?,?)',(day,user,stamp)).lastrowid
+                db.execute("INSERT INTO delivery_items(delivery_id,packaging_id,quantity,price) VALUES(?,?,?,'1')",(did,package,quantity))
+                ids.append(did)
+            for imported,ozon,wb,day in [('2026-01-01','1800','0','2026-01-01'),('2026-01-04','500','400','2026-01-04')]:
+                db.execute('INSERT INTO mp_plans(imported_at,packaging_id,ozon,wb,plan_day) VALUES(?,?,?,?,?)',(imported,package,ozon,wb,day))
+        with patch.object(app,'local_now',return_value=datetime(2026,1,10)):
+            endpoint=f'/api/packaging/{package}/forecast-details'
+            self.assertEqual(self.client.get(endpoint).status_code,401)
+            response=self.client.get(endpoint,headers=self.worker)
+            self.assertEqual(response.status_code,200)
+            detail=response.json();calc=detail['calculation'];dashboard=self.client.get('/api/dashboard',headers=self.worker).json()[0]
+            self.assertEqual(detail['calculation_date'],'2026-01-10')
+            self.assertEqual((detail['stock']['id'],detail['stock']['quantity'],detail['plan']['total']),(stock,'1000','900'))
+            self.assertEqual([x['delivery_id'] for x in calc['included_deliveries']],[ids[2],ids[4]])
+            self.assertEqual([x['delivery_id'] for x in calc['excluded_same_day']],[ids[1],ids[3]])
+            self.assertEqual((calc['incoming_total'],calc['past_usage'],calc['current'],calc['future_usage'],calc['forecast']),('120','150','970','780','190'))
+            self.assertEqual((calc['past']['baseline_days'],calc['past']['plan_days'],calc['future']['plan_days']),(3,6,39))
+            self.assertEqual((calc['current'],calc['forecast'],calc['forecast_date']),(dashboard['forecast_current'],dashboard['forecast'],dashboard['forecast_date']))
+            with app.database() as db:
+                db.execute("UPDATE delivery_items SET quantity='50' WHERE delivery_id=?",(ids[4],))
+            changed=self.client.get(endpoint,headers=self.worker).json()['calculation']
+            self.assertEqual((changed['incoming_total'],changed['forecast']),('70','140'))
+            self.assertEqual(changed['forecast'],self.client.get('/api/dashboard',headers=self.worker).json()[0]['forecast'])
+            with app.database() as db:
+                later=db.execute("INSERT INTO stocktakes(day,author,created_at) VALUES('2026-01-09',?,'2026-01-09T12:00:00+00:00')",(user,)).lastrowid
+                db.execute("INSERT INTO stocktake_items(stocktake_id,packaging_id,quantity) VALUES(?,?,'400')",(later,package))
+                db.execute('DELETE FROM mp_plans WHERE packaging_id=?',(package,))
+            later_detail=self.client.get(endpoint,headers=self.worker).json()
+            self.assertEqual(later_detail['stock']['id'],later)
+            self.assertIsNone(later_detail['plan'])
+            self.assertEqual((later_detail['calculation']['incoming_total'],later_detail['calculation']['forecast']),('0','390'))
+            self.assertEqual(later_detail['calculation']['forecast'],self.client.get('/api/dashboard',headers=self.worker).json()[0]['forecast'])
+            with app.database() as db: db.execute('DELETE FROM stocktake_items WHERE packaging_id=?',(package,))
+            self.assertIsNone(self.client.get(endpoint,headers=self.worker).json()['calculation'])
+            self.assertEqual(self.client.get('/api/packaging/999999/forecast-details',headers=self.worker).status_code,404)
+
     def test_plans_reduce_forecast_and_coverage_uses_measured_stock(self):
         package=self.package_and_product();today=date.today().isoformat()
         self.client.post('/api/stocktakes',headers=self.worker,json={'day':today,'items':[{'packaging_id':package,'quantity':40}]})

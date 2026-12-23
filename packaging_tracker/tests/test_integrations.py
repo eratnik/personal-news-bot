@@ -103,7 +103,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertTrue(status['last_verified_at'])
         self.assertGreater(status['size_bytes'],0)
         self.assertEqual(self.client.get('/api/settings',headers=self.worker).status_code,403)
-        old=app.DATA/'backups'/'packaging-2026-01-10.sqlite3'
+        old=app.DATA/'backups'/'packaging-2026-01-10-00.sqlite3'
         self.assertTrue(old.exists())
         with patch.object(app,'local_now',return_value=datetime(2026,1,11)),patch.object(app,'verify_backup',side_effect=app.sqlite3.DatabaseError('test')):
             with self.assertRaises(app.sqlite3.DatabaseError): app.backup_database()
@@ -111,13 +111,13 @@ class IntegrationTests(unittest.TestCase):
         self.assertTrue(status['available'])
         self.assertEqual(status['backup_day'],'2026-01-10')
         self.assertTrue(status['last_error_at'])
-        self.assertFalse((app.DATA/'backups'/'packaging-2026-01-11.sqlite3').exists())
-        self.assertFalse((app.DATA/'backups'/'packaging-2026-01-11.tmp').exists())
+        self.assertFalse((app.DATA/'backups'/'packaging-2026-01-11-00.sqlite3').exists())
+        self.assertFalse(list((app.DATA/'backups').glob('packaging-2026-01-11-00-*.tmp')))
         missing=Path(self.tmp.name)/'missing-source.sqlite3'
         with patch.object(app,'DB',missing),patch.object(app,'local_now',return_value=datetime(2026,1,12)):
             with self.assertRaises(app.sqlite3.OperationalError): app.backup_database()
         self.assertFalse(missing.exists())
-        self.assertFalse((app.DATA/'backups'/'packaging-2026-01-12.sqlite3').exists())
+        self.assertFalse((app.DATA/'backups'/'packaging-2026-01-12-00.sqlite3').exists())
         with closing(app.sqlite3.connect(old)) as restored:
             self.assertEqual(restored.execute('PRAGMA integrity_check').fetchone()[0],'ok')
             self.assertEqual(restored.execute('SELECT name FROM packaging WHERE id=?',(package,)).fetchone()[0],'Коробка')
@@ -140,7 +140,7 @@ class IntegrationTests(unittest.TestCase):
             app.backup_database()
             self.client.post('/api/packaging',headers=self.admin,json={'name':'Добавлена после копии'})
             restored=Path(self.tmp.name)/'restored.sqlite3'
-            shutil.copyfile(app.DATA/'backups'/'packaging-2026-01-10.sqlite3',restored)
+            shutil.copyfile(app.DATA/'backups'/'packaging-2026-01-10-00.sqlite3',restored)
             with patch.object(app,'DB',restored):
                 dashboard=self.client.get('/api/dashboard',headers=self.admin).json()
                 self.assertEqual(len(dashboard),1)
@@ -148,6 +148,54 @@ class IntegrationTests(unittest.TestCase):
                 self.assertEqual(dashboard[0]['orders'][0]['remaining'],'30')
             self.assertEqual(len(self.client.get('/api/dashboard',headers=self.admin).json()),2)
 
+    def test_backup_copies_each_half_day_without_replacing_existing(self):
+        package=self.package_and_product()
+        backups=app.DATA/'backups'
+        with patch.object(app,'local_now',return_value=datetime(2026,1,10,11,59)):
+            app.backup_database()
+            first=backups/'packaging-2026-01-10-00.sqlite3'
+            first_bytes=first.read_bytes()
+            with app.database() as db: db.execute("UPDATE packaging SET name='Изменена' WHERE id=?",(package,))
+            app.backup_database()
+            self.assertEqual(first.read_bytes(),first_bytes)
+        with patch.object(app,'local_now',return_value=datetime(2026,1,10,12,0)):
+            app.backup_database()
+        second=backups/'packaging-2026-01-10-12.sqlite3'
+        self.assertTrue(second.exists())
+        with closing(app.sqlite3.connect(first)) as db:
+            self.assertEqual(db.execute('SELECT name FROM packaging WHERE id=?',(package,)).fetchone()[0],'Коробка')
+        with closing(app.sqlite3.connect(second)) as db:
+            self.assertEqual(db.execute('SELECT name FROM packaging WHERE id=?',(package,)).fetchone()[0],'Изменена')
+        status=self.client.get('/api/settings',headers=self.admin).json()['backup_status']
+        self.assertEqual(status['backup_file'],second.name)
+        self.assertTrue(status['available'])
+
+    def test_backup_keeps_current_snapshot_and_leaves_unowned_files(self):
+        backup_dir=app.DATA/'backups';backup_dir.mkdir()
+        for day in range(1,15):
+            (backup_dir/f'packaging-2026-02-{day:02d}-00.sqlite3').write_bytes(b'test')
+        personal=backup_dir/'packaging-personal.sqlite3';personal.write_bytes(b'keep')
+        with patch.object(app,'local_now',return_value=datetime(2026,1,1,0)):
+            app.backup_database()
+        current=backup_dir/'packaging-2026-01-01-00.sqlite3'
+        self.assertTrue(current.exists())
+        self.assertEqual(len([p for p in backup_dir.glob('packaging-*.sqlite3') if p!=personal]),14)
+        self.assertEqual(personal.read_bytes(),b'keep')
+
+    def test_legacy_backup_status_and_staleness(self):
+        backup_dir=app.DATA/'backups';backup_dir.mkdir()
+        (backup_dir/'packaging-2000-01-01.sqlite3').write_bytes(b'legacy')
+        (app.DATA/'backup-status.json').write_text('{"backup_day":"2000-01-01","last_verified_at":"2000-01-01T00:00:00+00:00"}',encoding='utf-8')
+        status=self.client.get('/api/settings',headers=self.admin).json()['backup_status']
+        self.assertTrue(status['available'])
+        self.assertTrue(status['stale'])
+
+    def test_scheduler_backs_off_failed_copies_but_keeps_checking_notifications(self):
+        with patch.object(app.stop_scheduler,'wait',side_effect=[False,False,True]),patch.object(app,'local_now',return_value=datetime(2026,1,1,2)),patch.object(app.time,'monotonic',return_value=100),patch.object(app,'backup_database',side_effect=OSError('disk')) as backup,patch.object(app,'check_notifications') as check:
+            with self.assertLogs('packaging_tracker',level='ERROR'):
+                app.scheduler_loop()
+        self.assertEqual(backup.call_count,1)
+        self.assertEqual(check.call_count,3)
     def test_role_management_is_admin_only_and_persists_permissions(self):
         self.assertEqual(self.client.get('/api/roles',headers=self.worker).status_code,403)
         roles=self.client.get('/api/roles',headers=self.admin).json()

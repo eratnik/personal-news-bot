@@ -1,5 +1,6 @@
 import json
 import os
+import ssl
 import tempfile
 import unittest
 
@@ -13,6 +14,13 @@ def item(section, label, value):
 
 
 class RegistryTest(unittest.TestCase):
+    def test_tls_verifies_hostname_and_complete_chain(self):
+        context = app.registry_tls_context()
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
+        if hasattr(ssl, 'VERIFY_X509_PARTIAL_CHAIN'):
+            self.assertFalse(context.verify_flags & ssl.VERIFY_X509_PARTIAL_CHAIN)
+
     def setUp(self):
         with app.db() as c:
             c.execute('DELETE FROM cert_registry_documents')

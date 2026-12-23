@@ -11,6 +11,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 from urllib.request import urlopen
 from urllib.error import HTTPError, URLError
@@ -48,6 +49,15 @@ def save(url, data):
                   (url, datetime.now(timezone.utc).isoformat(), json.dumps(data, ensure_ascii=False)))
 
 
+def registry_tls_context():
+    context = ssl.create_default_context()
+    if hasattr(ssl, 'VERIFY_X509_PARTIAL_CHAIN'):
+        context.verify_flags &= ~ssl.VERIFY_X509_PARTIAL_CHAIN
+    context.load_verify_locations(cafile=str(Path(__file__).with_name('globalsign-r46-root.pem')))
+    context.load_verify_locations(cafile=str(Path(__file__).with_name('globalsign-r46-intermediate.pem')))
+    return context
+
+
 def check_api():
     """Probe a public dictionary endpoint using normal DNS and TLS verification."""
     host = 'api.belgiss.by'
@@ -58,7 +68,8 @@ def check_api():
     except OSError as exc:
         return f'DNS: {type(exc).__name__}: {exc}'
     try:
-        with urlopen(f'https://{host}/tsouz/applicant-type', timeout=20) as response:
+        context = registry_tls_context()
+        with urlopen(f'https://{host}/tsouz/applicant-type', timeout=20, context=context) as response:
             return f'DNS: OK; HTTPS: HTTP {response.status}'
     except HTTPError as exc:
         return f'DNS: OK; HTTPS: HTTP {exc.code}'

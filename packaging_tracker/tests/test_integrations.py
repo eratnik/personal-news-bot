@@ -517,6 +517,83 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(len(db.execute("SELECT name FROM sqlite_master WHERE type='index' AND name IN ('products_sku','products_sku_nocase')").fetchall()),2)
             db.execute('UPDATE products SET packaging_id=NULL WHERE id=?',(row['id'],))
 
+    def test_schema_upgrade_creates_verified_copy_and_restart_is_idempotent(self):
+        package=self.package_and_product()
+        with app.database() as db:
+            db.execute('DROP TABLE delivery_requests')
+            db.execute('PRAGMA user_version=0')
+        app.initialize()
+        copies=list((app.DATA/'backups'/'migrations').glob('before-v0-to-v1-*.sqlite3'))
+        self.assertEqual(len(copies),1)
+        with closing(app.sqlite3.connect(copies[0])) as db:
+            self.assertEqual(db.execute('PRAGMA integrity_check').fetchone()[0],'ok')
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],0)
+            self.assertEqual(db.execute('SELECT name FROM packaging WHERE id=?',(package,)).fetchone()[0],'Коробка')
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='delivery_requests'").fetchone())
+        with app.database() as db:
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],app.SCHEMA_VERSION)
+            self.assertIsNotNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='delivery_requests'").fetchone())
+            self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(),[])
+        app.initialize()
+        self.assertEqual(len(list((app.DATA/'backups'/'migrations').glob('*.sqlite3'))),1)
+        settings=self.client.get('/api/settings',headers=self.admin).json()
+        self.assertEqual((settings['schema_version'],settings['migration_backups']),(app.SCHEMA_VERSION,1))
+
+    def test_failed_schema_migration_rolls_back_after_creating_copy(self):
+        package=self.package_and_product()
+        with app.database() as db: db.execute('PRAGMA user_version=0')
+        def interrupted(db,_script):
+            db.execute('CREATE TABLE migration_test_partial(value TEXT)')
+            db.execute("UPDATE packaging SET name='Несохранённое изменение' WHERE id=?",(package,))
+            raise RuntimeError('test interruption')
+        with patch.object(app,'execute_schema',side_effect=interrupted):
+            with self.assertRaises(RuntimeError): app.initialize()
+        with app.database() as db:
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],0)
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='migration_test_partial'").fetchone())
+            self.assertEqual(db.execute('SELECT name FROM packaging WHERE id=?',(package,)).fetchone()['name'],'Коробка')
+        copies=list((app.DATA/'backups'/'migrations').glob('*.sqlite3'))
+        self.assertEqual(len(copies),1)
+        with closing(app.sqlite3.connect(copies[0])) as db:
+            self.assertEqual(db.execute('PRAGMA integrity_check').fetchone()[0],'ok')
+            self.assertEqual(db.execute('SELECT name FROM packaging WHERE id=?',(package,)).fetchone()[0],'Коробка')
+
+    def test_missing_migration_backup_or_newer_schema_stops_without_changes(self):
+        package=self.package_and_product()
+        with app.database() as db:
+            db.execute('DROP TABLE delivery_requests')
+            db.execute('PRAGMA user_version=0')
+        with patch.object(app,'backup_before_migration',side_effect=OSError('backup unavailable')):
+            with self.assertRaises(OSError): app.initialize()
+        with app.database() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='delivery_requests'").fetchone())
+            self.assertEqual(db.execute('SELECT name FROM packaging WHERE id=?',(package,)).fetchone()['name'],'Коробка')
+            db.execute(f'PRAGMA user_version={app.SCHEMA_VERSION+1}')
+        with self.assertRaisesRegex(RuntimeError,'более новой версией'): app.initialize()
+        with app.database() as db:
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],app.SCHEMA_VERSION+1)
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='delivery_requests'").fetchone())
+
+    def test_incomplete_pre_migration_copy_is_not_published(self):
+        self.package_and_product()
+        with self.assertRaises(app.sqlite3.DatabaseError):
+            app.backup_before_migration({'not_the_actual_schema'},0)
+        backup_dir=app.DATA/'backups'/'migrations'
+        self.assertEqual(list(backup_dir.iterdir()),[])
+
+    def test_schema_upgrade_reserves_writer_before_copy(self):
+        package=self.package_and_product()
+        with app.database() as db: db.execute('PRAGMA user_version=0')
+        original=app.backup_before_migration
+        def checked_backup(tables,version):
+            with closing(app.sqlite3.connect(app.DB,timeout=0.1)) as writer:
+                with self.assertRaises(app.sqlite3.OperationalError):
+                    writer.execute("UPDATE packaging SET name='Конкурирующее изменение' WHERE id=?",(package,))
+            return original(tables,version)
+        with patch.object(app,'backup_before_migration',side_effect=checked_backup): app.initialize()
+        with app.database() as db:
+            self.assertEqual(db.execute('SELECT name FROM packaging WHERE id=?',(package,)).fetchone()['name'],'Коробка')
+
     def test_detached_product_can_be_assigned_from_plan_import(self):
         package=self.package_and_product()
         product=self.client.get('/api/dashboard',headers=self.admin).json()[0]['products'][0]

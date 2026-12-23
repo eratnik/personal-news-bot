@@ -8,6 +8,7 @@ repo=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(repo/'packaging_tracker'))
 with tempfile.TemporaryDirectory() as temp:
     os.environ['PACKAGING_DATA']=temp
+    os.environ['HA_OPTIONS_PATH']=str(Path(temp)/'no-options.json')
     import app
     app.initialize()
     with app.database() as db:

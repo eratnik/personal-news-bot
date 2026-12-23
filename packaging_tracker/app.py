@@ -40,7 +40,7 @@ dummy_password_hash = passwords.hash(secrets.token_urlsafe(24))
 login_lock = threading.Lock()
 login_failures = {}
 bearer = HTTPBearer()
-app = FastAPI(title="Учёт упаковки", version="0.1.41",openapi_url=None)
+app = FastAPI(title="Учёт упаковки", version="0.1.42",openapi_url=None)
 app.mount('/static',StaticFiles(directory=Path(__file__).parent / 'static'),name='static')
 app.mount('/swagger-ui',StaticFiles(directory=swagger_ui_path),name='swagger-ui')
 
@@ -105,10 +105,73 @@ def database():
         db.close()
 
 
+SCHEMA_VERSION = 1
+
+
+def backup_before_migration(source_tables, old_version):
+    """Create and verify an independent snapshot before any schema change."""
+    import tempfile
+    backup_dir=DATA/'backups'/'migrations'
+    backup_dir.mkdir(parents=True,exist_ok=True)
+    prefix=f'before-v{old_version}-to-v{SCHEMA_VERSION}-'
+    fd,tmp_name=tempfile.mkstemp(prefix=prefix,suffix='.tmp',dir=backup_dir)
+    os.close(fd)
+    temporary=Path(tmp_name)
+    target=temporary.with_suffix('.sqlite3')
+    try:
+        source_uri=DB.resolve().as_uri()+'?mode=ro'
+        with closing(sqlite3.connect(source_uri,uri=True)) as source,closing(sqlite3.connect(temporary)) as destination:
+            source.backup(destination)
+            if [r[0] for r in destination.execute('PRAGMA integrity_check')] != ['ok']:
+                raise sqlite3.DatabaseError('Проверка резервной копии перед миграцией не пройдена')
+            copied={r[0] for r in destination.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+            if copied != source_tables:
+                raise sqlite3.DatabaseError('Резервная копия перед миграцией неполная')
+        if target.exists():
+            raise FileExistsError('Имя копии перед миграцией уже занято')
+        temporary.replace(target)
+        return target
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def execute_schema(db, script):
+    statement=''
+    for line in script.splitlines(keepends=True):
+        statement+=line
+        if sqlite3.complete_statement(statement):
+            db.execute(statement)
+            statement=''
+    if statement.strip():
+        raise sqlite3.OperationalError('Неполный SQL в миграции схемы')
+
+
 def initialize():
     with database() as db:
         db.execute("PRAGMA journal_mode=WAL")
-        db.executescript("""
+        db.execute('BEGIN IMMEDIATE')
+        schema_version=db.execute('PRAGMA user_version').fetchone()[0]
+        if schema_version>SCHEMA_VERSION:
+            raise RuntimeError('База создана более новой версией приложения; восстановите совместимую версию')
+        tables={r['name'] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+        required={'users','access_roles','audit_log','packaging','products','orders','deliveries','delivery_requests','delivery_items','stocktakes','stocktake_items','payments','settings','mp_plans','notification_state','revoked_tokens','price_history','price_invoices'}
+        required_columns={'users':{'active','token_version','access_role_id'},'packaging':{'migration_price'},
+                          'products':{'note','no_packaging'},'deliveries':{'note','created_at','total_override'},
+                          'stocktakes':{'source_author','note','created_at'},'mp_plans':{'plan_day'},'price_history':{'invoice_id'}}
+        missing=not required.issubset(tables)
+        for table,columns in required_columns.items():
+            if table in tables and not columns.issubset({r['name'] for r in db.execute(f'PRAGMA table_info({table})')}):
+                missing=True
+        if 'products' in tables:
+            product_columns={r['name']:r for r in db.execute('PRAGMA table_info(products)')}
+            if 'packaging_id' not in product_columns or product_columns['packaging_id']['notnull']:
+                missing=True
+            indexes={r['name'] for r in db.execute('PRAGMA index_list(products)')}
+            if not {'products_sku','products_sku_nocase'}.issubset(indexes):
+                missing=True
+        if tables and (schema_version<SCHEMA_VERSION or missing):
+            backup_before_migration(tables,schema_version)
+        execute_schema(db,"""
         CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, login TEXT NOT NULL UNIQUE,
           password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('admin','warehouse')));
         CREATE TABLE IF NOT EXISTS access_roles(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -170,7 +233,6 @@ def initialize():
         # Older installations required every product to have a package. Keep
         # product identities and details while allowing a detached product.
         if next(r for r in db.execute('PRAGMA table_info(products)') if r['name']=='packaging_id')['notnull']:
-            db.execute('BEGIN IMMEDIATE')
             db.execute('ALTER TABLE products RENAME TO products_before_detach')
             db.execute("CREATE TABLE products(id INTEGER PRIMARY KEY, name TEXT NOT NULL, sku TEXT, packaging_id INTEGER REFERENCES packaging(id), note TEXT NOT NULL DEFAULT '', no_packaging INTEGER NOT NULL DEFAULT 0)")
             db.execute('INSERT INTO products(id,name,sku,packaging_id,note,no_packaging) SELECT id,name,sku,packaging_id,note,no_packaging FROM products_before_detach')
@@ -182,6 +244,7 @@ def initialize():
             db.execute("INSERT OR IGNORE INTO access_roles(name,permissions,system_key) VALUES(?,?,?)",
                        (name,json.dumps(permissions,ensure_ascii=False),system_key))
         db.execute("UPDATE users SET access_role_id=(SELECT id FROM access_roles WHERE system_key='warehouse') WHERE role='warehouse' AND access_role_id IS NULL")
+        db.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
 
 
 initialize()
@@ -1883,10 +1946,15 @@ def delivery_options(user=Depends(require('delivery'))):
 def read_settings(user=Depends(admin)):
     with database() as db:
         values = {row['key']:row['value'] for row in db.execute('SELECT key,value FROM settings')}
+        schema_version=db.execute('PRAGMA user_version').fetchone()[0]
+    try:
+        migration_backups=len(list((DATA/'backups'/'migrations').glob('before-v*-to-v*-*.sqlite3')))
+    except OSError:
+        migration_backups=None
     return {'opening_debt':values.get('opening_debt','0'), 'telegram_configured':bool(values.get('telegram_token')),
             'telegram_chat':values.get('telegram_chat',''), 'telegram_topic_id':values.get('telegram_topic_id',''), 'telegram_time':values.get('telegram_time','09:00'),
             'google_url':values.get('google_url',''), 'delivery_tolerance':values.get('delivery_tolerance','5'),
-            'backup_status':read_backup_status()}
+            'backup_status':read_backup_status(),'app_version':app.version,'schema_version':schema_version,'migration_backups':migration_backups}
 
 
 @app.put('/api/settings')

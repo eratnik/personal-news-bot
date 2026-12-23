@@ -3481,28 +3481,30 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     .watch-bar label{{min-width:0}}
     .watch-bar select{{display:block;width:100%;margin-top:5px}}
     #watch-filters{{position:sticky;top:0;z-index:20;background:white;padding:8px 0 1px}}
-    .watch-search{{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,150px),1fr));align-items:end;gap:8px 12px}}
+    .watch-search{{display:grid;grid-template-columns:minmax(160px,1fr) minmax(0,5fr);align-items:start;gap:8px 12px}}
     .watch-search>label{{min-width:0}}
-    .watch-mobile-filters{{display:contents}}
+    .watch-mobile-filters{{display:block;min-width:0;margin:0;padding:0;border:0}}
     .watch-mobile-filters>summary{{display:none}}
-    .watch-bar{{display:contents}}
+    .watch-bar{{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px;align-items:end}}
     .watch-submit{{margin-bottom:12px;align-items:center}}
-    .watch-extra{{grid-column:1 / -1;padding:2px 0;border:0;margin:0}}
+    .watch-extra{{padding:4px 0 0;border:0;margin:0}}
     .watch-extra .fields{{margin-top:10px}} .watch-extra select{{display:block;width:100%;margin-top:5px}}
     .watch-js .watch-submit button{{display:none}}
     #watch-export[aria-disabled=true]{{opacity:.45;cursor:wait}}
     .watch-top{{position:fixed;right:20px;bottom:20px;z-index:30;width:44px;height:44px;padding:0;
       border:0;border-radius:50%;font-size:26px;line-height:1;background:rgba(18,76,60,.72);color:white}}
     .watch-top:hover,.watch-top:focus-visible{{background:#124c3c}}
+    @media(max-width:1000px){{.watch-bar{{grid-template-columns:repeat(3,minmax(0,1fr))}}}}
     @media(max-width:600px){{section,details{{padding:12px}}
       .watch-js #watch-filters{{max-height:60dvh;overflow-y:auto}}
-      .watch-js .watch-search{{display:flex;flex-wrap:wrap}}
-      .watch-js .watch-search>label{{flex:1 1 155px}}
+      .watch-search{{display:flex;flex-wrap:wrap}}
+      .watch-search>label{{flex:1 1 155px}}
+      .watch-mobile-filters{{flex:1 0 100%}}
       .watch-js .watch-mobile-filters{{display:block;flex:0 0 auto;padding:0;border:0;margin:0}}
       .watch-js .watch-mobile-filters>summary{{display:block;padding:9px 12px;border:1px solid #a9bcb5;border-radius:8px}}
       .watch-js .watch-mobile-filters[open]{{flex:1 0 100%}}
       .watch-js .watch-mobile-filters[open]>.watch-bar{{margin-top:10px}}
-      .watch-js .watch-bar{{display:flex}}
+      .watch-bar{{grid-template-columns:repeat(2,minmax(0,1fr))}}
       .watch-js .watch-extra{{margin-top:10px}}
     }}
     h1 a{{color:inherit;text-decoration:none;font-weight:inherit}} h1 a:hover{{text-decoration:underline}}

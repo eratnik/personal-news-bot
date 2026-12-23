@@ -1,0 +1,21 @@
+name: "Реестр сертификатов"
+description: "Поиск документов НСПС на бытовую технику"
+version: "0.1.0"
+slug: cert_registry
+arch:
+  - amd64
+  - aarch64
+startup: application
+boot: auto
+init: true
+ingress: true
+ingress_port: 8099
+panel_admin: true
+panel_icon: mdi:certificate-outline
+options:
+  refresh_hours: 24
+  max_records_per_query: 10000
+schema:
+  refresh_hours: int(1,168)
+  max_records_per_query: int(1,10000)
+url: https://github.com/eratnik/personal-news-bot/tree/main/cert_registry

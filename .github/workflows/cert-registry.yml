@@ -1,0 +1,28 @@
+name: Certificate registry
+
+on:
+  push:
+    paths:
+      - 'cert_registry/**'
+      - '.github/workflows/cert-registry.yml'
+  pull_request:
+    paths:
+      - 'cert_registry/**'
+      - '.github/workflows/cert-registry.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m unittest -v test_app
+        working-directory: cert_registry
+      - run: docker build -t cert-registry-test ./cert_registry
+      - run: docker run --rm --entrypoint python cert-registry-test smoke_import.py

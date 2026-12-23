@@ -1,4 +1,6 @@
 import unittest
+import tempfile
+from pathlib import Path
 import xml.etree.ElementTree as ET
 from urllib.parse import parse_qs, urlsplit
 from urllib.error import HTTPError
@@ -21,6 +23,40 @@ def detail(identifier):
 
 
 class CollectorTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        p = patch.object(collector, 'CURSOR_FILE', Path(self.tmp.name) / 'cursor.json')
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_resume_after_429_skips_already_saved_cards(self):
+        calls, saved = [], {}
+        listing_xml = ET.fromstring('<response><items><item><documents_id>1</documents_id></item><item><documents_id>2</documents_id></item></items><_meta><pageCount>1</pageCount></_meta></response>')
+        fail_once = [True]
+        def fetch(url):
+            calls.append(url)
+            if 'tsouz-certifs-light?' in url:
+                return listing_xml
+            identifier = url.rsplit('/', 1)[-1]
+            if identifier == '2' and fail_once[0]:
+                fail_once[0] = False
+                raise collector.RateLimited('HTTP 429')
+            return detail(identifier)
+        def save(url, data): saved[url] = data
+        def exists(url, _since): return url in saved
+        with patch.object(collector, 'blocked_until', return_value=0):
+            first, errors = collector.collect(save, 100, lambda _: None, fetch=fetch, already_saved=exists)
+            self.assertEqual(first, {'1'})
+            self.assertTrue(errors)
+            self.assertTrue(collector.CURSOR_FILE.exists())
+            second, errors = collector.collect(save, 100, lambda _: None, fetch=fetch, already_saved=exists)
+        self.assertEqual(second, {'1', '2'})
+        self.assertFalse(errors)
+        self.assertFalse(collector.CURSOR_FILE.exists())
+        self.assertEqual(sum(url.endswith('/tsouz-certifs/1') for url in calls), 1)
+        self.assertEqual(sum(url.endswith('/tsouz-certifs/2') for url in calls), 2)
+
     def test_api_429_records_retry_after(self):
         headers = Message()
         headers['Retry-After'] = '1800'

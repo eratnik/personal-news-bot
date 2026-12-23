@@ -19,6 +19,23 @@ def item(section, label, value):
 
 
 class RegistryTest(unittest.TestCase):
+    def test_scheduler_retries_after_rate_limit(self):
+        class FakeEvent:
+            calls = []
+            def wait(self, delay=None):
+                self.calls.append(delay)
+                return delay is None
+            def clear(self): pass
+        event = FakeEvent()
+        with patch.object(app, 'schedule_changed', event), \
+             patch.object(app, 'options', return_value={'refresh_hours': 24}), \
+             patch.object(app.time, 'time', return_value=1000), \
+             patch.object(app, 'blocked_until', return_value=1900), \
+             patch.object(app, 'start_collection', side_effect=StopIteration):
+            with self.assertRaises(StopIteration):
+                app.scheduler()
+        self.assertEqual(event.calls, [None, 905])
+
     def test_rate_limit_is_persisted_and_blocks_new_requests(self):
         class LimitedResponse:
             status = 429
@@ -119,6 +136,13 @@ class RegistryTest(unittest.TestCase):
         self.assertIn('Испытания A+', page)
         with app.db() as c:
             self.assertEqual(c.execute('SELECT count(*) FROM cert_registry_documents').fetchone()[0], 1)
+
+    def test_existing_card_is_skipped_only_while_fresh(self):
+        url = 'https://tsouz.belgiss.by/#!/nsps/certifs/1/view'
+        app.save(url, self.data)
+        self.assertTrue(app.already_saved_since(url, '2000-01-01T00:00:00+00:00'))
+        self.assertFalse(app.already_saved_since(url, '2999-01-01T00:00:00+00:00'))
+        self.assertFalse(app.already_saved_since(url + 'missing', '2000-01-01T00:00:00+00:00'))
 
     def test_html_escapes_source(self):
         self.data['fields'][2]['value'] = '<script>alert(1)</script>'

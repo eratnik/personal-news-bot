@@ -1,7 +1,10 @@
 """Import the same XML resources used by the public NСPS registry interface."""
 import time
+import json
+import os
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import HTTPSHandler, Request, build_opener
@@ -11,6 +14,7 @@ from api_bridge import ApiRedirects, MAX_BYTES, blocked_until, remember_limit, r
 API = 'https://api.belgiss.by/tsouz/'
 BASE = 'https://tsouz.belgiss.by/#!/nsps/certifs/'
 TERMS = ('холодиль', 'морозиль', 'стираль')
+CURSOR_FILE = Path(os.environ.get('CERT_REGISTRY_CURSOR_FILE', '/data/cert-registry-cursor.json'))
 _last_request = 0.0
 
 
@@ -22,7 +26,7 @@ def get_xml(url):
     global _last_request
     if blocked_until() > time.time():
         raise RateLimited('Сохраняется пауза после HTTP 429')
-    delay = 2.0 - (time.monotonic() - _last_request)
+    delay = 8.0 - (time.monotonic() - _last_request)
     if delay > 0:
         time.sleep(delay)
     _last_request = time.monotonic()
@@ -96,11 +100,35 @@ def parse_detail(root):
     return {'fields': fields, 'headings': headings, 'raw_xml': ET.tostring(root, encoding='unicode')}
 
 
-def collect(save, limit, progress, fetch=get_xml):
+def read_cursor(refresh_hours=24):
+    try:
+        cursor = json.loads(CURSOR_FILE.read_text(encoding='utf-8'))
+        if not (0 <= int(cursor['term']) < len(TERMS) and int(cursor['page']) >= 1 and int(cursor['processed']) >= 0):
+            raise ValueError('invalid cursor')
+        datetime.fromisoformat(cursor['started'])
+        return cursor
+    except FileNotFoundError:
+        threshold = datetime.now(timezone.utc) - timedelta(hours=refresh_hours)
+        return {'term': 0, 'page': 1, 'processed': 0, 'started': threshold.isoformat()}
+    except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        raise ValueError('Не удалось прочитать положение предыдущей загрузки') from exc
+
+
+def write_cursor(cursor):
+    CURSOR_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temp = CURSOR_FILE.with_suffix('.tmp')
+    temp.write_text(json.dumps(cursor), encoding='utf-8')
+    temp.replace(CURSOR_FILE)
+
+
+def collect(save, limit, progress, fetch=get_xml, already_saved=None, refresh_hours=24):
     found, visited, errors = set(), set(), []
-    for term in TERMS:
-        page = 1
-        term_count = 0
+    cursor = read_cursor(refresh_hours)
+    write_cursor(cursor)
+    for term_index in range(int(cursor['term']), len(TERMS)):
+        term = TERMS[term_index]
+        page = int(cursor['page'])
+        term_count = int(cursor['processed'])
         try:
             while True:
                 if blocked_until() > time.time():
@@ -136,6 +164,9 @@ def collect(save, limit, progress, fetch=get_xml):
                         continue
                     visited.add(identifier)
                     try:
+                        if already_saved and already_saved(BASE + identifier + '/view', cursor['started']):
+                            found.add(identifier)
+                            continue
                         detail = fetch(API + 'tsouz-certifs/' + identifier)
                         if text(detail, 'documents_id') != identifier or text(detail, 'nsps') != '1':
                             raise ValueError('Идентификатор или тип карточки не совпадает')
@@ -152,9 +183,15 @@ def collect(save, limit, progress, fetch=get_xml):
                     errors.append(f'{term}: достигнут лимит {limit}; результаты обработаны не полностью')
                     break
                 page += 1
+                cursor.update(term=term_index, page=page, processed=term_count)
+                write_cursor(cursor)
         except RateLimited as exc:
             errors.append(str(exc))
-            break
+            return found, errors
         except Exception as exc:
             errors.append(f'{term}, страница {page}: {type(exc).__name__}: {exc}')
+        if term_index + 1 < len(TERMS):
+            cursor.update(term=term_index + 1, page=1, processed=0)
+            write_cursor(cursor)
+    CURSOR_FILE.unlink(missing_ok=True)
     return found, errors

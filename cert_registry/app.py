@@ -21,6 +21,7 @@ from api_bridge import blocked_until, remember_limit, registry_tls_context
 OPTIONS = os.environ.get('CERT_REGISTRY_OPTIONS', '/data/options.json')
 DB = os.environ.get('CERT_REGISTRY_DB', '/data/certificates.sqlite3')
 lock = threading.Lock()
+schedule_changed = threading.Event()
 state = {'running': False, 'message': 'Обновление ещё не запускалось'}
 
 
@@ -52,6 +53,13 @@ def save(url, data):
                   (url, datetime.now(timezone.utc).isoformat(), json.dumps(compact, ensure_ascii=False)))
         if raw_xml is not None:
             c.execute('INSERT INTO cert_registry_raw_xml (url, raw_xml) VALUES (?, ?) ON CONFLICT(url) DO UPDATE SET raw_xml=excluded.raw_xml', (url, raw_xml))
+
+
+def already_saved_since(url, since):
+    with db() as c:
+        c.execute('SELECT updated FROM cert_registry_documents WHERE url = ?', (url,))
+        row = c.fetchone()
+        return bool(row and row[0] >= since)
 
 
 def check_api():
@@ -101,14 +109,17 @@ def run_collection():
             when = datetime.fromtimestamp(blocked_until(), timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
             state['message'] = f'Реестр ограничил запросы (HTTP 429). Повтор не ранее {when}.'
             return
-        time.sleep(2)
+        time.sleep(8)
         try:
-            limit = max(1, min(10000, int(options().get('max_records_per_query', 10000))))
+            settings = options()
+            limit = max(1, min(10000, int(settings.get('max_records_per_query', 10000))))
+            hours = max(1, min(168, int(settings.get('refresh_hours', 24))))
         except (OSError, ValueError, TypeError):
             limit = 10000
+            hours = 24
         def progress(message):
             state['message'] = message
-        found, errors = collect(save, limit, progress)
+        found, errors = collect(save, limit, progress, already_saved=already_saved_since, refresh_hours=hours)
         state['message'] = f'Обработано ссылок: {len(found)}. ' + ('Ошибки: ' + '; '.join(errors[:5]) if errors else 'Загрузка завершена.')
     except Exception as exc:
         state['message'] = 'Ошибка загрузки. Проверьте подключение к базе и журнал приложения.'
@@ -116,6 +127,7 @@ def run_collection():
     finally:
         with lock:
             state['running'] = False
+        schedule_changed.set()
 
 
 def values(data, label, section=None):
@@ -205,12 +217,16 @@ def start_collection():
 
 def scheduler():
     while True:
+        schedule_changed.wait()
+        schedule_changed.clear()
         try:
             hours = max(1, min(168, int(options().get('refresh_hours', 24))))
         except (OSError, ValueError, TypeError):
             hours = 24
-        time.sleep(hours * 3600)
-        start_collection()
+        now = time.time()
+        delay = max(1, blocked_until() - now + 5) if blocked_until() > now else hours * 3600
+        if not schedule_changed.wait(delay):
+            start_collection()
 
 
 if __name__ == '__main__':

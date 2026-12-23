@@ -35,6 +35,7 @@ def fake_fetch(url):
 
 with tempfile.TemporaryDirectory() as tmp:
     app.DB = str(Path(tmp) / 'certificates.sqlite3')
+    collector.CURSOR_FILE = Path(tmp) / 'cursor.json'
     found, errors = collector.collect(app.save, 100, print, fetch=fake_fetch)
     assert not errors, errors
     assert found == {'2999539'}, found

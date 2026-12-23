@@ -3,7 +3,9 @@ import json
 import os
 import re
 import socket
+import ssl
 import sqlite3
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -61,7 +63,21 @@ def check_api():
     except HTTPError as exc:
         return f'DNS: OK; HTTPS: HTTP {exc.code}'
     except (OSError, URLError) as exc:
-        return f'DNS: OK; HTTPS: {type(exc).__name__}: {exc}'
+        result = f'DNS: OK; HTTPS: {type(exc).__name__}: {exc}'
+        # Inspect the certificate offered by the endpoint for diagnostics only.
+        # It is untrusted until independently verified; no data is accepted from it.
+        try:
+            pem = ssl.get_server_certificate((host, 443), timeout=10)
+            with tempfile.NamedTemporaryFile(mode='w', encoding='ascii', suffix='.pem') as file:
+                file.write(pem)
+                file.flush()
+                cert = ssl._ssl._test_decode_cert(file.name)
+            issuer = ', '.join(f'{key}={value}' for group in cert.get('issuer', ()) for key, value in group)
+            subject = ', '.join(f'{key}={value}' for group in cert.get('subject', ()) for key, value in group)
+            issuing_urls = ', '.join(cert.get('caIssuers', ())) or 'не указано'
+            return f'{result}; предоставленный сертификат (не проверен): {subject}; издатель: {issuer}; сертификат издателя: {issuing_urls}'
+        except Exception as diagnostic_exc:
+            return f'{result}; описание сертификата недоступно: {type(diagnostic_exc).__name__}'
 
 
 def run_collection():

@@ -26,6 +26,11 @@ def fold(s):
     return ' '.join(s.casefold().split()).replace('ё','е')
 
 
+def model_in_names(names):
+    # Keep separate product names apart even when punctuation is ignored.
+    return '\n'.join(norm(part) for part in re.split(r'[\n,;]+', names or ''))
+
+
 def project(data):
     ids = (values(data,'Идентификатор объекта оценки соответствия')
            + values(data,'Заводской номер единичного изделия или обозначение у группы одинаковых единиц продукции')
@@ -40,7 +45,9 @@ def project(data):
 
 def matches(data, model='', category='', manufacturer=''):
     p = project(data)
-    return (norm(model) in p['model'] and norm(manufacturer) in p['manufacturer']
+    needle = norm(model)
+    return ((not model or (bool(needle) and (needle in p['model'] or needle in model_in_names(p['name']))))
+            and norm(manufacturer) in p['manufacturer']
             and (not category or category in p['category'].split()))
 
 
@@ -69,20 +76,27 @@ def index_card(c,url,updated,data,preview=False):
         starts,ends = data['period']
         start = max(start,starts or '')
         end = min(filter(None,[end,ends]),default='')
-    c.execute('INSERT OR REPLACE INTO registry_catalog VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+    c.execute('INSERT OR REPLACE INTO registry_catalog VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
               (url,updated,p['model'],p['manufacturer'],p['category'],p['kind'],p['name'],
                code,start,end,number,valid_date(registered),valid_date(valid_to),
-               json.dumps(data,ensure_ascii=False) if preview else None))
+               json.dumps(data,ensure_ascii=False) if preview else None,model_in_names(p['name'])))
 
 
 def prepare(c):
     if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='registry_catalog'").fetchone():
+        if not c.execute("SELECT 1 FROM pragma_table_info('registry_catalog') WHERE name='name_model'").fetchone():
+            c.execute('BEGIN IMMEDIATE')
+            if not c.execute("SELECT 1 FROM pragma_table_info('registry_catalog') WHERE name='name_model'").fetchone():
+                c.execute("ALTER TABLE registry_catalog ADD COLUMN name_model TEXT NOT NULL DEFAULT ''")
+                c.connection.create_function('model_in_names',1,model_in_names)
+                c.execute("UPDATE registry_catalog SET name_model=model_in_names(name) WHERE name<>''")
+            c.connection.commit()
         return
     c.execute('BEGIN IMMEDIATE')
     c.execute("""CREATE TABLE IF NOT EXISTS registry_catalog(
         url TEXT PRIMARY KEY, updated TEXT, model TEXT, manufacturer TEXT, category TEXT,
         kind TEXT, name TEXT, code TEXT, begins TEXT, expires TEXT, number TEXT,
-        registered TEXT, valid_to TEXT, preview TEXT)""")
+        registered TEXT, valid_to TEXT, preview TEXT, name_model TEXT NOT NULL DEFAULT '')""")
     c.execute("""CREATE TRIGGER IF NOT EXISTS clear_catalog AFTER DELETE ON cert_registry_documents
                  BEGIN DELETE FROM registry_catalog WHERE url=OLD.url; END""")
     for url,updated,raw in c.connection.execute('SELECT url,updated,data FROM cert_registry_documents'):
@@ -104,7 +118,7 @@ STATE = """CASE
 
 
 def query(c, filters, page, today):
-    args = {'today':today}
+    args = {'today':today, 'model':''}
     clauses = []
     for key in ('model','manufacturer','kind','name','category','number'):
         value = filters.get(key,'')
@@ -112,6 +126,8 @@ def query(c, filters, page, today):
             args[key] = norm(value) if key in ('model','manufacturer','number') else fold(value)
             if not args[key] or (key=='category' and value not in STEMS):
                 clauses.append('0')
+            elif key=='model':
+                clauses.append('(instr(s.model,:model)>0 OR instr(s.name_model,:model)>0)')
             else:
                 clauses.append(f'instr(s.{key}, :{key})>0')
     for key in ('registered','valid_to'):
@@ -135,7 +151,8 @@ def query(c, filters, page, today):
     args.update(skip=(page-1)*SIZE, size=SIZE)
     sql = f"""WITH chosen AS (
         SELECT s.url {source}{where} ORDER BY s.updated DESC,s.url LIMIT :size OFFSET :skip)
-        SELECT s.url,s.updated,coalesce(s.preview,d.data),q.pending,{STATE},s.preview IS NOT NULL,q.urgent,q.error,q.seen,q.retry
+        SELECT s.url,s.updated,coalesce(s.preview,d.data),q.pending,{STATE},s.preview IS NOT NULL,q.urgent,q.error,q.seen,q.retry,
+               (:model<>'' AND instr(s.name_model,:model)>0)
         FROM chosen LEFT JOIN cert_registry_documents d USING(url)
         JOIN registry_catalog s USING(url) LEFT JOIN registry_queue q USING(url)
         ORDER BY s.updated DESC,s.url"""

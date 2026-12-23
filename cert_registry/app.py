@@ -122,7 +122,7 @@ def render(params):
     scope_options = ''.join(f'<option value="{key}" {"selected" if key==scope else ""}>{label}</option>'
                             for key,label in [('', 'Все записи'),('preview','Предварительные'),('full','Полные'),('errors','С ошибками')])
     cards = []
-    for url, updated, raw, pending, validity, preview, urgent, error, seen, retry in results:
+    for url, updated, raw, pending, validity, preview, urgent, error, seen, retry, name_hit in results:
         try:
             data = json.loads(raw)
             if not isinstance(data,dict) or not isinstance(data.get('fields'),list):
@@ -133,6 +133,7 @@ def render(params):
         def field(label, section=None):
             return '<br>'.join(e(v).replace('\n', '<br>') for v in values(data, label, section)) or '—'
         issue = f'<p class="inactive">Ошибка загрузки · {e(error)}. Повтор не ранее {stamp(retry)}</p>' if error else ''
+        hint = '<p class="match">Совпадение в наименовании объекта. Проверьте модель и условия действия документа.</p>' if name_hit else ''
         if preview:
             ident = url.split('/')[-2]
             title = field('Регистрационный номер','Сведения о документе')
@@ -143,7 +144,7 @@ def render(params):
             cards.append(f"""<article><h2><a href="{e(url)}" target="_blank" rel="noopener">{title}</a></h2>
             <p><strong class="{validity}">{labels[validity]}</strong> · Предварительная запись. Подробные сведения ещё не загружены.</p>
             <p><b>Изготовитель:</b> {field('Наименование хозяйствующего субъекта','Изготовитель')}</p>
-            <p><b>Наименование объекта:</b> {field('Наименование объекта оценки соответствия')}</p>
+            {hint}<p><b>Наименование объекта:</b> {field('Наименование объекта оценки соответствия')}</p>
             <p><b>Вид объекта:</b> {field(KIND)}</p>
             <p><b>Дата регистрации:</b> {e(data['headings'][0] or '—')} · <b>По:</b> {e(data['headings'][1] or '—')}</p>
             <small>Список проверен {stamp(seen)}</small>{issue}{action}</article>""")
@@ -151,7 +152,7 @@ def render(params):
         cards.append(f'''<article><h2><a href="{e(url, quote=True)}" target="_blank" rel="noopener">{field('Регистрационный номер', 'Сведения о документе')}</a></h2>
         <p><strong class="{validity}">{labels[validity]}</strong> {"⚠ Ожидается перепроверка. " if pending else ""}<b>Статус при загрузке:</b> {field('Статус действия сертификата (декларации)')}</p>
         <p><b>Изготовитель:</b> {field('Наименование хозяйствующего субъекта', 'Изготовитель')}</p>
-        <p><b>Наименование объекта:</b> {field('Наименование объекта оценки соответствия')}</p>
+        {hint}<p><b>Наименование объекта:</b> {field('Наименование объекта оценки соответствия')}</p>
         <p><b>Идентификатор:</b> {field('Идентификатор объекта оценки соответствия')}</p>
         <p><b>Модели и обозначения отдельных единиц:</b> {field('Заводской номер единичного изделия или обозначение у группы одинаковых единиц продукции')}</p>
         <p><b>Наименование единиц:</b> {field('Наименование единицы объекта оценки соответствия')}</p>
@@ -162,9 +163,9 @@ def render(params):
         <p><b>Документы об испытаниях:</b> {field('Документ, подтверждающий соответствие')}</p>
         <p><b>Даты в карточке:</b> {e(' / '.join(data.get('headings', []))) or '—'}</p><small>Карточка проверена {stamp(datetime.fromisoformat(updated).timestamp())} · список {stamp(seen)}</small>{issue}</article>''')
     return f'''<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Реестр сертификатов</title>
-    <style>body{{font:16px system-ui;max-width:1000px;margin:auto;padding:20px;background:#f4f6f9;color:#203047}}h1{{font-size:28px}}form,.status,article{{background:white;padding:18px;border-radius:12px;margin:12px 0}}form{{display:flex;gap:12px;flex-wrap:wrap;align-items:end}}label{{display:grid;gap:5px;flex:1;min-width:180px}}input,select,button{{font:inherit;padding:10px;border:1px solid #aebaca;border-radius:6px;max-width:100%}}button{{background:#275f97;color:white;cursor:pointer}}article h2{{font-size:19px}}p{{line-height:1.4;overflow-wrap:anywhere}}small{{color:#586679}}dl{{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:12px}}dl div{{padding:10px;background:#f4f6f9;border-radius:8px}}dt{{font-size:14px;color:#44566a}}dd{{margin:6px 0 0;font-weight:bold}}*{{box-sizing:border-box}}.status{{font-size:13px;padding:10px 14px}}summary{{cursor:pointer;font-weight:600}}.status form{{margin:6px 0 0;padding:0}}.status dt,.status small{{font-size:12px}}.status dl{{gap:6px}}.status dl div{{padding:7px}}.filters{{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}}label,input,select{{min-width:0;width:100%}}.filters div{{display:flex;align-items:center;gap:15px}}.nav{{align-items:center;padding:10px 14px}}.nav span{{margin-right:auto}}button:disabled{{opacity:.45;cursor:default}}.active{{color:#166749}}.inactive{{color:#9e342b}}.unknown{{color:#845100}}article{{overflow-wrap:anywhere}}a{{color:#225d92}}@media(max-width:720px){{body{{padding:10px}}.filters{{grid-template-columns:1fr}}h1{{font-size:23px}}.nav span{{width:100%}}}}.urgent{{padding:0;margin:10px 0 0}}.urgent button{{font-size:14px}}.status dd{{overflow-wrap:anywhere}}.status dl>div:last-child{{grid-column:1/-1}}.filters div{{flex-wrap:wrap}}</style>
+    <style>body{{font:16px system-ui;max-width:1000px;margin:auto;padding:20px;background:#f4f6f9;color:#203047}}h1{{font-size:28px}}form,.status,article{{background:white;padding:18px;border-radius:12px;margin:12px 0}}form{{display:flex;gap:12px;flex-wrap:wrap;align-items:end}}label{{display:grid;gap:5px;flex:1;min-width:180px}}input,select,button{{font:inherit;padding:10px;border:1px solid #aebaca;border-radius:6px;max-width:100%}}button{{background:#275f97;color:white;cursor:pointer}}article h2{{font-size:19px}}p{{line-height:1.4;overflow-wrap:anywhere}}small{{color:#586679}}dl{{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:12px}}dl div{{padding:10px;background:#f4f6f9;border-radius:8px}}dt{{font-size:14px;color:#44566a}}dd{{margin:6px 0 0;font-weight:bold}}*{{box-sizing:border-box}}.status{{font-size:13px;padding:10px 14px}}summary{{cursor:pointer;font-weight:600}}.status form{{margin:6px 0 0;padding:0}}.status dt,.status small{{font-size:12px}}.status dl{{gap:6px}}.status dl div{{padding:7px}}.filters{{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}}label,input,select{{min-width:0;width:100%}}.filters div{{display:flex;align-items:center;gap:15px}}.nav{{align-items:center;padding:10px 14px}}.nav span{{margin-right:auto}}button:disabled{{opacity:.45;cursor:default}}.active{{color:#166749}}.inactive{{color:#9e342b}}.unknown{{color:#845100}}article{{overflow-wrap:anywhere}}a{{color:#225d92}}@media(max-width:720px){{body{{padding:10px}}.filters{{grid-template-columns:1fr}}h1{{font-size:23px}}.nav span{{width:100%}}}}.urgent{{padding:0;margin:10px 0 0}}.urgent button{{font-size:14px}}.status dd{{overflow-wrap:anywhere}}.status dl>div:last-child{{grid-column:1/-1}}.filters div{{flex-wrap:wrap}}.match{{padding:8px 12px;background:#edf5ff;border-left:3px solid #275f97;font-size:14px}}</style>
     <h1>Реестр сертификатов НСПС</h1><details class="status"><summary>Состояние синхронизации · загружено {count}</summary><p>{e(message)} {e(warning)}</p>
-    <dl>{metrics_html}</dl><small>Время по Минску. Полных карточек: {count}. Модели доступны только для полных карточек. Пока идёт сверка, показатели могут быть неполными. Прогноз зависит от ограничений реестра.</small>
+    <dl>{metrics_html}</dl><small>Время по Минску. Полных карточек: {count}. Пока идёт сверка, показатели могут быть неполными. Прогноз зависит от ограничений реестра.</small>
     <form method="post" action="update"><button type="submit" {"disabled" if state['running'] else ""}>Обновить из реестра</button></form></details>
     <form method="get" class="filters">
     <label>Модель или часть модели<input name="model" value="{e(model)}"></label>
@@ -178,7 +179,7 @@ def render(params):
     <label>Действителен по<input type="date" name="valid_to" value="{e(valid_to)}"></label>
     <label>Карточки<select name="scope">{scope_options}</select></label>
     <datalist id="kinds">{kind_options}</datalist><div><button>Найти</button><a href="./">Сбросить</a></div></form>
-    <small>Модели ищутся только в полных карточках. Время по Минску.</small>{nav}{''.join(cards) or '<p>Совпадений нет. Это не означает, что сертификат отсутствует.</p>'}{nav if pages>1 else ''}</html>'''
+    <small>В предварительных записях модель ищется в наименовании объекта. В полных карточках также проверяются идентификаторы и описания. Время по Минску.</small>{nav}{''.join(cards) or '<p>Совпадений нет. Это не означает, что сертификат отсутствует.</p>'}{nav if pages>1 else ''}</html>'''
 
 
 class Handler(BaseHTTPRequestHandler):

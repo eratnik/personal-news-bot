@@ -183,3 +183,33 @@ class Optimization(unittest.TestCase):
         self.assertEqual(sync.status(alternate),('01','2026-12-23','2026-12-31'))
         from preview import listing_data
         self.assertNotIn('other',str(listing_data(alternate,*sync.status(alternate))))
+
+    def test_smeg_name_search_and_upgrade_from_030(self):
+        title = 'Холодильники-морозильники торговой марки SMEG: модели FD541MNED4 (серийный номер 8110804281), модели SBS63XED'
+        xml = sample(1,number='BY/112 03.19. 003 58160').replace('Приборы холодильные бытовые',title).replace('Factory &amp; One','Smeg S.p.A.')
+        self.step(listing(xml))
+        with app.db() as c:
+            c.execute('ALTER TABLE registry_catalog DROP COLUMN name_model')
+        params = dict(model=['fd-541 MNE'],name=['холодильники'],status=['active'],
+                      category=['freezer'],manufacturer=['SMEG'],number=['58160'])
+        h=app.render(params)
+        self.assertIn('Найдено: 1.',h)
+        self.assertIn('Совпадение в наименовании объекта',h)
+        self.assertIn('Загрузить в первую очередь',h)
+        self.assertIn('Найдено: 1.',app.render({'model':['sbs63xed']}))
+        self.assertIn('Найдено: 0.',app.render(dict(params,manufacturer=['Other'])))
+        self.assertIn('Найдено: 0.',app.render({'model':['---']}))
+        self.assertEqual(len(self.calls),1)
+        with app.db() as c:
+            self.assertTrue(promote(c,'1',self.now))
+        card=detail(1)
+        card.find('.//ProductName').text=title
+        ids=ET.SubElement(card.find('.//ProductDetails/item'),'ProductId')
+        ET.SubElement(ids,'item').text='FD541MNED4'
+        self.step(card)
+        h=app.render({'model':['FD541MNED4']})
+        self.assertEqual(h.count('<article>'),1)
+        self.assertIn('Совпадение в наименовании объекта',h)
+        self.assertNotIn('Загрузить в первую очередь',h)
+        self.assertIn('Найдено: 1.',app.render({'model':['sbs63xed'],'scope':['full']}))
+        self.assertIn('Найдено: 0.',app.render({'model':['sbs63xed'],'scope':['preview']}))

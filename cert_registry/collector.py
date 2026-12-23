@@ -18,20 +18,24 @@ def collect(save, limit, progress):
         detail = browser.new_page()
         failures = []
         def remember_response(response):
-            if response.status >= 400 and urlsplit(response.url).hostname == 'tsouz.belgiss.by':
-                failures.append(f'HTTP {response.status} {urlsplit(response.url).path}')
+            if response.status >= 400:
+                location = urlsplit(response.url)
+                failures.append(f'HTTP {response.status} {location.hostname}{location.path}')
         def remember_failure(request):
-            if urlsplit(request.url).hostname == 'tsouz.belgiss.by':
-                failures.append(f'{urlsplit(request.url).path}: {request.failure}')
+            location = urlsplit(request.url)
+            failures.append(f'{location.hostname}{location.path}: {request.failure}')
         page.on('response', remember_response)
         page.on('requestfailed', remember_failure)
+        page.on('pageerror', lambda error: failures.append(f'Ошибка страницы: {str(error)[:250]}'))
         page.set_default_timeout(45000)
         detail.set_default_timeout(45000)
         try:
             for term in TERMS:
                 failures.clear()
+                http_status = None
                 try:
                     response = page.goto(SEARCH, wait_until='domcontentloaded', timeout=60000)
+                    http_status = response.status if response is not None else None
                     if response is not None and response.status >= 400:
                         raise ConnectionError(f'Реестр вернул HTTP {response.status}')
                     page.locator('#ProductName').fill(term)
@@ -89,7 +93,11 @@ def collect(save, limit, progress):
                         page.wait_for_function('previous => { const a = document.querySelector(\'a[href*="/nsps/certifs/"][href*="/view"]\'); return a && a.getAttribute("href") !== previous; }', arg=previous, timeout=90000)
                 except Exception as exc:
                     reason = '; '.join(dict.fromkeys(failures[-5:]))
-                    errors.append(f'{term}: {exc}' + (f'; ошибки сайта: {reason}' if reason else ''))
+                    try:
+                        body = ' '.join(page.locator('body').inner_text(timeout=3000).split())[:300]
+                    except Exception:
+                        body = ''
+                    errors.append(f'{term}: {exc}; HTTP страницы: {http_status}; страница: {body or "пустая"}' + (f'; ошибки сайта: {reason}' if reason else ''))
         finally:
             browser.close()
     return found, errors

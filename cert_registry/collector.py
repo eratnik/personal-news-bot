@@ -1,7 +1,8 @@
 """Read the public rendered registry. Never treat missing data as a negative result."""
 import time
+from datetime import datetime, timezone
 from urllib.parse import urljoin, urlsplit
-from api_bridge import forward
+from api_bridge import blocked_until, forward
 
 BASE = 'https://tsouz.belgiss.by/'
 SEARCH = BASE + '#!/nsps/certifs'
@@ -13,10 +14,13 @@ def collect(save, limit, progress):
     from playwright.sync_api import sync_playwright
     found = set()
     errors = []
+    if blocked_until() > time.time():
+        when = datetime.fromtimestamp(blocked_until(), timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
+        return found, [f'Реестр ограничил запросы (HTTP 429); повтор не ранее {when}.']
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True, args=['--no-sandbox'])
         context = browser.new_context()
-        context.route('https://api.belgiss.by/**', forward)
+        context.route('https://api.belgiss.by/**', lambda route: forward(route, progress))
         page = context.new_page()
         detail = context.new_page()
         failures = []
@@ -35,6 +39,10 @@ def collect(save, limit, progress):
         detail.set_default_timeout(45000)
         try:
             for term in TERMS:
+                if blocked_until() > time.time():
+                    when = datetime.fromtimestamp(blocked_until(), timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
+                    errors.append(f'Реестр ограничил запросы (HTTP 429); повтор не ранее {when}.')
+                    break
                 progress(f'Поиск в реестре: {term}')
                 failures.clear()
                 http_status = None
@@ -105,4 +113,7 @@ def collect(save, limit, progress):
                     errors.append(f'{term}: {exc}; HTTP страницы: {http_status}; страница: {body or "пустая"}' + (f'; ошибки сайта: {reason}' if reason else ''))
         finally:
             browser.close()
+    if blocked_until() > time.time() and not any('повтор не ранее' in err for err in errors):
+        when = datetime.fromtimestamp(blocked_until(), timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
+        errors.append(f'Реестр ограничил запросы (HTTP 429); повтор не ранее {when}.')
     return found, errors

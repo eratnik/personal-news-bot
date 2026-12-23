@@ -16,7 +16,7 @@ from urllib.request import urlopen
 from urllib.error import HTTPError, URLError
 
 from collector import collect
-from api_bridge import registry_tls_context
+from api_bridge import blocked_until, remember_limit, registry_tls_context
 
 OPTIONS = os.environ.get('CERT_REGISTRY_OPTIONS', '/data/options.json')
 DB = os.environ.get('CERT_REGISTRY_DB', '/data/certificates.sqlite3')
@@ -63,6 +63,8 @@ def check_api():
         with urlopen(f'https://{host}/tsouz/applicant-type', timeout=20, context=context) as response:
             return f'DNS: OK; HTTPS: HTTP {response.status}'
     except HTTPError as exc:
+        if exc.code == 429:
+            remember_limit(exc.headers.get('Retry-After'))
         return f'DNS: OK; HTTPS: HTTP {exc.code}'
     except (OSError, URLError) as exc:
         result = f'DNS: OK; HTTPS: {type(exc).__name__}: {exc}'
@@ -84,8 +86,16 @@ def check_api():
 
 def run_collection():
     try:
+        if blocked_until() > time.time():
+            when = datetime.fromtimestamp(blocked_until(), timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
+            state['message'] = f'Реестр ограничил запросы (HTTP 429). Повтор не ранее {when}.'
+            return
         state['message'] = 'Проверка соединения с реестром'
         state['network'] = check_api()
+        if blocked_until() > time.time():
+            when = datetime.fromtimestamp(blocked_until(), timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
+            state['message'] = f'Реестр ограничил запросы (HTTP 429). Повтор не ранее {when}.'
+            return
         try:
             limit = max(1, min(10000, int(options().get('max_records_per_query', 10000))))
         except (OSError, ValueError, TypeError):

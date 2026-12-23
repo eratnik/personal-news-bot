@@ -3,6 +3,7 @@ import os
 import ssl
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 from email.message import Message
 from types import SimpleNamespace
@@ -18,6 +19,40 @@ def item(section, label, value):
 
 
 class RegistryTest(unittest.TestCase):
+    def test_rate_limit_is_persisted_and_blocks_new_requests(self):
+        class LimitedResponse:
+            status = 429
+            headers = Message()
+            headers['Retry-After'] = '3600'
+            def __enter__(self): return self
+            def __exit__(self, *_): pass
+            def read(self, _): return b'too many requests'
+        class Route:
+            request = SimpleNamespace(url='https://api.belgiss.by/nsps/example', method='GET',
+                                      headers={}, post_data_buffer=None)
+            def fulfill(self, **kwargs): self.result = kwargs
+            def abort(self, *_): self.result = 'aborted'
+        old_blocked = api_bridge._blocked_until
+        old_last = api_bridge._last_request
+        try:
+            api_bridge._blocked_until = 0
+            api_bridge._last_request = 0
+            with tempfile.TemporaryDirectory() as tmpdir, \
+                 patch.object(api_bridge, 'RATE_FILE', Path(tmpdir) / 'rate.json'), \
+                 patch.object(api_bridge.time, 'time', return_value=1000000), \
+                 patch.object(api_bridge.time, 'monotonic', return_value=100), \
+                 patch.object(api_bridge, 'build_opener', return_value=SimpleNamespace(open=lambda *_a, **_kw: LimitedResponse())):
+                first, second = Route(), Route()
+                api_bridge.forward(first)
+                self.assertEqual(first.result['status'], 429)
+                api_bridge._blocked_until = 0
+                self.assertEqual(api_bridge.blocked_until(), 1003600)
+                api_bridge.forward(second)
+                self.assertEqual(second.result, 'aborted')
+        finally:
+            api_bridge._blocked_until = old_blocked
+            api_bridge._last_request = old_last
+
     def test_api_bridge_restricts_destinations_and_forwards_response(self):
         self.assertTrue(api_bridge.allowed_url('https://api.belgiss.by/nsps/example'))
         for url in ('http://api.belgiss.by/x', 'https://api.belgiss.by.evil.test/x',

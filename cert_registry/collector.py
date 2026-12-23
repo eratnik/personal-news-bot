@@ -27,7 +27,8 @@ def collect(save, limit, progress):
         page.on('response', remember_response)
         page.on('requestfailed', remember_failure)
         page.on('pageerror', lambda error: failures.append(f'Ошибка страницы: {str(error)[:250]}'))
-        page.set_default_timeout(45000)
+        # The registry loads many dictionaries before rendering its search form.
+        page.set_default_timeout(120000)
         detail.set_default_timeout(45000)
         try:
             for term in TERMS:

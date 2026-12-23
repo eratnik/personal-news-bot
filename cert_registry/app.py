@@ -2,6 +2,7 @@ import html
 import json
 import os
 import re
+import socket
 import sqlite3
 import threading
 import time
@@ -9,6 +10,8 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
+from urllib.request import urlopen
+from urllib.error import HTTPError, URLError
 
 from collector import collect
 
@@ -43,8 +46,28 @@ def save(url, data):
                   (url, datetime.now(timezone.utc).isoformat(), json.dumps(data, ensure_ascii=False)))
 
 
+def check_api():
+    """Probe a public dictionary endpoint using normal DNS and TLS verification."""
+    host = 'api.belgiss.by'
+    try:
+        addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        if not addresses:
+            return 'DNS: адрес не найден'
+    except OSError as exc:
+        return f'DNS: {type(exc).__name__}: {exc}'
+    try:
+        with urlopen(f'https://{host}/tsouz/applicant-type', timeout=20) as response:
+            return f'DNS: OK; HTTPS: HTTP {response.status}'
+    except HTTPError as exc:
+        return f'DNS: OK; HTTPS: HTTP {exc.code}'
+    except (OSError, URLError) as exc:
+        return f'DNS: OK; HTTPS: {type(exc).__name__}: {exc}'
+
+
 def run_collection():
     try:
+        state['message'] = 'Проверка соединения с реестром'
+        state['network'] = check_api()
         try:
             limit = max(1, min(10000, int(options().get('max_records_per_query', 10000))))
         except (OSError, ValueError, TypeError):
@@ -111,7 +134,7 @@ def render(params):
         <p><b>Даты в карточке:</b> {e(' / '.join(data.get('headings', []))) or '—'}</p><small>Проверено: {e(updated)}</small></article>''')
     return f'''<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Реестр сертификатов</title>
     <style>body{{font:16px system-ui;max-width:1000px;margin:auto;padding:20px;background:#f4f6f9;color:#203047}}h1{{font-size:28px}}form,.status,article{{background:white;padding:18px;border-radius:12px;margin:12px 0}}form{{display:flex;gap:12px;flex-wrap:wrap;align-items:end}}label{{display:grid;gap:5px;flex:1;min-width:180px}}input,select,button{{font:inherit;padding:10px;border:1px solid #aebaca;border-radius:6px;max-width:100%}}button{{background:#275f97;color:white;cursor:pointer}}article h2{{font-size:19px}}p{{line-height:1.4;overflow-wrap:anywhere}}small{{color:#586679}}</style>
-    <h1>Реестр сертификатов НСПС</h1><div class="status"><b>Пилот:</b> база может быть неполной. {e(state['message'])}<br>Всего документов: {len(rows)}. Для проверки откройте исходную карточку.</div>
+    <h1>Реестр сертификатов НСПС</h1><div class="status"><b>Пилот:</b> база может быть неполной. {e(state['message'])}<br>Соединение с API: {e(state.get('network', 'не проверено'))}<br>Всего документов: {len(rows)}. Для проверки откройте исходную карточку.</div>
     <form method="post" action="update"><button type="submit" {"disabled" if state['running'] else ""}>Обновить из реестра</button></form>
     <form method="get"><label>Модель или часть модели<input name="model" value="{e(model, quote=True)}"></label><label>Изготовитель<input name="manufacturer" value="{e(manufacturer, quote=True)}"></label><label>Категория<select name="category">{options}</select></label><button>Найти</button></form>
     <p>Найдено: {total}. Страница {page} из {pages}.</p><form method="get"><input type="hidden" name="model" value="{e(model, quote=True)}"><input type="hidden" name="manufacturer" value="{e(manufacturer, quote=True)}"><input type="hidden" name="category" value="{e(category, quote=True)}"><button name="page" value="{page - 1}" {"disabled" if page <= 1 else ""}>Назад</button><button name="page" value="{page + 1}" {"disabled" if page >= pages else ""}>Вперёд</button></form>{''.join(cards) or '<p>Совпадений нет. Это не означает, что сертификат отсутствует.</p>'}</html>'''

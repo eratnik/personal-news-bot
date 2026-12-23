@@ -39,8 +39,7 @@ def listing_data(entry, code, start, end):
         if field not in fields:
             fields.append(field)
     for key,value in flat(entry):
-        if key.endswith(('docid','docnumber','registrationnumber')) and not any(
-                word in key for word in ('compliance','support','applicant','manufacturer')):
+        if key in ('docid','certdecltrdocid','docnumber','registrationnumber','certdecltrregistrationnumber'):
             add('Регистрационный номер',value,'Сведения о документе')
         elif key.endswith(('productname','productnames')):
             add('Наименование объекта оценки соответствия',value)

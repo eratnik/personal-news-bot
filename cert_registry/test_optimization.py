@@ -160,3 +160,26 @@ class Optimization(unittest.TestCase):
                              'около '+str(self.now+200))
             self.assertTrue(all(v=='5 / 0 / 0 / 5' for _,v in throttle.counters(c,self.now)))
 
+
+    def test_public_light_field_names(self):
+        xml = """<item><documents_id>3582878</documents_id><DocId>BY/112 03.19. 002.03 02374</DocId>
+            <certdecltr_updated_at/><certdecltr_DocStartDate>2026-12-23</certdecltr_DocStartDate>
+            <certdecltr_DocValidityDate/><certdecltr_DocStatusDetails><EndDate/><StartDate>23.12.2026</StartDate>
+            <DocStatusCode>01</DocStatusCode><DocInformationDetails><DocId/></DocInformationDetails>
+            </certdecltr_DocStatusDetails><certdecltr_Manufacturer>HEFEI SNOWKY ELECTRIC CO., LTD.</certdecltr_Manufacturer>
+            <certdecltr_ProductName>Холодильники</certdecltr_ProductName><nsps>1</nsps></item>"""
+        self.step(listing(xml))
+        with patch.object(app,'stamp_iso',return_value='2026-12-23'):
+            h=app.render(dict(registered=['2026-12-23'],number=['02374'],category=['fridge'],
+                         status=['active'],manufacturer=['snowky'],name=['холод']))
+        self.assertIn('BY/112 03.19. 002.03 02374',h)
+        self.assertIn('HEFEI SNOWKY ELECTRIC CO., LTD.',h)
+        self.assertIn('Предварительная запись',h)
+        changed = xml.replace('<certdecltr_updated_at/>','<certdecltr_updated_at>1798023385</certdecltr_updated_at>')
+        self.step(listing(changed))
+        with app.db() as c:
+            self.assertTrue(c.execute('SELECT changed FROM registry_queue').fetchone()[0])
+        alternate = ET.fromstring(xml.replace('<EndDate/>','<EndDate>31.12.2026</EndDate>').replace('<DocId/>','<DocId>other</DocId>'))
+        self.assertEqual(sync.status(alternate),('01','2026-12-23','2026-12-31'))
+        from preview import listing_data
+        self.assertNotIn('other',str(listing_data(alternate,*sync.status(alternate))))

@@ -49,10 +49,11 @@ def status(node):
     end = field('docvaliditydate')
     start = field('docstartdate')
     details = node.find('.//DocStatusDetails')
-    if details is not None:
-        end = text(details, 'EndDate') or end
-        start = text(details, 'StartDate') or start
-    return code, valid_date(start), valid_date(end)
+    if details is None:
+        details = node.find('certdecltr_DocStatusDetails')
+    starts = [valid_date(start),valid_date(text(details,'StartDate'))]
+    ends = [valid_date(end),valid_date(text(details,'EndDate'))]
+    return code, max(starts), min(filter(None,ends),default='')
 
 
 def initialize(c):

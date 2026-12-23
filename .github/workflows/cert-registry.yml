@@ -22,7 +22,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - run: python -m unittest -v test_app
+      - run: python -m unittest -v test_app test_collector
         working-directory: cert_registry
       - run: docker build -t cert-registry-test ./cert_registry
       - run: docker run --rm --entrypoint python cert-registry-test smoke_fixture.py

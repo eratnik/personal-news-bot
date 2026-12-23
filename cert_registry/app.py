@@ -36,6 +36,7 @@ def db():
     try:
         conn.execute('PRAGMA journal_mode=WAL')
         conn.execute('CREATE TABLE IF NOT EXISTS cert_registry_documents (url TEXT PRIMARY KEY, updated TEXT NOT NULL, data TEXT NOT NULL)')
+        conn.execute('CREATE TABLE IF NOT EXISTS cert_registry_raw_xml (url TEXT PRIMARY KEY, raw_xml TEXT NOT NULL)')
         with conn:
             cur = conn.cursor()
             yield cur
@@ -44,9 +45,13 @@ def db():
 
 
 def save(url, data):
+    raw_xml = data.get('raw_xml')
+    compact = {key: value for key, value in data.items() if key != 'raw_xml'}
     with db() as c:
         c.execute('INSERT INTO cert_registry_documents (url, updated, data) VALUES (?, ?, ?) ON CONFLICT(url) DO UPDATE SET updated=excluded.updated, data=excluded.data',
-                  (url, datetime.now(timezone.utc).isoformat(), json.dumps(data, ensure_ascii=False)))
+                  (url, datetime.now(timezone.utc).isoformat(), json.dumps(compact, ensure_ascii=False)))
+        if raw_xml is not None:
+            c.execute('INSERT INTO cert_registry_raw_xml (url, raw_xml) VALUES (?, ?) ON CONFLICT(url) DO UPDATE SET raw_xml=excluded.raw_xml', (url, raw_xml))
 
 
 def check_api():
@@ -96,6 +101,7 @@ def run_collection():
             when = datetime.fromtimestamp(blocked_until(), timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
             state['message'] = f'Реестр ограничил запросы (HTTP 429). Повтор не ранее {when}.'
             return
+        time.sleep(2)
         try:
             limit = max(1, min(10000, int(options().get('max_records_per_query', 10000))))
         except (OSError, ValueError, TypeError):
@@ -118,8 +124,8 @@ def values(data, label, section=None):
 
 def matches(data, model='', category='', manufacturer=''):
     # Search all identifiers and descriptions, preserving unusual free-text model lists.
-    model_text = ' '.join(values(data, 'Идентификатор объекта оценки соответствия') + values(data, 'Иные сведения об объекте оценки соответствия, обеспечивающие его идентификацию') + values(data, 'Иные сведения о единице объекта оценки соответствия, обеспечивающие ее идентификацию'))
-    product_text = ' '.join(values(data, 'Наименование объекта оценки соответствия') + values(data, 'Иные сведения об объекте оценки соответствия, обеспечивающие его идентификацию'))
+    model_text = ' '.join(values(data, 'Идентификатор объекта оценки соответствия') + values(data, 'Заводской номер единичного изделия или обозначение у группы одинаковых единиц продукции') + values(data, 'Иные сведения об объекте оценки соответствия, обеспечивающие его идентификацию') + values(data, 'Иные сведения о единице объекта оценки соответствия, обеспечивающие ее идентификацию'))
+    product_text = ' '.join(values(data, 'Наименование объекта оценки соответствия') + values(data, 'Наименование единицы объекта оценки соответствия') + values(data, 'Иные сведения об объекте оценки соответствия, обеспечивающие его идентификацию'))
     manufacturer_text = ' '.join(values(data, 'Наименование хозяйствующего субъекта', 'Изготовитель'))
     def norm(s):
         return re.sub(r'[^\w]+', '', s.casefold())
@@ -155,10 +161,13 @@ def render(params):
         <p><b>Изготовитель:</b> {field('Наименование хозяйствующего субъекта', 'Изготовитель')}</p>
         <p><b>Наименование объекта:</b> {field('Наименование объекта оценки соответствия')}</p>
         <p><b>Идентификатор:</b> {field('Идентификатор объекта оценки соответствия')}</p>
+        <p><b>Модели и обозначения отдельных единиц:</b> {field('Заводской номер единичного изделия или обозначение у группы одинаковых единиц продукции')}</p>
+        <p><b>Наименование единиц:</b> {field('Наименование единицы объекта оценки соответствия')}</p>
         <p><b>Иные сведения об объекте:</b> {field('Иные сведения об объекте оценки соответствия, обеспечивающие его идентификацию')}</p>
         <p><b>Иные сведения о единице:</b> {field('Иные сведения о единице объекта оценки соответствия, обеспечивающие ее идентификацию')}</p>
         <p><b>Вид объекта:</b> {field('Наименованиe вида объекта оценки соответствия')}</p>
         <p><b>Другие сведения:</b> {field('Иная дополнительная информация')}</p>
+        <p><b>Документы об испытаниях:</b> {field('Документ, подтверждающий соответствие')}</p>
         <p><b>Даты в карточке:</b> {e(' / '.join(data.get('headings', []))) or '—'}</p><small>Проверено: {e(updated)}</small></article>''')
     return f'''<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Реестр сертификатов</title>
     <style>body{{font:16px system-ui;max-width:1000px;margin:auto;padding:20px;background:#f4f6f9;color:#203047}}h1{{font-size:28px}}form,.status,article{{background:white;padding:18px;border-radius:12px;margin:12px 0}}form{{display:flex;gap:12px;flex-wrap:wrap;align-items:end}}label{{display:grid;gap:5px;flex:1;min-width:180px}}input,select,button{{font:inherit;padding:10px;border:1px solid #aebaca;border-radius:6px;max-width:100%}}button{{background:#275f97;color:white;cursor:pointer}}article h2{{font-size:19px}}p{{line-height:1.4;overflow-wrap:anywhere}}small{{color:#586679}}</style>

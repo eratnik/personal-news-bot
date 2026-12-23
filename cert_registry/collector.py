@@ -1,119 +1,160 @@
-"""Read the public rendered registry. Never treat missing data as a negative result."""
+"""Import the same XML resources used by the public NСPS registry interface."""
 import time
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
-from urllib.parse import urljoin, urlsplit
-from api_bridge import blocked_until, forward
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import HTTPSHandler, Request, build_opener
 
-BASE = 'https://tsouz.belgiss.by/'
-SEARCH = BASE + '#!/nsps/certifs'
+from api_bridge import ApiRedirects, MAX_BYTES, blocked_until, remember_limit, registry_tls_context
+
+API = 'https://api.belgiss.by/tsouz/'
+BASE = 'https://tsouz.belgiss.by/#!/nsps/certifs/'
 TERMS = ('холодиль', 'морозиль', 'стираль')
+_last_request = 0.0
 
 
-def collect(save, limit, progress):
-    # Import here so the search service can start even when the browser is unavailable.
-    from playwright.sync_api import sync_playwright
-    found = set()
-    errors = []
+class RateLimited(Exception):
+    pass
+
+
+def get_xml(url):
+    global _last_request
     if blocked_until() > time.time():
-        when = datetime.fromtimestamp(blocked_until(), timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
-        return found, [f'Реестр ограничил запросы (HTTP 429); повтор не ранее {when}.']
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True, args=['--no-sandbox'])
-        context = browser.new_context()
-        context.route('https://api.belgiss.by/**', lambda route: forward(route, progress))
-        page = context.new_page()
-        detail = context.new_page()
-        failures = []
-        def remember_response(response):
-            if response.status >= 400:
-                location = urlsplit(response.url)
-                failures.append(f'HTTP {response.status} {location.hostname}{location.path}')
-        def remember_failure(request):
-            location = urlsplit(request.url)
-            failures.append(f'{location.hostname}{location.path}: {request.failure}')
-        page.on('response', remember_response)
-        page.on('requestfailed', remember_failure)
-        page.on('pageerror', lambda error: failures.append(f'Ошибка страницы: {str(error)[:250]}'))
-        # The registry loads many dictionaries before rendering its search form.
-        page.set_default_timeout(120000)
-        detail.set_default_timeout(45000)
+        raise RateLimited('Сохраняется пауза после HTTP 429')
+    delay = 2.0 - (time.monotonic() - _last_request)
+    if delay > 0:
+        time.sleep(delay)
+    _last_request = time.monotonic()
+    request = Request(url, headers={'Accept': 'application/xml, text/xml;q=0.9', 'User-Agent': 'CertRegistry/0.1.8'})
+    opener = build_opener(ApiRedirects(), HTTPSHandler(context=registry_tls_context()))
+    try:
+        with opener.open(request, timeout=60) as response:
+            data = response.read(MAX_BYTES + 1)
+    except HTTPError as exc:
+        if exc.code == 429:
+            when = remember_limit(exc.headers.get('Retry-After'))
+            raise RateLimited(f'Реестр ограничил запросы (HTTP 429); повтор не ранее {when}.') from exc
+        raise
+    if len(data) > MAX_BYTES:
+        raise ValueError('Ответ реестра слишком велик')
+    root = ET.fromstring(data)
+    if root.tag != 'response':
+        raise ValueError('Неожиданный формат ответа реестра')
+    return root
+
+
+def text(node, path):
+    if node is None:
+        return ''
+    part = node.find(path)
+    return ' '.join(' '.join(part.itertext()).split()) if part is not None else ''
+
+
+def parse_detail(root):
+    doc = root.find('certdecltr_ConformityDocDetails')
+    if doc is None or not text(doc, 'DocId'):
+        raise ValueError('В карточке отсутствует номер документа')
+    fields = []
+    def add(section, label, value):
+        if value:
+            fields.append({'section': section, 'label': label, 'value': value})
+    info = 'Сведения о документе'
+    add(info, 'Регистрационный номер', text(doc, 'DocId'))
+    add(info, 'Вид документа об оценке соответствия', text(doc, 'ConformityDocKindCode'))
+    add(info, 'Иная дополнительная информация', text(doc, 'AdditionalInfoText'))
+    status = doc.find('DocStatusDetails')
+    code = text(status, 'DocStatusCode')
+    status_name = {'01': 'действует', '03': 'прекращён'}.get(code, 'статус указан кодом')
+    status_value = f'({code}) {status_name}' if code else ''
+    for label, path in [('с', 'StartDate'), ('по', 'EndDate'), ('примечание', 'NoteText')]:
+        value = text(status, path)
+        if value:
+            status_value += f', {label} {value}'
+    add(info, 'Статус действия сертификата (декларации)', status_value)
+    obj = doc.find('TechnicalRegulationObjectDetails')
+    section = 'Сведения об объекте оценки соответствия'
+    add(section, 'Наименованиe вида объекта оценки соответствия', text(obj, 'TechnicalRegulationObjectKindName'))
+    for manufacturer in ([] if obj is None else obj.findall('ManufacturerDetails/item')):
+        add('Изготовитель', 'Наименование хозяйствующего субъекта', text(manufacturer, 'BusinessEntityName'))
+        for address in manufacturer.findall('AddressV4Details/item'):
+            add('Изготовитель', 'Адрес изготовителя', text(address, 'AddressText'))
+    for product in ([] if obj is None else obj.findall('ProductDetails/item')):
+        add(section, 'Наименование объекта оценки соответствия', text(product, 'ProductName'))
+        for item in product.findall('ProductId/item'):
+            add(section, 'Идентификатор объекта оценки соответствия', ' '.join(' '.join(item.itertext()).split()))
+        add(section, 'Иные сведения об объекте оценки соответствия, обеспечивающие его идентификацию', text(product, 'AdditionalInfoText'))
+        add(section, 'Иные сведения об объекте оценки соответствия, обеспечивающие его идентификацию', text(product, 'ProductText'))
+        add(section, 'Размер партии', text(product, 'BatchSizeText'))
+        for unit in product.findall('ProductInstanceDetails/item'):
+            add(section, 'Наименование единицы объекта оценки соответствия', text(unit, 'ProductName'))
+            add(section, 'Заводской номер единичного изделия или обозначение у группы одинаковых единиц продукции', text(unit, 'ProductInstanceId'))
+            add(section, 'Иные сведения о единице объекта оценки соответствия, обеспечивающие ее идентификацию', text(unit, 'ProductText'))
+    for supporting in doc.findall('ComplianceDocDetails/item'):
+        add('Испытания', 'Документ, подтверждающий соответствие', ' / '.join(filter(None, [text(supporting, 'DocName'), text(supporting, 'DocId'), text(supporting, 'DocCreationDate')])))
+    headings = [text(doc, 'DocStartDate'), text(doc, 'DocValidityDate')]
+    return {'fields': fields, 'headings': headings, 'raw_xml': ET.tostring(root, encoding='unicode')}
+
+
+def collect(save, limit, progress, fetch=get_xml):
+    found, visited, errors = set(), set(), []
+    for term in TERMS:
+        page = 1
+        term_count = 0
         try:
-            for term in TERMS:
+            while True:
                 if blocked_until() > time.time():
                     when = datetime.fromtimestamp(blocked_until(), timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
-                    errors.append(f'Реестр ограничил запросы (HTTP 429); повтор не ранее {when}.')
+                    raise RateLimited(f'Реестр ограничил запросы (HTTP 429); повтор не ранее {when}.')
+                progress(f'Поиск в реестре: {term}, страница {page}; сохранено {len(found)}')
+                query = urlencode([('page', page), ('per-page', 100), ('sort', '-certdecltr_id'),
+                                   ('filter[ProductName][like][]', term), ('query[nsps]', '1')])
+                listing = fetch(API + 'tsouz-certifs-light?' + query)
+                if listing.find('items') is None or listing.find('_meta') is None:
+                    raise ValueError('В ответе списка отсутствуют записи или сведения о страницах')
+                entries = listing.findall('items/item')
+                page_count_text = text(listing, '_meta/pageCount')
+                if not page_count_text.isdecimal():
+                    raise ValueError('В ответе списка отсутствует число страниц')
+                page_count = int(page_count_text)
+                if entries and page_count < page:
+                    raise ValueError('Некорректное число страниц результатов')
+                if not entries:
+                    if page_count and page <= page_count:
+                        raise ValueError('Неожиданно пустая страница результатов')
                     break
-                progress(f'Поиск в реестре: {term}')
-                failures.clear()
-                http_status = None
-                try:
-                    response = page.goto(SEARCH, wait_until='domcontentloaded', timeout=60000)
-                    http_status = response.status if response is not None else None
-                    if response is not None and response.status >= 400:
-                        raise ConnectionError(f'Реестр вернул HTTP {response.status}')
-                    page.locator('#ProductName').fill(term)
-                    page.get_by_text('Применить', exact=True).click()
-                    # The count is populated asynchronously; do not mistake the initial 0 for completion.
-                    page.locator('a[href*="/nsps/certifs/"][href*="/view"]').first.wait_for(timeout=90000)
-                    page.locator('#ButtonPanelRecordCount').select_option('100')
+                for entry in entries:
+                    if term_count >= limit:
+                        errors.append(f'{term}: достигнут лимит {limit}; результаты обработаны не полностью')
+                        break
+                    term_count += 1
+                    identifier = text(entry, 'documents_id')
+                    if not identifier.isdecimal():
+                        errors.append('Пропущена запись без корректного идентификатора')
+                        continue
+                    if identifier in visited:
+                        continue
+                    visited.add(identifier)
                     try:
-                        page.wait_for_function("document.querySelectorAll('a[href*=\"/nsps/certifs/\"][href*=\"/view\"]').length > 10", timeout=30000)
-                    except Exception:
-                        # The search may contain fewer than 11 results.
-                        pass
-                    processed = 0
-                    while processed < limit:
-                        links = page.locator('a[href*="/nsps/certifs/"][href*="/view"]').evaluate_all('(xs) => xs.map(x => x.getAttribute("href"))')
-                        if not links:
-                            raise ValueError('Пустая страница результатов')
-                        for href in links[:limit - processed]:
-                            processed += 1
-                            if href in found:
-                                continue
-                            found.add(href)
-                            try:
-                                url = urljoin(BASE, href)
-                                response = detail.goto(url, wait_until='domcontentloaded', timeout=60000)
-                                if response is not None and response.status >= 400:
-                                    raise ConnectionError(f'Реестр вернул HTTP {response.status}')
-                                detail.get_by_text('Сведения об объекте оценки соответствия', exact=True).first.wait_for(timeout=90000)
-                                data = detail.evaluate('''() => {
-                              let section = ''; const fields = [];
-                              for (const e of document.querySelectorAll('h3,tr')) {
-                                if (e.tagName === 'H3') { section = e.innerText.trim(); continue; }
-                                const label = e.querySelector(':scope > th');
-                                const value = e.querySelector(':scope > td');
-                                if (label && value) fields.push({section, label: label.innerText.trim(), value: value.innerText.trim()});
-                              }
-                              return {fields, headings: Array.from(document.querySelectorAll('h5')).map(x => x.innerText.trim())};
-                            }''')
-                                if not data['fields']:
-                                    raise ValueError('Карточка не содержит ожидаемых полей')
-                                save(url, data)
-                                progress('Обработано карточек: %s' % len(found))
-                            except Exception as exc:
-                                errors.append(f'{href}: {type(exc).__name__}: {exc}')
-                            time.sleep(2)
-                        next_item = page.locator('li.paginate_button.next').first
-                        if processed >= limit:
-                            if 'disabled' not in (next_item.get_attribute('class') or ''):
-                                errors.append(f'{term}: достигнут лимит {limit}, выдача обработана не полностью')
-                            break
-                        if 'disabled' in (next_item.get_attribute('class') or ''):
-                            break
-                        previous = links[0]
-                        next_item.locator('a').click()
-                        page.wait_for_function('previous => { const a = document.querySelector(\'a[href*="/nsps/certifs/"][href*="/view"]\'); return a && a.getAttribute("href") !== previous; }', arg=previous, timeout=90000)
-                except Exception as exc:
-                    reason = '; '.join(dict.fromkeys(failures[-5:]))
-                    try:
-                        body = ' '.join(page.locator('body').inner_text(timeout=3000).split())[:300]
-                    except Exception:
-                        body = ''
-                    errors.append(f'{term}: {exc}; HTTP страницы: {http_status}; страница: {body or "пустая"}' + (f'; ошибки сайта: {reason}' if reason else ''))
-        finally:
-            browser.close()
-    if blocked_until() > time.time() and not any('повтор не ранее' in err for err in errors):
-        when = datetime.fromtimestamp(blocked_until(), timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
-        errors.append(f'Реестр ограничил запросы (HTTP 429); повтор не ранее {when}.')
+                        detail = fetch(API + 'tsouz-certifs/' + identifier)
+                        if text(detail, 'documents_id') != identifier or text(detail, 'nsps') != '1':
+                            raise ValueError('Идентификатор или тип карточки не совпадает')
+                        save(BASE + identifier + '/view', parse_detail(detail))
+                        found.add(identifier)
+                        progress(f'Загружено документов: {len(found)}')
+                    except RateLimited:
+                        raise
+                    except Exception as exc:
+                        errors.append(f'Карточка {identifier}: {type(exc).__name__}: {exc}')
+                if page >= page_count:
+                    break
+                if term_count >= limit:
+                    errors.append(f'{term}: достигнут лимит {limit}; результаты обработаны не полностью')
+                    break
+                page += 1
+        except RateLimited as exc:
+            errors.append(str(exc))
+            break
+        except Exception as exc:
+            errors.append(f'{term}, страница {page}: {type(exc).__name__}: {exc}')
     return found, errors

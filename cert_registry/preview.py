@@ -58,7 +58,9 @@ def listing_data(entry, code, start, end):
 
 def index_preview(c, url, seen, entry, info):
     from search import index_card
+    from models import index_document
     data = listing_data(entry,*info)
+    index_document(c,url,data)
     index_card(c,url,datetime.fromtimestamp(seen or 0,timezone.utc).isoformat(),data,preview=True)
 
 

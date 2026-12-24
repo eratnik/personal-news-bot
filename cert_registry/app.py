@@ -1,6 +1,7 @@
 import html
 import quality
 import alerts
+import models
 import json
 import os
 import sqlite3
@@ -41,6 +42,8 @@ def db():
         with conn:
             cur = conn.cursor()
             prepare(cur)
+            models.prepare(cur)
+            conn.commit()
             yield cur
     finally:
         conn.close()
@@ -52,6 +55,7 @@ def persist(c, url, data, now):
     c.execute('INSERT INTO cert_registry_documents (url, updated, data) VALUES (?, ?, ?) ON CONFLICT(url) DO UPDATE SET updated=excluded.updated, data=excluded.data',
               (url, datetime.fromtimestamp(now, timezone.utc).isoformat(), json.dumps(compact, ensure_ascii=False)))
     index_card(c, url, datetime.fromtimestamp(now, timezone.utc).isoformat(), compact)
+    models.index_document(c,url,compact,raw_xml)
     if raw_xml is not None:
         c.execute('INSERT INTO cert_registry_raw_xml (url, raw_xml) VALUES (?, ?) ON CONFLICT(url) DO UPDATE SET raw_xml=excluded.raw_xml', (url, raw_xml))
 
@@ -137,6 +141,8 @@ def render(params):
             return '<br>'.join(e(v).replace('\n', '<br>') for v in values(data, label, section)) or '—'
         issue = f'<p class="inactive">Ошибка загрузки · {e(error)}. Повтор не ранее {stamp(retry)}</p>' if error else ''
         hint = '<p class="match">Совпадение в наименовании объекта. Проверьте модель и условия действия документа.</p>' if name_hit else ''
+        kind_code,why=models.scope(data)
+        hint+=f'<p><b>{models.TYPES[kind_code]}</b> · {e(why)}</p>'
         if preview:
             ident = url.split('/')[-2]
             title = field('Регистрационный номер','Сведения о документе')
@@ -167,7 +173,7 @@ def render(params):
         <p><b>Даты в карточке:</b> {e(' / '.join(data.get('headings', []))) or '—'}</p><small>Карточка проверена {stamp(datetime.fromisoformat(updated).timestamp())} · список {stamp(seen)}</small>{issue}{histories[url]}</article>''')
     return f'''<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Реестр сертификатов</title>
     <style>body{{font:16px system-ui;max-width:1000px;margin:auto;padding:20px;background:#f4f6f9;color:#203047}}h1{{font-size:28px}}form,.status,article{{background:white;padding:18px;border-radius:12px;margin:12px 0}}form{{display:flex;gap:12px;flex-wrap:wrap;align-items:end}}label{{display:grid;gap:5px;flex:1;min-width:180px}}input,select,button{{font:inherit;padding:10px;border:1px solid #aebaca;border-radius:6px;max-width:100%}}button{{background:#275f97;color:white;cursor:pointer}}article h2{{font-size:19px}}p{{line-height:1.4;overflow-wrap:anywhere}}small{{color:#586679}}dl{{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:12px}}dl div{{padding:10px;background:#f4f6f9;border-radius:8px}}dt{{font-size:14px;color:#44566a}}dd{{margin:6px 0 0;font-weight:bold}}*{{box-sizing:border-box}}.status{{font-size:13px;padding:10px 14px}}summary{{cursor:pointer;font-weight:600}}.status form{{margin:6px 0 0;padding:0}}.status dt,.status small{{font-size:12px}}.status dl{{gap:6px}}.status dl div{{padding:7px}}.filters{{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}}label,input,select{{min-width:0;width:100%}}.filters div{{display:flex;align-items:center;gap:15px}}.nav{{align-items:center;padding:10px 14px}}.nav span{{margin-right:auto}}button:disabled{{opacity:.45;cursor:default}}.active{{color:#166749}}.inactive{{color:#9e342b}}.unknown{{color:#845100}}article{{overflow-wrap:anywhere}}a{{color:#225d92}}@media(max-width:720px){{body{{padding:10px}}.filters{{grid-template-columns:1fr}}h1{{font-size:23px}}.nav span{{width:100%}}}}.urgent{{padding:0;margin:10px 0 0}}.urgent button{{font-size:14px}}.status dd{{overflow-wrap:anywhere}}.status dl>div:last-child{{grid-column:1/-1}}.filters div{{flex-wrap:wrap}}.match{{padding:8px 12px;background:#edf5ff;border-left:3px solid #275f97;font-size:14px}}</style>
-    <h1>Реестр сертификатов НСПС</h1><details class="status"><summary>Состояние синхронизации · загружено {count}</summary><p>{e(message)} {e(warning)}</p>
+    <h1>Реестр сертификатов НСПС</h1><a href="models?{e(urlencode(dict(model=model)))}">Справочник моделей и проверка применимости →</a><details class="status"><summary>Состояние синхронизации · загружено {count}</summary><p>{e(message)} {e(warning)}</p>
     <dl>{metrics_html}</dl><small>Время по Минску. Полных карточек: {count}. Пока идёт сверка, показатели могут быть неполными. Прогноз зависит от ограничений реестра.</small>
     <p><a href="notifications">Настроить уведомление о простое</a></p><form method="post" action="update"><button type="submit" {"disabled" if state['running'] else ""}>Обновить из реестра</button></form></details>
     <form method="get" class="filters">
@@ -188,6 +194,20 @@ def render(params):
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urlparse(self.path)
+        if parsed.path.rstrip('/') in ('/models','/api/v1/models'):
+            is_json=parsed.path.rstrip('/')=='/api/v1/models'
+            with db() as c:
+                c.execute('BEGIN')
+                initialize(c)
+                result=models.directory(c,parse_qs(parsed.query),time.time())
+            body=(json.dumps(result,ensure_ascii=False) if is_json else models.render(result)).encode()
+            self.send_response(200)
+            self.send_header('Cache-Control','no-store')
+            self.send_header('Content-Type',('application/json' if is_json else 'text/html')+'; charset=utf-8')
+            self.send_header('Content-Length',str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if parsed.path.rstrip('/')=='/notifications':
             with db() as c:
                 body=alerts.automation(c).encode()

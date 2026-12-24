@@ -51,6 +51,8 @@ with tempfile.TemporaryDirectory() as tmp:
         assert 'Ошибка' not in message, message
     assert len(requests) == 7
     with app.db() as cursor:
+        model=cursor.execute('SELECT model,brand,maker,serial FROM model_links').fetchall()
+        assert model==[('U8F082DF1','SMEG','Smeg S.p.A.','123')],model
         cursor.execute('SELECT count(*) FROM cert_registry_documents')
         assert cursor.fetchone()[0] == 1
         cursor.execute('SELECT raw_xml FROM cert_registry_raw_xml')

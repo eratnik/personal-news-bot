@@ -119,8 +119,10 @@ def summary(snapshot, category, query, token=''):
     form = (f'<form id="stock-selection" method="post"><input type="hidden" name="token" value="{esc(token)}">'
             f'<input type="hidden" name="category" value="{category}"><button name="action" value="{action}">{label}</button></form>')
     return (f'<section><h2>{title} · {len(products)}</h2>{warning}{feedback}'
-            f'<p><a href="?stock_export={category}">Выгрузить рекомендации</a></p>'
-            f'<p><a href="?norm_template={category}">Скачать шаблон нормативов</a></p>'
+            f'<p><a href="?stock_export={category}">Выгрузить рекомендации</a>'
+            + (' · <a href="?orderable_export=appliances">Выгрузить товары к заказу</a>' if category == 'appliances' else '') + '</p>'
+            + ('<p class="sub">В товары к заказу попадают позиции с непокрытой потребностью, независимо от наличия у поставщика. Пустое отклонение означает, что норматив места не задан или действует норматив региона.</p>' if category == 'appliances' else '')
+            + f'<p><a href="?norm_template={category}">Скачать шаблон нормативов</a></p>'
             '<p class="sub">Заполните нормативы в скачанном файле: пустое поле и 0 означают, что норматив не задан. '
             'После загрузки проверьте изменения и подтвердите сохранение. Шаблон действует 90 дней.</p>'
             f'<form method="post" enctype="multipart/form-data" class="fields">'

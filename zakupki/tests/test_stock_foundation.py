@@ -1716,7 +1716,7 @@ class StockFoundationTests(unittest.TestCase):
             for region in regions:
                 stock_norms.save_region(db, part, region['id'], 'region', '1', {})
         monitor.import_stock(workbook(rows))
-        options = {'goal_telegram_token': 'test', 'goal_telegram_chat': '-1',
+        options = {'stock_alerts_enabled': True, 'goal_telegram_token': 'test', 'goal_telegram_chat': '-1',
                    'goal_app_url': 'https://example.test/', 'poll_hours': 6}
         with patch.dict(monitor.OPTIONS, options, clear=True), patch.object(monitor, 'send_telegram') as send:
             monitor.send_stock_alerts()
@@ -1748,7 +1748,7 @@ class StockFoundationTests(unittest.TestCase):
             for region in db.execute('SELECT id FROM stock_regions').fetchall():
                 stock_norms.save_region(db, product, region['id'], 'region', '1', {})
         monitor.import_stock(workbook(rows))
-        opts = {'goal_telegram_token': 'test', 'goal_telegram_chat': '-1', 'goal_app_url': 'https://example.test/'}
+        opts = {'stock_alerts_enabled': True, 'goal_telegram_token': 'test', 'goal_telegram_chat': '-1', 'goal_app_url': 'https://example.test/'}
         with patch.dict(monitor.OPTIONS, opts, clear=True):
             with patch.object(monitor, 'send_telegram', side_effect=monitor.TelegramDeliveryError('отклонено')):
                 with self.assertRaises(monitor.TelegramDeliveryError):
@@ -1780,7 +1780,7 @@ class StockFoundationTests(unittest.TestCase):
             region = db.execute('SELECT id FROM stock_regions LIMIT 1').fetchone()[0]
             stock_norms.save_region(db, product, region, 'region', '1', {})
         monitor.import_stock(workbook(rows))
-        opts = {'goal_telegram_token': 'test', 'goal_telegram_chat': '-1', 'goal_app_url': 'https://example.test/'}
+        opts = {'stock_alerts_enabled': True, 'goal_telegram_token': 'test', 'goal_telegram_chat': '-1', 'goal_app_url': 'https://example.test/'}
         with patch.dict(monitor.OPTIONS, opts, clear=True):
             with patch.object(monitor, 'send_telegram', side_effect=TimeoutError()):
                 with self.assertRaises(monitor.TelegramDeliveryError):

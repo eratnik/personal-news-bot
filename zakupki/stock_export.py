@@ -7,6 +7,45 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 
+def orderable_workbook(snapshot):
+    """Export only products with calculated need not covered by proposed transfers."""
+    if not snapshot.get('detailed'):
+        raise ValueError('Нет актуальных детальных остатков. Сначала обновите полный отчёт 1С.')
+    wb = Workbook()
+    ws = wb.active
+    ws.title = 'К заказу'
+    ws.freeze_panes = 'C2'
+    regions = snapshot['products'][0]['regions'] if snapshot['products'] else []
+    locations = [(region['id'], place['id'], region['name'], place['name'])
+                 for region in regions for place in region['places']]
+    ws.append(['Артикул 1С', 'Наименование товара'] + [f'{region} · {place}' for _, _, region, place in locations])
+    for cell in ws[1]:
+        cell.font = Font(bold=True, color='FFFFFF')
+        cell.fill = PatternFill('solid', fgColor='305F72')
+        cell.alignment = Alignment(wrap_text=True, vertical='center')
+    ws.row_dimensions[1].height = 32
+    ws.column_dimensions['A'].width = 22
+    ws.column_dimensions['B'].width = 42
+    for i in range(3, len(locations) + 3):
+        ws.column_dimensions[get_column_letter(i)].width = 22
+    for product in snapshot['products']:
+        rec = product['recommendation']
+        if rec['status'] in ('Нет актуальных остатков', 'Нет расчёта', 'Норматив не задан') or rec['uncovered'] <= 0:
+            continue
+        places = {(r['id'], p['id']): p for r in product['regions'] for p in r['places']}
+        values = [product['article'] or '', product['name']] + [places[(rid, lid)]['deviation'] for rid, lid, _, _ in locations]
+        for i, value in enumerate(values, 1):
+            if isinstance(value, str):
+                value = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', '', value)[:32767]
+            cell = ws.cell(ws.max_row + 1 if i == 1 else ws.max_row, i, value)
+            if isinstance(value, str):
+                cell.data_type = 's'
+    ws.auto_filter.ref = f'A1:{get_column_letter(len(locations) + 2)}{max(1, ws.max_row)}'
+    out = BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
 def workbook(snapshot, category):
     wb = Workbook()
     ws = wb.active

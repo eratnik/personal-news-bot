@@ -252,6 +252,7 @@ class AuditSecurityTests(unittest.TestCase):
         self.assertTrue(monitor.timestamp_fresh(1000, 1000, 60))
 
     def test_notification_settings_are_independent_and_conflict_checked(self):
+        monitor.OPTIONS['stock_alerts_enabled'] = True
         revision = monitor.rows_revision([{'goal':1, 'stock':1}], ('goal', 'stock'))
         fields = {'token':monitor.TOKEN, 'action':'notification_types_save', 'revision':revision, 'goal':'1'}
         with ThreadingHTTPServer(('127.0.0.1', 0), monitor.Handler) as server:
@@ -269,6 +270,14 @@ class AuditSecurityTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 thread.join()
+
+    def test_editor_sees_report_schedules_without_admin_secrets(self):
+        page = monitor.page({'settings': ['1']}, editor=True)
+        self.assertIn('Рассылка рекомендаций', page)
+        self.assertIn('name="action" value="stock_reports_save_all"', page)
+        self.assertIn('name="day_appliances"', page)
+        self.assertIn('name="day_parts"', page)
+        self.assertNotIn('Попытки внешнего входа', page)
 
     def test_old_alert_review_cannot_resolve_a_new_attempt(self):
         monitor.reserve_alerts('goal', '-1', [('SKU', 'buy', 123)])

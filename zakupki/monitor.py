@@ -51,7 +51,7 @@ EDITOR_ACTIONS = frozenset({"add", "watch", "remove", "model_bind", "model_clear
                             "stock_bind", "stock_unbind", "stock_norms", "inventory_add", "inventory_bind",
                             "inventory_ignore", "inventory_restore", "inventory_unbind", "inventory_update",
                             "inventory_norm_save", "inventory_norm_save_all", "inventory_archive_products", "inventory_restore_products", "match_bind", "match_manual", "check_stock_mail", "stock_region_save",
-                            "stock_location_save", "stock_location_alias", "stock_structure_save_all", "inventory_update_all", "stock_aliases_save_all", "norm_import_apply", "watch_note_save"})
+                            "stock_location_save", "stock_location_alias", "stock_structure_save_all", "inventory_update_all", "stock_aliases_save_all", "norm_import_apply", "watch_note_save", "stock_reports_save_all", "stock_report_retry"})
 IMPORT_LIMIT = 5 * 1024 * 1024
 XLSX_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 LOCK = threading.Lock()
@@ -1246,7 +1246,7 @@ def state(db, key):
 
 
 def notification_enabled(name):
-    return enabled_value(OPTIONS.get(name, True))
+    return enabled_value(OPTIONS.get(name, name != 'stock_alerts_enabled'))
 
 
 def enabled_value(value):
@@ -2645,14 +2645,14 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
             archived=query.get('archived') == ['1']) if stock_category else None
         if stock_category == 'appliances':
             enrich_stock_prices(db, stock_snapshot, rows)
-        report_settings = [dict(r) for r in db.execute('SELECT * FROM stock_report_settings ORDER BY category')] if managing_settings and not editor else []
+        report_settings = [dict(r) for r in db.execute('SELECT * FROM stock_report_settings ORDER BY category')] if managing_settings else []
         login_events = [dict(r) for r in db.execute('SELECT day,result,count FROM editor_login_events ORDER BY day DESC,result LIMIT 14')] if managing_settings and not editor else []
         db_size = ((db.execute('PRAGMA page_count').fetchone()[0] * db.execute('PRAGMA page_size').fetchone()[0])
                    if managing_settings and not editor else 0)
         maintenance_error = state(db, 'maintenance_error') if managing_settings and not editor else 0
         report_jobs = [dict(r) for r in db.execute('''SELECT id,category,scheduled,status,error,updated FROM stock_report_outbox
             WHERE id IN (SELECT max(id) FROM stock_report_outbox GROUP BY category)
-               OR status IN ('failed','uncertain','pending') ORDER BY id DESC LIMIT 50''')] if managing_settings and not editor else []
+               OR status IN ('failed','uncertain','pending') ORDER BY id DESC LIMIT 50''')] if managing_settings else []
         uncertain_alerts = [dict(r) for r in db.execute('''SELECT a.*,coalesce(w.name,p.name,a.item) AS product_name
             FROM alert_delivery_attempts a LEFT JOIN watch w ON a.kind='goal' AND w.item=a.item
             LEFT JOIN inventory_products p ON a.kind='stock' AND p.id=CAST(a.item AS INTEGER)
@@ -3597,6 +3597,22 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.verify_request():
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            if query.get('orderable_export') == ['appliances']:
+                with database() as db:
+                    snapshot = inventory_norms.stock_snapshot(db, 'appliances', int(OPTIONS.get('stock_max_age_hours') or 72))
+                try:
+                    content = stock_export.orderable_workbook(snapshot)
+                except ValueError as exc:
+                    self.render({'stock_view': ['appliances']}, str(exc), 400)
+                    return
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+                self.send_header('Content-Disposition', 'attachment; filename="appliances-to-order.xlsx"')
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Content-Length', str(len(content)))
+                self.end_headers()
+                self.wfile.write(content)
+                return
             if query.get('norm_template') in (['appliances'], ['parts']):
                 category = query['norm_template'][0]
                 template_id = secrets.token_hex(24)
@@ -3748,7 +3764,7 @@ class Handler(BaseHTTPRequestHandler):
                         db.execute('BEGIN IMMEDIATE')
                         stored = dict(db.execute("SELECT key,value FROM settings WHERE key IN ('goal_alerts_enabled','stock_alerts_enabled')"))
                         current = [{'goal': int(enabled_value(stored.get('goal_alerts_enabled', OPTIONS.get('goal_alerts_enabled', True)))),
-                                    'stock': int(enabled_value(stored.get('stock_alerts_enabled', OPTIONS.get('stock_alerts_enabled', True))))}]
+                                   'stock': int(enabled_value(stored.get('stock_alerts_enabled', OPTIONS.get('stock_alerts_enabled', False))))}]
                         expected = rows_revision(current, ('goal', 'stock'))
                         if not hmac.compare_digest(data.get('revision', ''), expected):
                             raise FormError('Настройки уведомлений изменились в другом окне. Обновите страницу.')

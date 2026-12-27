@@ -17,6 +17,19 @@ def contains_sequence(haystack, needle):
                                 for i in range(len(haystack) - len(needle) + 1))
 
 
+def possible_model_suffix(name, article):
+    """Flag identifier-like continuations even when that variant is not in our catalogue."""
+    if not article:
+        return False
+    for i in range(len(name) - len(article)):
+        if name[i:i + len(article)] != article:
+            continue
+        following = name[i + len(article)]
+        if len(following) == 1 or any(char.isdigit() for char in following):
+            return True
+    return False
+
+
 class CandidateIndex:
     def __init__(self, products):
         self.products = {}
@@ -65,6 +78,8 @@ class CandidateIndex:
             if article and any(other_brand == brand and len(other) > len(article) and
                                other[:len(article)] == article for other_brand, other in recognized_articles):
                 issues.append('в названии указана более длинная модель: проверьте модификацию')
+            elif article_in_name and possible_model_suffix(name, article):
+                issues.append('после артикула есть возможный суффикс: проверьте модификацию')
             if row.get('manufacturer_explicit') and row.get('manufacturer') and \
                     product.manufacturer.strip().casefold() != row['manufacturer'].strip().casefold():
                 issues.append('различается производитель')

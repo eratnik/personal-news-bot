@@ -7,6 +7,8 @@ from django.conf import settings
 import os
 from django.contrib.admin.helpers import ACTION_CHECKBOX_NAME
 from django.core.exceptions import PermissionDenied
+from django.core import signing
+from django.db import transaction
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404, redirect
 from django.template.response import TemplateResponse
@@ -469,6 +471,18 @@ class ImportRunAdmin(admin.ModelAdmin):
                                'manufacturer': row.get('manufacturer', ''), 'article': row.get('article', ''),
                                'gtin': gtin, 'matching_row': row, 'confirmed_product_id': product.pk if match else None,
                                'reason': reason, 'add_url': add_url if code not in confirmed else None})
+        query = request.POST.get('review_query', '').strip()[:200]
+        reason_filter = request.POST.get('review_reason', '')
+        reason_options = sorted({item['reason'] for item in issues})
+        if reason_filter not in reason_options:
+            reason_filter = ''
+        total_issues = len(issues)
+        if reason_filter:
+            issues = [item for item in issues if item['reason'] == reason_filter]
+        if query:
+            needle = query.casefold()
+            issues = [item for item in issues if any(needle in str(item[field]).casefold()
+                      for field in ('row', 'code', 'name', 'manufacturer', 'article', 'gtin'))]
         page = Paginator(issues, 100).get_page(request.POST.get('page', 1))
         from .matching import CandidateIndex
         index = CandidateIndex(Product.objects.only('id', 'code', 'name', 'manufacturer', 'article', 'gtin').iterator(chunk_size=2000))
@@ -483,6 +497,8 @@ class ImportRunAdmin(admin.ModelAdmin):
                     (issue['confirmed_product_id'] in (None, candidate['product'].pk)) else None)
         return TemplateResponse(request, 'admin/inventory/review_unmatched.html', {
             **self.admin_site.each_context(request), 'title': 'Разбор сопоставлений', 'run': run,
+            'review_query': query, 'review_reason': reason_filter, 'reason_options': reason_options,
+            'total_issues': total_issues,
             'page': page, 'action_checkbox_name': ACTION_CHECKBOX_NAME, 'opts': self.model._meta})
 
     @admin.action(description='Исключить проверенную ошибочную строку')
@@ -532,26 +548,39 @@ class ImportRunAdmin(admin.ModelAdmin):
         self.message_user(request, 'Шаблон активирован для автоматической обработки.', messages.SUCCESS)
 
     @admin.action(description='Подтвердить однозначные совпадения производителя и артикула')
+    @transaction.atomic
     def confirm_suggested(self, request, queryset):
-        if not request.user.has_perm('inventory.add_sourcematch'):
+        if not all(request.user.has_perm('inventory.' + permission) for permission in
+                   ('view_importrun', 'view_product', 'add_sourcematch')):
             raise PermissionDenied
         if queryset.count() != 1:
             self.message_user(request, 'Выберите одну загрузку.', messages.ERROR)
             return
         run = queryset.first()
+        Source.objects.select_for_update().get(pk=run.source_id)
+        run = ImportRun.objects.select_for_update().get(pk=run.pk)
+        if run.status not in ('review', 'error'):
+            self.message_user(request, 'Нужна неприменённая загрузка.', messages.ERROR)
+            return
         rows, unresolved, _ = reviewed_rows(run)
         if unresolved:
             self.message_user(request, 'Сначала устраните ошибки загрузки.', messages.ERROR)
             return
         products, gtins = {}, {}
-        for product in Product.objects.all().iterator():
+        for product in Product.objects.select_for_update().all().iterator():
             products.setdefault((product.manufacturer_norm, product.article_norm), []).append(product)
             if product.gtin:
                 gtins.setdefault(product.gtin, set()).add(product.pk)
         known = set(SourceMatch.objects.filter(source=run.source).values_list('source_code', flat=True))
-        suggestions = []
+        identities = {}
         for row in rows:
-            if row.get('operation') == 'delete' or row['sku'] in known:
+            if row.get('operation') != 'delete':
+                identities.setdefault(row['sku'], set()).add((row.get('manufacturer', '').strip().casefold(),
+                    row.get('article', '').strip().casefold(), row.get('gtin', '')))
+        suggestions, preview = [], []
+        from .matching import possible_model_suffix, tokens
+        for row in rows:
+            if row.get('operation') == 'delete' or row['sku'] in known or len(identities[row['sku']]) != 1:
                 continue
             key = (row.get('manufacturer', '').strip().casefold(), row.get('article', '').strip().casefold())
             candidates = products.get(key, []) if all(key) else []
@@ -561,10 +590,38 @@ class ImportRunAdmin(admin.ModelAdmin):
             gtin = row.get('gtin', '')
             if gtin and ((product.gtin and product.gtin != gtin) or (gtins.get(gtin, set()) - {product.pk})):
                 continue
+            if possible_model_suffix(tokens(row.get('name', '')), tokens(product.article)):
+                continue
             suggestions.append(SourceMatch(source=run.source, source_code=row['sku'], product=product))
+            preview.append({'source_code': row['sku'], 'source_name': row.get('name', ''),
+                'source_gtin': gtin, 'product_id': product.pk, 'code': product.code, 'name': product.name,
+                'manufacturer': product.manufacturer, 'article': product.article, 'gtin': product.gtin})
             known.add(row['sku'])
-        SourceMatch.objects.bulk_create(suggestions, batch_size=500, ignore_conflicts=True)
-        self.message_user(request, f'Обработано однозначных соответствий: {len(suggestions)}', messages.SUCCESS)
+            if len(suggestions) == 100:
+                break
+        snapshot = {'run': run.pk, 'source': run.source_id, 'items': preview}
+        error = ''
+        if 'confirm_batch' in request.POST:
+            try:
+                previous = signing.loads(request.POST.get('snapshot', ''), salt='match-preview', max_age=1800)
+            except signing.BadSignature:
+                previous = None
+            if previous != snapshot:
+                error = 'Данные изменились или подтверждение устарело. Проверьте обновлённый список.'
+            elif request.POST.get('confirm') != 'on':
+                error = 'Подтвердите проверку всех показанных соответствий.'
+            elif suggestions:
+                SourceMatch.objects.bulk_create(suggestions, batch_size=100)
+                AuditEvent.objects.create(actor=request.user, event='match.batch_confirmed', reference=str(run.pk),
+                    details={'source_id': run.source_id, 'matches': [
+                        {'id': item.pk, 'source_code': item.source_code, 'product_id': item.product_id}
+                        for item in suggestions]})
+                self.message_user(request, f'Подтверждено соответствий: {len(suggestions)}', messages.SUCCESS)
+                return redirect('workspace_import_review', run.pk)
+        return TemplateResponse(request, 'admin/inventory/confirm_matches.html', {
+            **self.admin_site.each_context(request), 'title': 'Проверка точных совпадений', 'run': run,
+            'preview': preview, 'snapshot': signing.dumps(snapshot, salt='match-preview', compress=True),
+            'error': error, 'action_checkbox_name': ACTION_CHECKBOX_NAME, 'opts': self.model._meta})
 
     @admin.action(description='Применить один проверенный полный снимок')
     def apply_selected(self, request, queryset):

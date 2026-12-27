@@ -8,7 +8,7 @@ from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_http_methods
 from django.views.decorators.clickjacking import xframe_options_sameorigin
 
-from .models import AuditEvent, ImportRowExclusion, ImportRun, Source
+from .models import AuditEvent, ImportRowExclusion, ImportRun, Offer, Source, SourceMatch
 
 
 def require_view(user):
@@ -76,7 +76,52 @@ def detail(request, run_id):
     exclusions = {item.row_number: item for item in run.row_exclusions.select_related('actor')}
     errors = [{**item, 'exclusion': exclusions.get(item.get('row'))} for item in run.errors]
     page = Paginator(errors, 50).get_page(request.GET.get('page'))
+    batches = list(AuditEvent.objects.filter(event='match.batch_confirmed', reference=str(run.pk)).select_related('actor').order_by('-created_at', '-pk')[:20])
+    reverted = {item.details.get('batch_event_id') for item in
+        AuditEvent.objects.filter(event='match.batch_reverted', reference=str(run.pk))}
+    for batch in batches:
+        batch.reverted = batch.pk in reverted
+        batch.match_count = len(batch.details.get('matches', []))
     return render(request, 'inventory/review_detail.html', {'run': run, 'page': page,
         'remaining_errors': sum(not item['exclusion'] for item in errors), 'can_resolve': can_resolve,
         'can_match': request.user.has_perm('inventory.view_product') and request.user.has_perm('inventory.add_sourcematch'),
-        'error': error_message})
+        'batches': batches, 'error': error_message})
+
+
+@require_http_methods(['POST'])
+@transaction.atomic
+def undo_batch(request, run_id, event_id):
+    require_view(request.user)
+    if not request.user.has_perm('inventory.delete_sourcematch'):
+        raise PermissionDenied
+    run = get_object_or_404(ImportRun, pk=run_id)
+    Source.objects.select_for_update().get(pk=run.source_id)
+    run = ImportRun.objects.select_for_update().get(pk=run_id)
+    batch = get_object_or_404(AuditEvent, pk=event_id, reference=str(run.pk), event='match.batch_confirmed')
+    reason = request.POST.get('reason', '').strip()
+    error = ''
+    if not reason or len(reason) > 500 or request.POST.get('confirm') != 'on':
+        error = 'Для отмены группы укажите причину и подтвердите решение.'
+    elif run.status not in ('review', 'error'):
+        error = 'Связи применённой загрузки нельзя отменить группой.'
+    elif AuditEvent.objects.filter(event='match.batch_reverted', reference=str(run.pk), details__batch_event_id=batch.pk).exists():
+        messages.info(request, 'Эта группа уже отменена.')
+        return redirect('workspace_import_review', run_id=run.pk)
+    else:
+        expected = batch.details.get('matches', [])
+        records = list(SourceMatch.objects.select_for_update().filter(pk__in=[item['id'] for item in expected]))
+        actual = {(item.pk, item.source_code, item.product_id) for item in records if item.source_id == run.source_id
+                  and not (item.review_reason or item.reviewed_source_gtin or item.reviewed_product_gtin)}
+        wanted = {(item['id'], item['source_code'], item['product_id']) for item in expected}
+        if not wanted or actual != wanted:
+            error = 'Связи группы уже изменились; требуется индивидуальный разбор.'
+        elif Offer.objects.filter(source_id=run.source_id, source_code__in=[item.source_code for item in records]).exists():
+            error = 'Связи уже использованы в предложениях; требуется индивидуальный разбор.'
+        else:
+            SourceMatch.objects.filter(pk__in=[item.pk for item in records]).delete()
+            AuditEvent.objects.create(actor=request.user, event='match.batch_reverted', reference=str(run.pk),
+                details={'batch_event_id': batch.pk, 'reason': reason, 'count': len(records)})
+            messages.success(request, 'Связи группы отменены. Карточки товаров сохранены.')
+    if error:
+        messages.error(request, error)
+    return redirect('workspace_import_review', run_id=run.pk)

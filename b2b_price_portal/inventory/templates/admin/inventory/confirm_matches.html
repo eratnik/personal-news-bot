@@ -1,0 +1,9 @@
+{% extends 'admin/base_site.html' %}{% block content %}
+<h2>{{ run.source }} · загрузка № {{ run.pk }}</h2>
+<p>Показано до 100 совпадений полного артикула и производителя без обнаруженных конфликтов. Сравните каждую строку с карточкой. Подтверждение создаёт только показанные связи и не применяет прайс. Для следующей группы повторите действие.</p>
+{% if error %}<p role="alert" class="errornote">{{ error }}</p>{% endif %}
+<table><thead><tr><th>Код поставщика</th><th>Название поставщика</th><th>Карточка каталога</th><th>Производитель и артикул</th><th>Штрихкоды: поставщик / каталог</th></tr></thead><tbody>
+{% for item in preview %}<tr><td>{{ item.source_code }}</td><td>{{ item.source_name }}</td><td>{{ item.code }} · {{ item.name }}</td><td>{{ item.manufacturer }} · {{ item.article }}</td><td>{{ item.source_gtin|default:'—' }} / {{ item.gtin|default:'—' }}</td></tr>{% empty %}<tr><td colspan="5">Нет новых точных совпадений без конфликтов. Используйте ручной разбор.</td></tr>{% endfor %}</tbody></table>
+{% if preview %}<form method="post">{% csrf_token %}<input type="hidden" name="action" value="confirm_suggested"><input type="hidden" name="{{ action_checkbox_name }}" value="{{ run.pk }}"><input type="hidden" name="snapshot" value="{{ snapshot }}"><p><label><input type="checkbox" name="confirm" required> Проверил все показанные соответствия</label></p><button type="submit" name="confirm_batch" value="yes">Сохранить показанные связи</button></form>{% endif %}
+<p><a href="{% url 'workspace_import_review' run.pk %}">Отмена — вернуться к разбору</a></p>
+{% endblock %}

@@ -35,6 +35,43 @@ class MatchingSuggestionTests(TestCase):
         self.assertEqual(len(result), 2)
         self.assertTrue(all(item['conflict'] for item in result))
 
+    def test_unknown_modification_requires_review_even_without_a_catalogue_variant(self):
+        index = CandidateIndex([self.base])
+        for suffix in ('Б', 'Н3', 'K53'):
+            row = {'name': 'Газовый духовой шкаф GEFEST ДГЭ 621-01 ' + suffix,
+                   'manufacturer': 'GEFEST', 'gtin': '333'}
+            candidate = index.suggest(row)[0]
+            self.assertTrue(candidate['conflict'])
+            self.assertFalse(candidate['gtin_reviewable'])
+            self.assertIn('проверьте модификацию', candidate['reason'])
+        plain = index.suggest({'name': 'Духовой шкаф Gefest ДГЭ 621-01 черный',
+                               'manufacturer': 'Gefest', 'gtin': '111'})[0]
+        self.assertFalse(plain['conflict'])
+
+    def test_review_filters_before_pagination_and_keeps_decisions_unchanged(self):
+        source = Source.objects.create(name='Поставщик', supplier='Компания')
+        rows = [{'source_row': n + 2, 'sku': f'X{n}', 'name': f'Панель {n}',
+                 'manufacturer': '', 'article': '', 'gtin': ''} for n in range(101)]
+        rows.append({'source_row': 103, 'sku': 'conflict', 'name': 'Духовка', 'gtin': '999'})
+        run = ImportRun.objects.create(source=source, content_hash='filters', template_fingerprint='x',
+                                       status='review', rows=rows)
+        SourceMatch.objects.create(source=source, source_code='conflict', product=self.base)
+        user = get_user_model().objects.create_superuser('filter-reviewer', password='synthetic-password')
+        self.client.force_login(user)
+        url = reverse('admin:inventory_importrun_changelist')
+        data = {'action': 'review_unmatched', '_selected_action': str(run.pk),
+                'review_query': 'панель', 'review_reason': 'Нет соответствующей карточки', 'page': 2}
+        response = self.client.post(url, data)
+        self.assertEqual(response.context['total_issues'], 102)
+        self.assertEqual(response.context['page'].paginator.count, 101)
+        self.assertEqual(len(response.context['page']), 1)
+        self.assertEqual(response.context['page'][0]['code'], 'X100')
+        self.assertContains(response, 'name="review_query" value="панель"')
+        response = self.client.post(url, {**data, 'review_query': '', 'review_reason': 'Конфликт GTIN', 'page': 1})
+        self.assertEqual(response.context['page'].paginator.count, 1)
+        self.assertEqual(response.context['page'][0]['code'], 'conflict')
+        self.assertEqual(SourceMatch.objects.count(), 1)
+
     def test_admin_review_shows_candidates_without_creating_a_link(self):
         source = Source.objects.create(name='Поставщик', supplier='Компания')
         run = ImportRun.objects.create(source=source, content_hash='x', template_fingerprint='x', status='review',

@@ -2,6 +2,11 @@
 {% block content %}
 <p><a href="{% url 'workspace_import_review' run.pk %}">← Ручной разбор этой загрузки</a></p>
 <p>Источник: {{ run.source }}. Загрузка № {{ run.pk }}. Найдено позиций для проверки: {{ page.paginator.count }}.</p>
+<form method="post">{% csrf_token %}<input type="hidden" name="{{ action_checkbox_name }}" value="{{ run.pk }}"><input type="hidden" name="action" value="review_unmatched">
+<label>Поиск строки <input type="search" name="review_query" value="{{ review_query }}" placeholder="Название, артикул, код или штрихкод"></label>
+<label>Причина <select name="review_reason"><option value="">Все причины</option>{% for reason in reason_options %}<option value="{{ reason }}" {% if review_reason == reason %}selected{% endif %}>{{ reason }}</option>{% endfor %}</select></label><button type="submit">Найти</button></form>
+<p>Всего требующих проверки позиций в загрузке: {{ total_issues }}. Фильтры не изменяют соответствия.</p>
+<form method="get" action="{% url 'admin:inventory_product_changelist' %}" target="_blank"><label>Найти карточку в каталоге <input type="search" name="q" placeholder="Модель, название или код" required></label><button type="submit">Искать в каталоге</button></form>
 <p>Возможные соответствия показаны только как подсказки: проверьте полную модель, модификацию и штрихкоды. Похожие модели могут быть разными товарами. При конфликте штрихкодов применение блокируется до отдельного подтверждения расхождения.</p>
 <p>Создайте карточку товара при необходимости, затем привяжите к ней код источника. После исправления повторите проверку и применение загрузки. При включённом автосоздании доверенного источника новые однозначные товары могут создаваться при применении.</p>
 <p><a href="{% url 'admin:inventory_product_changelist' %}" target="_blank" rel="noopener">Открыть каталог товаров</a> · <a href="{% url 'admin:inventory_sourcematch_changelist' %}" target="_blank" rel="noopener">Открыть подтверждённые соответствия</a></p>
@@ -10,6 +15,7 @@
 </tbody></table>
 <p>Страница {{ page.number }} из {{ page.paginator.num_pages }}.</p>
 <form method="post">{% csrf_token %}<input type="hidden" name="{{ action_checkbox_name }}" value="{{ run.pk }}"><input type="hidden" name="action" value="review_unmatched">
+<input type="hidden" name="review_query" value="{{ review_query }}"><input type="hidden" name="review_reason" value="{{ review_reason }}">
 {% if page.has_previous %}<button type="submit" name="page" value="{{ page.previous_page_number }}">Назад</button>{% endif %}
 {% if page.has_next %}<button type="submit" name="page" value="{{ page.next_page_number }}">Далее</button>{% endif %}</form>
 {% endblock %}

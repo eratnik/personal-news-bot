@@ -398,7 +398,7 @@ def workspace_source_setup(request, source_id):
                 if source.url and not source.url_template_id and run.status == 'review':
                     source.url_template = template
                     source.save(update_fields=['url_template'])
-            return redirect('admin:inventory_importrun_change', run.pk)
+            return redirect('workspace_import_review', run.pk)
         except (ValueError, TypeError, OSError) as exc:
             error = str(exc) or 'Не удалось прочитать файл'
             if is_preview:

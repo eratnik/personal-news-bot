@@ -320,7 +320,7 @@ class SourceAdmin(admin.ModelAdmin):
                     run, created = (stage_configured(source, template, file.read()) if template
                                     else stage_xls(source, file.read()))
                     self.message_user(request, 'Файл проверен' if created else 'Этот файл уже загружен')
-                    return redirect('admin:inventory_importrun_change', run.pk)
+                    return redirect('workspace_import_review', run.pk)
                 except ValueError as exc:
                     form.add_error('file', str(exc))
         return TemplateResponse(request, 'admin/inventory/upload.html', {

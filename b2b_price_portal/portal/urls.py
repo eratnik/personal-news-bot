@@ -2,8 +2,11 @@ from django.contrib import admin
 from django.urls import path
 from django.contrib.auth import views as auth_views
 from inventory import views
+from inventory import review_views
 
 urlpatterns = [
+    path('workspace/review/', admin.site.admin_view(review_views.queue), name='workspace_review'),
+    path('workspace/import/<int:run_id>/review/', admin.site.admin_view(review_views.detail), name='workspace_import_review'),
     path('', views.staff_entry, name='staff_workspace'),
     path('workspace/<str:section>/', admin.site.admin_view(views.staff_workspace), name='staff_workspace_section'),
     path('workspace/price/profile/<int:profile_id>/prepare/', admin.site.admin_view(views.workspace_prepare_price), name='workspace_prepare_price'),

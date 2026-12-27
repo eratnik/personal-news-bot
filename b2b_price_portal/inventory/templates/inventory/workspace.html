@@ -8,6 +8,7 @@ select{font:inherit;padding:8px;border:1px solid #cddadd;border-radius:5px;backg
 </style></head><body>
 <header class="top"><a class="brand" href="{% url 'staff_workspace' %}">B2B-портал</a><nav class="nav" aria-label="Разделы">
 <a class="{% if section == 'sources' %}active{% endif %}" href="{% url 'staff_workspace' %}">Прайсы поставщиков</a>
+{% if perms.inventory.view_importrun %}<a href="{% url 'workspace_review' %}">Ручной разбор</a>{% endif %}
 <a class="{% if section == 'catalog' %}active{% endif %}" href="{% url 'staff_workspace_section' 'catalog' %}">База товаров</a>
 <a class="{% if section == 'publication' %}active{% endif %}" href="{% url 'staff_workspace_section' 'publication' %}">Сводный прайс</a>
 <a class="{% if section == 'pricing' %}active{% endif %}" href="{% url 'staff_workspace_section' 'pricing' %}">Цены</a>

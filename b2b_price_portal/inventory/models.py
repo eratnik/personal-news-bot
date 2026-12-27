@@ -108,6 +108,8 @@ class Source(models.Model):
     price_purpose = models.CharField('Назначение цены', max_length=12, default='cost',
                                      choices=[('cost', 'Себестоимость'), ('sale', 'Готовая отпускная цена')])
     trusted_auto_create = models.BooleanField('Создавать новые карточки из доверенного источника', default=False)
+    use_source_code_for_product = models.BooleanField('Использовать код источника как код своего товара', default=False,
+        help_text='Только для основного каталога: новые карточки получают код из файла. Несовпадение с существующей карточкой требует разбора.')
     auto_create_without_manufacturer = models.BooleanField('Создавать карточки без производителя', default=False,
         help_text='Только для доверенного источника. Без производителя автоматическое сопоставление с другими прайсами невозможно; возможны дубликаты.')
     retention_days = models.PositiveIntegerField('Хранить старые загрузки, дней', null=True, blank=True)

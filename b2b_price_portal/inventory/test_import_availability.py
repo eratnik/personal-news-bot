@@ -91,3 +91,37 @@ class ImportAvailabilityTests(TestCase):
         self.assertIn('Даты транзита и поступления различаются', run.errors[0]['error'])
         bad, _ = stage_configured(self.source, template, data.replace(b'16.01.2027', b'31.02.2027'))
         self.assertIn('Некорректная дата транзита', bad.errors[0]['error'])
+
+    def test_own_catalogue_keeps_source_codes_and_rejects_collisions_atomically(self):
+        self.source.trusted_auto_create = True
+        self.source.auto_create_without_manufacturer = True
+        self.source.use_source_code_for_product = True
+        self.source.save()
+        template = self.template({'sku': 0, 'name': 1, 'price': 2, 'stock': 3})
+        data = 'код;имя;цена;остаток\n001;Товар;20;1\n009;Новый;30;2\n'.encode()
+        # A pre-existing connection with a different internal code needs review.
+        run, _ = stage_configured(self.source, template, data)
+        with self.assertRaisesMessage(ValueError, 'не совпадает с основным каталогом'):
+            apply_snapshot(run.pk)
+        self.assertFalse(Product.objects.filter(code='009').exists())
+        self.product.code = '001'
+        self.product.save()
+        apply_snapshot(run.pk)
+        self.assertTrue(Product.objects.filter(code='009', name='Новый').exists())
+
+    def test_own_catalogue_requires_a_trusted_source(self):
+        self.source.use_source_code_for_product = True
+        self.source.save()
+        template = self.template({'sku': 0, 'name': 1, 'price': 2, 'stock': 3})
+        run, _ = stage_configured(self.source, template, b'code;name;price;stock\n001;Item;20;1\n')
+        with self.assertRaisesMessage(ValueError, 'требуется доверенный источник'):
+            apply_snapshot(run.pk)
+
+    def test_changing_catalogue_role_requires_rechecking_staged_file(self):
+        template = self.template({'sku': 0, 'name': 1, 'price': 2, 'stock': 3})
+        run, _ = stage_configured(self.source, template, b'code;name;price;stock\n001;Item;20;1\n')
+        self.source.trusted_auto_create = True
+        self.source.use_source_code_for_product = True
+        self.source.save()
+        with self.assertRaisesMessage(ValueError, 'повторите проверку файла'):
+            apply_snapshot(run.pk)

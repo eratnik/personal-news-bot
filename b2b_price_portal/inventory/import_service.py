@@ -122,6 +122,8 @@ def template_configuration(template):
         config['source_key_columns'] = template.source_key_columns
     if template.manufacturer_keywords:
         config['manufacturer_keywords'] = template.manufacturer_keywords
+    if Source.objects.filter(pk=template.source_id, use_source_code_for_product=True).exists():
+        config['use_source_code_for_product'] = True
     if config['vat_rate'] is not None:
         config['vat_rate'] = format(Decimal(str(config['vat_rate'])).normalize(), 'f')
     config['units_per_price'] = format(Decimal(str(config['units_per_price'])).normalize(), 'f')
@@ -135,7 +137,7 @@ def can_auto_apply(run):
     if run.template_id:
         _, current_fingerprint = template_configuration(run.template)
         return run.template.activated_fingerprint == run.template_fingerprint == current_fingerprint
-    return (run.source.own_xls_auto_enabled and ImportRun.objects.filter(source=run.source, template__isnull=True,
+    return (not run.source.use_source_code_for_product and run.source.own_xls_auto_enabled and ImportRun.objects.filter(source=run.source, template__isnull=True,
             template_fingerprint='own-v1', status='applied').exists())
 
 
@@ -238,6 +240,15 @@ def apply_snapshot(run_id, actor=None, *, override_thresholds=False, allow_exclu
     if (run.status not in ('review', 'error') or unresolved or not rows or
             (run.status == 'error' and (not run.errors or not excluded))):
         raise ValueError('Загрузка не готова к применению')
+    if run.template_id and bool(run.template_config.get('use_source_code_for_product')) != run.source.use_source_code_for_product:
+        raise ValueError('Роль основного каталога изменилась: повторите проверку файла')
+    if run.source.use_source_code_for_product:
+        if not run.source.trusted_auto_create:
+            raise ValueError('Для основного каталога требуется доверенный источник')
+        if not run.template_id:
+            raise ValueError('Для основного каталога используйте мастер настройки файла')
+        if run.template_config.get('source_key_columns'):
+            raise ValueError('Основной каталог требует отдельный постоянный код товара, а не составной ключ')
     if ImportRun.objects.filter(source_id=run.source_id, status='applied', created_at__gt=run.created_at).exists():
         raise ValueError('Существует более новый применённый снимок')
     updates = [row for row in rows if row.get('operation', 'update') == 'update']
@@ -249,14 +260,16 @@ def apply_snapshot(run_id, actor=None, *, override_thresholds=False, allow_exclu
     wanted_pairs = {(row['manufacturer'].strip().casefold(), row['article'].strip().casefold())
                     for row in updates if row.get('manufacturer') and row.get('article')}
     wanted_gtins = {row['gtin'] for row in updates if row.get('gtin')}
-    products_by_pair, products_by_gtin = {}, {}
-    if wanted_pairs or wanted_gtins:
-        for product in Product.objects.only('id', 'manufacturer_norm', 'article_norm', 'gtin').iterator(chunk_size=2000):
+    products_by_pair, products_by_gtin, existing_codes = {}, {}, set()
+    if wanted_pairs or wanted_gtins or run.source.use_source_code_for_product:
+        for product in Product.objects.only('id', 'code', 'manufacturer_norm', 'article_norm', 'gtin').iterator(chunk_size=2000):
             pair = (product.manufacturer_norm, product.article_norm)
             if pair in wanted_pairs:
                 products_by_pair.setdefault(pair, []).append(product)
             if product.gtin in wanted_gtins:
                 products_by_gtin.setdefault(product.gtin, set()).add(product.pk)
+            if run.source.use_source_code_for_product:
+                existing_codes.add(product.code)
     mappings, missing = {}, []
     for row in updates:
         product = matches.get(row['sku'])
@@ -279,14 +292,20 @@ def apply_snapshot(run_id, actor=None, *, override_thresholds=False, allow_exclu
                 raise ValueError(f"Конфликт GTIN, строка {row['source_row']}")
             manufacturer = row.get('manufacturer', '')
             article = row.get('article', '') if manufacturer or row.get('article_explicit') else ''
-            product = Product.objects.create(code='AUTO-' + uuid.uuid4().hex, manufacturer=manufacturer,
+            product_code = row['sku'] if run.source.use_source_code_for_product else 'AUTO-' + uuid.uuid4().hex
+            if run.source.use_source_code_for_product and (len(product_code) > 100 or product_code in existing_codes):
+                raise ValueError(f"Код основного каталога занят или слишком длинный, строка {row['source_row']}")
+            product = Product.objects.create(code=product_code, manufacturer=manufacturer,
                        article=article, name=row['name'], gtin=row.get('gtin', ''))
+            existing_codes.add(product_code)
             SourceMatch.objects.create(source=run.source, source_code=row['sku'], product=product)
             matches[row['sku']] = product
             if product.manufacturer_norm and product.article_norm:
                 products_by_pair.setdefault((product.manufacturer_norm, product.article_norm), []).append(product)
             if product.gtin:
                 products_by_gtin.setdefault(product.gtin, set()).add(product.pk)
+        if product is not None and run.source.use_source_code_for_product and product.code != row['sku']:
+            raise ValueError(f"Код карточки не совпадает с основным каталогом, строка {row['source_row']}")
         if product is not None and row.get('gtin') and product.gtin and row['gtin'] != product.gtin:
             approved = match_records.get(row['sku'])
             if not (approved and approved.product_id == product.pk and approved.review_reason and

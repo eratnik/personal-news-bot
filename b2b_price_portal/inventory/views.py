@@ -187,11 +187,17 @@ class WorkspaceSourceForm(forms.Form):
         help_text='После проверки и применения загрузки отсутствующие товары с производителем и артикулом могут создаваться в базе.')
     allow_unknown = forms.BooleanField(label='Разрешить создавать карточки без производителя', required=False,
         help_text='Для доверенного источника: такие карточки не сопоставляются автоматически с другими прайсами, возможны дубликаты.')
+    own_catalogue = forms.BooleanField(label='Это основной каталог: использовать мои коды товаров', required=False,
+        help_text='Новые карточки получат код товара из этого файла. Используйте только для собственной номенклатуры.')
+    price_purpose = forms.ChoiceField(label='Назначение цены', required=False, initial='cost',
+        choices=[('cost', 'Себестоимость'), ('sale', 'Готовая отпускная цена')])
 
     def clean(self):
         data = super().clean()
         if data.get('allow_unknown') and not data.get('trusted'):
             self.add_error('allow_unknown', 'Сначала отметьте источник как доверенный.')
+        if data.get('own_catalogue') and not data.get('trusted'):
+            self.add_error('own_catalogue', 'Для основного каталога разрешите создание карточек из доверенного источника.')
         return data
 
     def clean_url(self):
@@ -214,7 +220,8 @@ def workspace_source_create(request):
         host = urlsplit(data['url']).hostname if data['url'] else None
         source = Source.objects.create(name=data['name'], supplier=data['supplier'], url=data['url'],
                       allowed_hosts=[host] if host else [], trusted_auto_create=data['trusted'],
-                      auto_create_without_manufacturer=data['allow_unknown'])
+                      auto_create_without_manufacturer=data['allow_unknown'],
+                      use_source_code_for_product=data['own_catalogue'], price_purpose=data['price_purpose'] or 'cost')
         if request.user.has_perm('inventory.change_source') and request.user.has_perm('inventory.add_sourcetemplate') and request.user.has_perm('inventory.add_importrun'):
             return redirect('workspace_source_setup', source_id=source.pk)
         return redirect('staff_workspace')

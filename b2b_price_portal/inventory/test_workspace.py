@@ -300,6 +300,16 @@ class WorkspaceTests(TestCase):
         self.assertEqual(source.allowed_hosts, ['supplier.example.test'])
         self.assertTrue(source.trusted_auto_create)
 
+    def test_create_own_catalogue_requires_trust_and_records_price_purpose(self):
+        url = reverse('workspace_source_create')
+        data = {'name': 'Мой каталог', 'supplier': 'Моя компания', 'own_catalogue': 'on', 'price_purpose': 'sale'}
+        self.assertContains(self.client.post(url, data), 'Для основного каталога разрешите создание')
+        self.assertFalse(Source.objects.exists())
+        self.assertEqual(self.client.post(url, {**data, 'trusted': 'on'}).status_code, 302)
+        source = Source.objects.get()
+        self.assertTrue(source.use_source_code_for_product)
+        self.assertEqual(source.price_purpose, 'sale')
+
     def test_setup_with_two_price_and_stock_pairs(self):
         source = Source.objects.create(name='Прайс', supplier='Пример')
         workbook = Workbook()

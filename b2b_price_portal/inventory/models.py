@@ -135,7 +135,9 @@ class Offer(models.Model):
     quantity = models.DecimalField('Количество', max_digits=18, decimal_places=3, null=True, blank=True)
     stock_status = models.CharField('Тип остатка', max_length=12, default='quantity',
                                     choices=[('quantity', 'Точное количество'), ('unknown', 'Неизвестно'),
-                                             ('available', 'Есть без количества'), ('range', 'Диапазон')])
+                                             ('available', 'Есть без количества'), ('range', 'Диапазон'),
+                                             ('positive', 'Положительный остаток без точного количества')])
+    on_order = models.BooleanField('Под заказ', default=False)
     available = models.BooleanField('В текущем снимке', default=True)
     expected_date = models.DateField('Ориентировочная дата поступления', null=True, blank=True)
     updated_at = models.DateTimeField('Обновлено', auto_now=True)
@@ -152,6 +154,9 @@ class SourceMatch(models.Model):
     source = models.ForeignKey(Source, on_delete=models.PROTECT)
     source_code = models.CharField(max_length=200)
     product = models.ForeignKey(Product, on_delete=models.PROTECT)
+    reviewed_source_gtin = models.CharField(max_length=32, blank=True, editable=False)
+    reviewed_product_gtin = models.CharField(max_length=32, blank=True, editable=False)
+    review_reason = models.CharField(max_length=500, blank=True, editable=False)
 
     class Meta:
         verbose_name = 'Подтверждённое соответствие'
@@ -523,6 +528,7 @@ class PublicationLine(models.Model):
     name = models.CharField(max_length=500)
     price = models.DecimalField(max_digits=18, decimal_places=2)
     quantity = models.DecimalField(max_digits=18, decimal_places=3, null=True, blank=True)
+    on_order = models.BooleanField(default=False)
     requires_confirmation = models.BooleanField(default=False)
     allow_unquantified_order = models.BooleanField(default=False)
     pack_size = models.DecimalField(max_digits=12, decimal_places=3, default=1)

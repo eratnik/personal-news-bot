@@ -12,7 +12,7 @@ class ExportTests(unittest.TestCase):
                                               Decimal('125.50'), Decimal('2'), date(2026, 12, 31)),
                                  PublishedRow('123', 'Категория', 'Товар', Decimal('10'), None)])
         ws = load_workbook(BytesIO(payload), data_only=False).active
-        self.assertEqual(ws.max_column, 6)
+        self.assertEqual(ws.max_column, 7)
         self.assertEqual(ws['A2'].value, '00123')
         self.assertEqual(ws['B2'].data_type, 's')
         self.assertEqual(ws['C2'].data_type, 's')

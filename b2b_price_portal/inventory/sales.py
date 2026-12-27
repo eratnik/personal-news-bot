@@ -82,8 +82,9 @@ def prepare_profile(profile_id):
             else:
                 eligible.append(offer)
         candidates = [PricingOffer(id=o.id, supplier_id=o.source_id, priority=source_priorities.get(o.source_id, o.source.priority),
-                       price=o.price, quantity=(Decimal('1') if o.quantity is None and o.stock_status == 'available'
-                                                and profile.show_unquantified_available else o.quantity),
+                       price=o.price, quantity=(Decimal('1') if o.quantity is None and
+                                                (o.stock_status == 'positive' or
+                                                 (o.stock_status == 'available' and profile.show_unquantified_available)) else o.quantity),
                        rate_to_byn=rates.get(o.currency.upper()),
                        vat_included=o.vat_included, vat_rate=o.vat_rate,
                        units_per_price=o.units_per_price, fresh=offer_is_fresh(o, now))
@@ -95,8 +96,9 @@ def prepare_profile(profile_id):
         has_cost = selected is not None
         if selected is None and profile.allow_sale_without_cost and profile.minimum_margin is None:
             sale_candidates = [PricingOffer(id=o.id, supplier_id=o.source_id, priority=source_priorities.get(o.source_id, o.source.priority),
-                               price=o.price, quantity=(Decimal('1') if o.quantity is None and o.stock_status == 'available'
-                               and profile.show_unquantified_available else o.quantity),
+                               price=o.price, quantity=(Decimal('1') if o.quantity is None and
+                               (o.stock_status == 'positive' or
+                                (o.stock_status == 'available' and profile.show_unquantified_available)) else o.quantity),
                                rate_to_byn=rates.get(o.currency.upper()), vat_included=o.vat_included,
                                vat_rate=o.vat_rate, units_per_price=o.units_per_price, fresh=offer_is_fresh(o, now))
                                for o in group if o.source.price_purpose == 'sale' and o.available and o.source.active
@@ -171,7 +173,7 @@ def prepare_profile(profile_id):
                                     'fixed': str(applied.fixed) if applied.fixed is not None else None},
                      pricing_rule_id=applied.id if applied.id > 0 else None,
                      category=offer.product.category.name if offer.product.category else '', price=price,
-                     quantity=offer.quantity, pack_size=offer.pack_size, expected_date=offer.expected_date,
+                     quantity=offer.quantity, on_order=offer.on_order, pack_size=offer.pack_size, expected_date=offer.expected_date,
                      requires_confirmation=offer.quantity is None,
                      allow_unquantified_order=profile.allow_unquantified_order if offer.quantity is None else False))
         dependency_map[product_id] = line_dependencies
@@ -246,7 +248,7 @@ def _place_order(organisation, publication_id, idempotency_key, address, contact
                 amount.as_tuple().exponent < -3 or line.pack_size <= 0 or amount % line.pack_size):
             raise ValueError('Некорректное количество')
         if (not offer_is_fresh(line.offer, now) or line.offer.updated_at != line.offer_updated_at or
-                (line.offer.quantity is None and (not line.allow_unquantified_order or line.offer.stock_status != 'available')) or
+                (line.offer.quantity is None and (not line.allow_unquantified_order or line.offer.stock_status not in ('available', 'positive'))) or
                 (line.offer.quantity is not None and amount > line.offer.quantity)):
             raise ValueError('Наличие или условия изменились: требуется новый прайс')
         if any(not offer_is_fresh(dep.offer, now) or dep.offer.updated_at != dep.offer_updated_at

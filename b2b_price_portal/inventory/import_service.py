@@ -183,6 +183,52 @@ def reviewed_rows(run):
 
 
 @transaction.atomic
+def approve_gtin_mismatch(run_id, row_number, product_id, actor, reason):
+    """Record one reviewed mismatch, bound to the exact source and catalogue GTINs."""
+    reason = reason.strip()
+    if not reason or len(reason) > 500:
+        raise ValueError('Укажите причину подтверждения, не более 500 символов')
+    run = ImportRun.objects.select_related('source').get(pk=run_id)
+    Source.objects.select_for_update().get(pk=run.source_id)
+    run = ImportRun.objects.select_for_update().get(pk=run_id)
+    if run.status not in ('review', 'error'):
+        raise ValueError('Подтвердить можно только неприменённую загрузку')
+    rows, _, _ = reviewed_rows(run)
+    candidates = [row for row in rows if row.get('source_row') == row_number and row.get('operation') != 'delete']
+    identities = {(row['sku'], row.get('gtin', ''), row.get('manufacturer', ''), row.get('article', '')) for row in candidates}
+    if len(identities) != 1:
+        raise ValueError('Строка не найдена или содержит неоднозначные варианты товара')
+    row = candidates[0]
+    product = Product.objects.select_for_update().get(pk=product_id)
+    gtin = row.get('gtin', '')
+    if not gtin or not product.gtin or gtin == product.gtin:
+        raise ValueError('Для подтверждения нужны два разных заполненных штрихкода')
+    if len(gtin) > 32 or len(product.gtin) > 32:
+        raise ValueError('Штрихкод превышает допустимую длину')
+    if Product.objects.filter(gtin=gtin).exclude(pk=product.pk).exists():
+        raise ValueError('Штрихкод источника уже используется другой карточкой')
+    if (row.get('manufacturer_explicit') and row.get('manufacturer') and
+            product.manufacturer_norm != row['manufacturer'].strip().casefold()):
+        raise ValueError('Отдельно проверьте конфликт производителя')
+    if (row.get('article_explicit') and row.get('article') and
+            product.article_norm != row['article'].strip().casefold()):
+        raise ValueError('Отдельно проверьте конфликт артикула')
+    match = SourceMatch.objects.select_for_update().filter(source_id=run.source_id, source_code=row['sku']).first()
+    if match and match.product_id != product.pk:
+        raise ValueError('Код источника уже связан с другой карточкой')
+    if not match:
+        match = SourceMatch(source_id=run.source_id, source_code=row['sku'], product=product)
+    match.reviewed_source_gtin = gtin
+    match.reviewed_product_gtin = product.gtin
+    match.review_reason = reason
+    match.save()
+    AuditEvent.objects.create(actor=actor, event='match.gtin_mismatch_approved', reference=str(match.pk),
+        details={'run_id': run.pk, 'row': row_number, 'source_id': run.source_id,
+                 'product_id': product.pk, 'source_gtin': gtin, 'product_gtin': product.gtin, 'reason': reason})
+    return match
+
+
+@transaction.atomic
 def apply_snapshot(run_id, actor=None, *, override_thresholds=False, allow_excluded=False):
     # Lock source first to serialize snapshot replacements on supporting databases.
     run = ImportRun.objects.select_related('source').get(pk=run_id)
@@ -198,7 +244,8 @@ def apply_snapshot(run_id, actor=None, *, override_thresholds=False, allow_exclu
     deletes = [row['sku'] for row in rows if row.get('operation') == 'delete']
     if deletes and not run.is_delta:
         raise ValueError('Операция удаления разрешена только в режиме дельты')
-    matches = {item.source_code: item.product for item in SourceMatch.objects.filter(source_id=run.source_id).select_related('product')}
+    match_records = {item.source_code: item for item in SourceMatch.objects.filter(source_id=run.source_id).select_related('product')}
+    matches = {code: item.product for code, item in match_records.items()}
     wanted_pairs = {(row['manufacturer'].strip().casefold(), row['article'].strip().casefold())
                     for row in updates if row.get('manufacturer') and row.get('article')}
     wanted_gtins = {row['gtin'] for row in updates if row.get('gtin')}
@@ -241,7 +288,10 @@ def apply_snapshot(run_id, actor=None, *, override_thresholds=False, allow_exclu
             if product.gtin:
                 products_by_gtin.setdefault(product.gtin, set()).add(product.pk)
         if product is not None and row.get('gtin') and product.gtin and row['gtin'] != product.gtin:
-            raise ValueError(f"Конфликт GTIN, строка {row['source_row']}")
+            approved = match_records.get(row['sku'])
+            if not (approved and approved.product_id == product.pk and approved.review_reason and
+                    approved.reviewed_source_gtin == row['gtin'] and approved.reviewed_product_gtin == product.gtin):
+                raise ValueError(f"Конфликт GTIN, строка {row['source_row']}")
         if product is not None and row.get('gtin') and products_by_gtin.get(row['gtin'], set()) - {product.pk}:
             raise ValueError(f"Конфликт GTIN с другой карточкой, строка {row['source_row']}")
         if product is None:
@@ -291,13 +341,14 @@ def apply_snapshot(run_id, actor=None, *, override_thresholds=False, allow_exclu
                     quantity=None if row['stock'] is None else Decimal(row['stock']),
                     currency=row.get('currency', 'BYN'), vat_included=row.get('vat_included', False),
                     stock_status=row.get('stock_status', 'unknown' if row['stock'] is None else 'quantity'),
+                    on_order=row.get('on_order', False),
                     vat_rate=row.get('vat_rate'), pack_size=Decimal(row.get('pack_size', '1')),
                     units_per_price=Decimal(row.get('units_per_price', '1')), rrp=row.get('rrp'),
                     expected_date=row.get('expected_date'), available=True) for row in updates]
     Offer.objects.bulk_create(pending, batch_size=500, update_conflicts=True,
                               unique_fields=['source', 'source_code', 'variant'],
                               update_fields=['product', 'price', 'quantity', 'currency', 'vat_included',
-                                             'vat_rate', 'stock_status', 'pack_size', 'units_per_price', 'rrp',
+                                             'vat_rate', 'stock_status', 'on_order', 'pack_size', 'units_per_price', 'rrp',
                                              'expected_date', 'available', 'updated_at'])
     run.status = 'applied'
     run.applied_at = timezone.now()

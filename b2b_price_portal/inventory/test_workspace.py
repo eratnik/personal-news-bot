@@ -194,6 +194,24 @@ class WorkspaceTests(TestCase):
         self.assertEqual(run.rows[0]['sku'], 'A-1')
         self.assertEqual(run.errors, [])
 
+    def test_setup_maps_second_warehouse_status_and_barcode(self):
+        source = Source.objects.create(name='Прайс', supplier='Пример')
+        workbook = Workbook()
+        workbook.active.append(['Код', 'Наименование', 'Цена', 'Склад 1', 'Склад 2', 'Статус', 'Штрихкод'])
+        workbook.active.append(['A-1', 'Товар', 100, 2, 3, 'под заказ', '1234567890123'])
+        buffer = BytesIO()
+        workbook.save(buffer)
+        response = self.client.post(reverse('workspace_source_setup', args=[source.pk]), {
+            'file': SimpleUploadedFile('price.xlsx', buffer.getvalue()), 'col_sku': 1, 'col_name': 2,
+            'col_price': 3, 'col_stock': 4, 'col_stock_extra': 5, 'col_availability': 6, 'col_gtin': 7})
+        self.assertEqual(response.status_code, 302)
+        run = ImportRun.objects.get()
+        self.assertEqual(run.errors, [])
+        self.assertTrue(run.auto_safe_structure)
+        self.assertEqual(run.rows[0]['stock'], '5')
+        self.assertTrue(run.rows[0]['on_order'])
+        self.assertEqual(run.rows[0]['gtin'], '1234567890123')
+
     def test_setup_requires_and_records_vat_rate_for_gross_prices(self):
         source = Source.objects.create(name='Прайс', supplier='Пример')
         workbook = Workbook()

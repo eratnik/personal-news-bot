@@ -52,7 +52,7 @@ def resolve_token(value):
 
 
 def publication_xlsx(publication):
-    rows = (PublishedRow(x.sku, x.category, x.name, x.price, x.quantity, x.expected_date, x.requires_confirmation)
+    rows = (PublishedRow(x.sku, x.category, x.name, x.price, x.quantity, x.expected_date, x.requires_confirmation, x.on_order)
             for x in publication.lines.all().iterator())
     return customer_xlsx(rows, sale_vat=publication.sale_vat)
 
@@ -63,10 +63,12 @@ def customer_content_hash(publication):
         return publication.customer_content_hash
     digest = hashlib.sha256()
     digest.update(json.dumps(['b2b-xlsx-v1', str(publication.sale_vat)], ensure_ascii=False).encode('utf-8'))
-    fields = ('sku', 'category', 'name', 'price', 'quantity', 'expected_date', 'requires_confirmation')
-    for sku, category, name, price, quantity, expected, confirmation in publication.lines.order_by('sku', 'product_id').values_list(*fields).iterator(chunk_size=1000):
+    fields = ('sku', 'category', 'name', 'price', 'quantity', 'expected_date', 'requires_confirmation', 'on_order')
+    for sku, category, name, price, quantity, expected, confirmation, on_order in publication.lines.order_by('sku', 'product_id').values_list(*fields).iterator(chunk_size=1000):
         row = [sku, category, name, str(price), str(quantity) if quantity is not None else None,
                expected.isoformat() if expected else None, bool(confirmation) if quantity is None else False]
+        if on_order:
+            row.append('on_order')
         digest.update(b'\n')
         digest.update(json.dumps(row, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
     value = digest.hexdigest()

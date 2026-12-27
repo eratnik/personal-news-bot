@@ -79,7 +79,7 @@ class StaffCatalogueTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn('no-store', response['Cache-Control'])
         rows = list(load_workbook(BytesIO(response.content), read_only=True).active.values)
-        self.assertEqual(len(rows[0]), 6)
+        self.assertEqual(len(rows[0]), 7)
         self.assertEqual(rows[1][0], '001')
         draft = prepare_profile(profile.pk)
         self.assertEqual(self.client.get(reverse('admin:inventory_publication_xlsx', args=[draft.pk])).status_code, 404)

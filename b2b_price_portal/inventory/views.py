@@ -266,9 +266,11 @@ def workspace_source_setup(request, source_id):
     source = get_object_or_404(Source, pk=source_id)
     labels = [('sku', 'Уникальный код в прайсе', True), ('name', 'Наименование', True),
               ('price', 'Закупочная цена', True), ('stock', 'Количество / наличие', True),
+              ('stock_extra', 'Остаток второго собственного склада', False),
+              ('availability', 'Статус наличия (например, под заказ)', False),
               ('price2', 'Вторая закупочная цена', False), ('stock2', 'Наличие для второй цены', False),
               ('manufacturer', 'Производитель', False), ('article', 'Артикул производителя', False),
-              ('category', 'Категория', False), ('rrp', 'РРЦ', False), ('expected_date', 'Дата поступления', False)]
+              ('gtin', 'Штрихкод', False), ('category', 'Категория', False), ('rrp', 'РРЦ', False), ('expected_date', 'Дата поступления', False)]
     error = ''
     if request.method == 'POST':
         is_preview = request.POST.get('action') == 'preview'
@@ -309,6 +311,9 @@ def workspace_source_setup(request, source_id):
                 raise ValueError('Для обязательных полей выберите разные колонки')
             if ('price2' in columns) != ('stock2' in columns):
                 raise ValueError('Для второй цены выберите и цену, и соответствующее наличие')
+            if 'stock_extra' in columns and ('price2' in columns or any(columns['stock_extra'] == value
+                    for key, value in columns.items() if key != 'stock_extra')):
+                raise ValueError('Для второго склада выберите отдельную колонку; с вариантами цен она несовместима')
             source_key_columns = []
             if request.POST.get('source_key_use_article') == 'on':
                 if 'article' not in columns or columns['article'] == columns['sku']:
@@ -361,6 +366,8 @@ def workspace_source_setup(request, source_id):
                        if number in header_numbers}
             indexes = set(columns.values()) | {variant[key] for variant in variants for key in ('price', 'stock')}
             stock_indexes = {columns['stock']} | {variant['stock'] for variant in variants}
+            if 'stock_extra' in columns:
+                stock_indexes.add(columns['stock_extra'])
             price_indexes = {columns['price']} | {variant['price'] for variant in variants}
             expected = {}
             for index in indexes:

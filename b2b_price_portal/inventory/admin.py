@@ -339,6 +339,38 @@ class ImportRunAdmin(admin.ModelAdmin):
     def has_add_permission(self, request): return False
     def has_delete_permission(self, request, obj=None): return False
 
+    def get_urls(self):
+        return [path('<int:run_id>/review-gtin/<int:row_number>/<int:product_id>/',
+                     self.admin_site.admin_view(self.review_gtin), name='inventory_review_gtin')] + super().get_urls()
+
+    def review_gtin(self, request, run_id, row_number, product_id):
+        if not all(request.user.has_perm('inventory.' + permission) for permission in
+                   ('view_importrun', 'view_product', 'add_sourcematch', 'change_sourcematch')):
+            raise PermissionDenied
+        from .import_service import approve_gtin_mismatch
+        run = get_object_or_404(ImportRun.objects.select_related('source'), pk=run_id)
+        rows, _, _ = reviewed_rows(run)
+        row = next((item for item in rows if item.get('source_row') == row_number), None)
+        if row is None:
+            from django.http import Http404
+            raise Http404
+        product = get_object_or_404(Product, pk=product_id)
+        error = ''
+        if request.method == 'POST':
+            if request.POST.get('confirm') != 'on':
+                error = 'Подтвердите проверку товара и штрихкодов.'
+            else:
+                try:
+                    approve_gtin_mismatch(run_id, row_number, product_id, request.user, request.POST.get('reason', ''))
+                except ValueError as exc:
+                    error = str(exc)
+                else:
+                    self.message_user(request, 'Соответствие и проверка штрихкодов сохранены.', messages.SUCCESS)
+                    return redirect('admin:inventory_importrun_change', run_id)
+        return TemplateResponse(request, 'admin/inventory/review_gtin.html', {
+            **self.admin_site.each_context(request), 'title': 'Проверка различающихся штрихкодов',
+            'run': run, 'row': row, 'product': product, 'error': error, 'opts': self.model._meta})
+
     def get_queryset(self, request):
         return super().get_queryset(request).defer('original', 'rows')
 
@@ -401,7 +433,7 @@ class ImportRunAdmin(admin.ModelAdmin):
                 pairs.setdefault(key, []).append(product)
             if product.gtin in wanted_gtins:
                 gtins.setdefault(product.gtin, set()).add(product.pk)
-        confirmed = {item.source_code: item.product for item in
+        confirmed = {item.source_code: item for item in
                      SourceMatch.objects.filter(source=run.source).select_related('product')}
         issues, seen = [], set()
         for row in rows:
@@ -410,7 +442,8 @@ class ImportRunAdmin(admin.ModelAdmin):
                 continue
             seen.add(code)
             key = (row.get('manufacturer', '').strip().casefold(), row.get('article', '').strip().casefold())
-            product = confirmed.get(code)
+            match = confirmed.get(code)
+            product = match.product if match else None
             reason = ''
             if product:
                 if row.get('manufacturer_explicit') and key[0] and product.manufacturer_norm != key[0]:
@@ -426,14 +459,28 @@ class ImportRunAdmin(admin.ModelAdmin):
                 else:
                     product = candidates[0]
             gtin = row.get('gtin', '')
-            if product and gtin and ((product.gtin and product.gtin != gtin) or (gtins.get(gtin, set()) - {product.pk})):
+            approved = (match and match.review_reason and match.reviewed_source_gtin == gtin and
+                        match.reviewed_product_gtin == product.gtin) if product else False
+            if product and gtin and ((product.gtin and product.gtin != gtin and not approved) or (gtins.get(gtin, set()) - {product.pk})):
                 reason = reason or 'Конфликт GTIN'
             if reason:
                 add_url = reverse('admin:inventory_sourcematch_add') + '?' + urlencode({'source': run.source_id, 'source_code': code})
                 issues.append({'row': row.get('source_row'), 'code': code, 'name': row.get('name', ''),
                                'manufacturer': row.get('manufacturer', ''), 'article': row.get('article', ''),
+                               'gtin': gtin, 'matching_row': row, 'confirmed_product_id': product.pk if match else None,
                                'reason': reason, 'add_url': add_url if code not in confirmed else None})
         page = Paginator(issues, 100).get_page(request.POST.get('page', 1))
+        from .matching import CandidateIndex
+        index = CandidateIndex(Product.objects.only('id', 'code', 'name', 'manufacturer', 'article', 'gtin').iterator(chunk_size=2000))
+        for issue in page:
+            issue['candidates'] = index.suggest(issue.pop('matching_row'))
+            for candidate in issue['candidates']:
+                candidate['add_url'] = (reverse('admin:inventory_sourcematch_add') + '?' + urlencode({
+                    'source': run.source_id, 'source_code': issue['code'], 'product': candidate['product'].pk
+                })) if issue['add_url'] and not candidate['conflict'] else None
+                candidate['review_url'] = (reverse('admin:inventory_review_gtin', args=[run.pk, issue['row'], candidate['product'].pk])
+                    if candidate['gtin_reviewable'] and isinstance(issue['row'], int) and
+                    (issue['confirmed_product_id'] in (None, candidate['product'].pk)) else None)
         return TemplateResponse(request, 'admin/inventory/review_unmatched.html', {
             **self.admin_site.each_context(request), 'title': 'Разбор сопоставлений', 'run': run,
             'page': page, 'action_checkbox_name': ACTION_CHECKBOX_NAME, 'opts': self.model._meta})
@@ -559,6 +606,12 @@ class SourceMatchAdmin(admin.ModelAdmin):
     list_display = ('source', 'source_code', 'product')
     search_fields = ('source_code', 'product__code', 'product__name')
     autocomplete_fields = ('product',)
+    readonly_fields = ('reviewed_source_gtin', 'reviewed_product_gtin', 'review_reason')
+
+    def save_model(self, request, obj, form, change):
+        if change and {'source', 'source_code', 'product'} & set(form.changed_data):
+            obj.reviewed_source_gtin = obj.reviewed_product_gtin = obj.review_reason = ''
+        super().save_model(request, obj, form, change)
 
 
 admin.site.register(SourceCategoryMap)

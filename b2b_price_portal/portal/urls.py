@@ -1,0 +1,32 @@
+from django.contrib import admin
+from django.urls import path
+from django.contrib.auth import views as auth_views
+from inventory import views
+
+urlpatterns = [
+    path('', views.staff_entry, name='staff_workspace'),
+    path('workspace/<str:section>/', admin.site.admin_view(views.staff_workspace), name='staff_workspace_section'),
+    path('workspace/price/profile/<int:profile_id>/prepare/', admin.site.admin_view(views.workspace_prepare_price), name='workspace_prepare_price'),
+    path('workspace/price/release/<int:publication_id>/publish/', admin.site.admin_view(views.workspace_publish_price), name='workspace_publish_price'),
+    path('workspace/mail/log/<str:kind>/', admin.site.admin_view(views.workspace_mail_log), name='workspace_mail_log'),
+    path('workspace/source/new/', admin.site.admin_view(views.workspace_source_create), name='workspace_source_create'),
+    path('workspace/source/trust/', admin.site.admin_view(views.workspace_source_trust), name='workspace_source_trust'),
+    path('workspace/source/<int:source_id>/fetch/', admin.site.admin_view(views.workspace_fetch_source), name='workspace_fetch_source'),
+    path('workspace/source/<int:source_id>/setup/', admin.site.admin_view(views.workspace_source_setup), name='workspace_source_setup'),
+    path('workspace/import/<int:run_id>/apply/', admin.site.admin_view(views.workspace_import_apply), name='workspace_import_apply'),
+    path('technical/', admin.site.admin_view(admin.site.index), name='staff_technical'),
+    path('price/<str:token>/', views.token_download, name='token_download'),
+    path('buyer/', views.buyer_index, name='buyer_index'),
+    path('buyer/login/', auth_views.LoginView.as_view(template_name='inventory/login.html'), name='login'),
+    path('buyer/register/', views.register, name='buyer_register'),
+    path('buyer/<int:org_id>/', views.catalog, name='buyer_catalog'),
+    path('buyer/<int:org_id>/price.xlsx', views.download, name='buyer_download'),
+    path('buyer/<int:org_id>/add/<int:line_id>/', views.add_to_cart, name='buyer_add'),
+    path('buyer/<int:org_id>/cart/', views.cart_view, name='buyer_cart'),
+    path('buyer/<int:org_id>/order/<int:order_id>/', views.order_view, name='buyer_order'),
+    path('buyer/<int:org_id>/orders/', views.order_list, name='buyer_orders'),
+    path('backup/', admin.site.admin_view(views.staff_backups), name='staff_backups'),
+    path('status/', admin.site.admin_view(views.staff_status), name='staff_status'),
+    path('backup/<str:filename>/', admin.site.admin_view(views.staff_backup_download), name='staff_backup_download'),
+    path('', admin.site.urls),
+]

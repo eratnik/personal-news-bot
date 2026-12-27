@@ -1,0 +1,9 @@
+{% extends "admin/base_site.html" %}{% block content %}
+<p>Загрузка № {{ run.pk }}, источник {{ run.source }}. Исключение действует только для этого файла и записывается в журнал.</p>
+<p>Укажите номер строки из списка ошибок после проверки исходного файла. Если полный снимок будет применён, исчезнувшие предложения станут недоступны.</p>
+<ul>{% for error in run.errors %}<li>Строка {{ error.row|default_if_none:'—' }}: {{ error.error }}{% if error.variant %} ({{ error.variant }}){% endif %}</li>{% endfor %}</ul>
+<form method="post">{% csrf_token %}{{ form.as_p }}
+<input type="hidden" name="{{ action_checkbox_name }}" value="{{ run.pk }}">
+<input type="hidden" name="action" value="exclude_error_row">
+<button type="submit" name="confirm_exclusion" value="1">Исключить строку</button></form>
+{% endblock %}

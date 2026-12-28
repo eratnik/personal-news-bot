@@ -3,8 +3,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import urllib.parse
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -37,6 +39,33 @@ class WatchFilterTests(unittest.TestCase):
         self.assertIn('watch_q%3D%25D0%2590', body)
         export = urllib.parse.urlencode({'watch_q': 'Альфа'})
         self.assertIn(export, body)
+
+    def test_supplier_filter_uses_fresh_minimum_with_available_stock_and_ties(self):
+        now = int(time.time())
+        with monitor.database() as db:
+            db.execute("INSERT INTO snapshots VALUES(1,'feed',?,'')", (now,))
+            db.execute("INSERT OR REPLACE INTO state VALUES('checked',?)", (now,))
+            db.executemany('INSERT INTO sources VALUES(?,?,?)', [
+                ('a', 'Поставщик А', 'supplier'), ('b', 'Поставщик Б', 'supplier'),
+                ('c', 'Дороже', 'supplier'), ('x', 'Исключён', 'ignored')])
+            db.executemany('INSERT INTO offers VALUES(?,?,?,?,?,?)', [
+                (1, '111', 'a', 10000, 5000, 1), (1, '111', 'b', 10000, 5000, 2),
+                (1, '111', 'c', 10000, 6000, 2), (1, '111', 'x', 10000, 1000, 3),
+                (1, '222', 'b', 10000, 4000, 0), (1, '222', 'c', 10000, 7000, 3)])
+            rows = monitor.results(db)
+            first = next(x for x in rows if x['item'] == '111')
+            self.assertEqual(first['buy_suppliers'], ['Поставщик А', 'Поставщик Б'])
+            self.assertEqual([x['item'] for x in monitor.watch_view(rows, {'supplier':['Поставщик Б']})[0]], ['111'])
+            self.assertEqual([x['item'] for x in monitor.watch_view(rows, {'supplier':['Дороже']})[0]], ['222'])
+            self.assertEqual(monitor.watch_view(rows, {'supplier':['Исключён']})[0], [])
+            self.assertIn('Поставщик А, Поставщик Б', monitor.watch_metrics(first)[0])
+            with patch.object(monitor.time, 'time', return_value=now + 13*3600):
+                stale_rows = monitor.results(db)
+                self.assertEqual(monitor.watch_view(stale_rows, {'supplier':['Поставщик Б']})[0], [])
+        page = monitor.page({'supplier':['Поставщик Б']}, editor=True)
+        self.assertIn('Поставщик (мин. цена)', page)
+        self.assertIn('supplier=', page)
+        self.assertIn('supplier=', monitor.watch_return_url('supplier=Test', '111'))
 
     @unittest.skipUnless(shutil.which('node'), 'Node.js is required for JavaScript unit test')
     def test_latest_request_wins_and_failure_restores_manual_submit(self):

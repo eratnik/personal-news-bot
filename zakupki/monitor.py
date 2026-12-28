@@ -811,6 +811,18 @@ def results(db):
         LEFT JOIN watch_metadata meta ON meta.item=w.item
         GROUP BY w.item ORDER BY w.name COLLATE NOCASE
     """, (int(now) - 90 * 86400, int(now), int(now) - 90 * 86400, int(now))).fetchall()
+    best_prices = {row['item']: row['buy'] for row in rows if row['buy'] is not None}
+    buy_suppliers = {}
+    if price_fresh and best_prices:
+        for offer in db.execute('''SELECT o.item,o.cost,s.name FROM offers o JOIN sources s ON s.id=o.source
+            JOIN watch w ON w.item=o.item WHERE o.snapshot=(SELECT max(id) FROM snapshots)
+              AND o.stock>0 AND o.cost IS NOT NULL AND s.role IN ('supplier','unassigned')
+              AND s.name NOT LIKE 'Парсер%' AND s.name NOT LIKE 'парсер%'
+            ORDER BY s.name COLLATE NOCASE,s.id'''):
+            if best_prices.get(offer['item']) == offer['cost']:
+                names = buy_suppliers.setdefault(offer['item'], [])
+                if offer['name'] not in names:
+                    names.append(offer['name'])
     market = [(row["title"], model_key(row["title"]), row["price"]) for row in db.execute(
         "SELECT title,price FROM market_models")]
     prices = {title: price for title, _, price in market}
@@ -858,6 +870,7 @@ def results(db):
     results = []
     for row in rows:
         entry = dict(row)
+        entry['buy_suppliers'] = buy_suppliers.get(row['item'], [])
         entry['price_checked'] = price_checked
         entry['price_fresh'] = price_fresh
         title = row["manual_market_title"] or match_model(row["name"], market)
@@ -2484,7 +2497,7 @@ WATCH_ORDERS = {
 }
 
 WATCH_FILTER_KEYS = ('watch_q', 'order', 'brand', 'category', 'stock', 'market_filter',
-                     'signal_filter', 'name_filter', 'price_from', 'price_to')
+                     'signal_filter', 'name_filter', 'supplier', 'price_from', 'price_to')
 
 
 def watch_row_id(item):
@@ -2515,7 +2528,7 @@ def watch_return_url(raw, item):
 
 def watch_view(rows, query):
     keys = {"watch_q": "", "order": "signal", "brand": "", "category": "",
-            "stock": "", "market_filter": "", "signal_filter": "", "name_filter": "", "price_from": "", "price_to": ""}
+            "stock": "", "market_filter": "", "signal_filter": "", "name_filter": "", "supplier": "", "price_from": "", "price_to": ""}
     filters = {key: query.get(key, [value])[0].strip()[:120] for key, value in keys.items()}
     legacy = query.get("filter", [""])[0]
     if legacy in WATCH_STOCK and not filters["stock"]:
@@ -2536,6 +2549,8 @@ def watch_view(rows, query):
     price_from, price_to = (money(filters[key]) for key in ("price_from", "price_to"))
     visible = []
     for row in rows:
+        if filters['supplier'] and filters['supplier'] not in row.get('buy_suppliers', []):
+            continue
         if filters['name_filter'] == 'different' and not different_name(row['name'], row.get('catalog_name')):
             continue
         if filters["signal_filter"] and bool(decision(row)[1]) != (filters["signal_filter"] == "signal"):
@@ -2662,6 +2677,9 @@ def watch_controls(rows, filters):
                         key=str.casefold)
         if values:
             catalog.append(select(key, caption, [("", "Все")] + [(value, value) for value in values]))
+    suppliers = sorted({name for row in rows for name in row.get('buy_suppliers', [])}
+                       | ({filters['supplier']} if filters['supplier'] else set()), key=str.casefold)
+    supplier_filter = select('supplier', 'Поставщик (мин. цена)', [('', 'Все')] + [(name, name) for name in suppliers])
     extra = [
         f'<label>Закупка от<input name="price_from" type="number" step="0.01" min="0" value="{esc(filters["price_from"])}"></label>',
         f'<label>Закупка до<input name="price_to" type="number" step="0.01" min="0" value="{esc(filters["price_to"])}"></label>',
@@ -2674,7 +2692,7 @@ def watch_controls(rows, filters):
             f'<div class="watch-sticky"><div class="watch-search"><label>Поиск в списке<input name="watch_q" maxlength="120" '
             f'value="{esc(filters["watch_q"])}" placeholder="Название или ID"></label>'
             f'<details id="watch-mobile-filters" class="watch-mobile-filters" open><summary>Фильтры<span id="watch-filter-count"></span></summary>'
-            f'<div class="fields watch-bar">{"".join(catalog)}{select("stock", "Наличие", WATCH_STOCK.items())}'
+            f'<div class="fields watch-bar">{"".join(catalog)}{supplier_filter}{select("stock", "Наличие", WATCH_STOCK.items())}'
             f'{select("market_filter", "Цена конкурента", WATCH_MARKET.items())}'
             f'{select("signal_filter", "Сигнал", WATCH_SIGNALS.items())}</div>'
             f'<details class="watch-extra"{opened}><summary>Диапазон цен и сортировка</summary>'
@@ -2692,8 +2710,9 @@ def watch_metrics(row):
         buy = amount(row["unavailable_buy"]) + '<span class="sub">Остаток не подтверждён</span>'
     elif row["buy"] is None:
         buy = '<span class="sub">Нет закупочной цены</span>'
-    if row["buy_supplier"]:
-        buy += f'<span class="sub">{esc(row["buy_supplier"])}</span>'
+    suppliers = row.get('buy_suppliers') or ([row['buy_supplier']] if row['buy_supplier'] else [])
+    if suppliers:
+        buy += f'<span class="sub">{esc(", ".join(suppliers))}</span>'
     if not fresh and (row['buy'] is not None or row['unavailable_buy'] is not None):
         checked = row.get('price_checked')
         stamp = datetime.fromtimestamp(checked, stock_delivery.MINSK).strftime('%d.%m.%Y %H:%M') if checked else 'неизвестно'
@@ -2919,6 +2938,8 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         checked = state(db, "checked")
         market_checked = state(db, "market_checked")
         stock_checked = state(db, "stock_checked")
+        price_imported = (db.execute('SELECT imported FROM established_price_imports ORDER BY id DESC LIMIT 1').fetchone()
+                          if managing_settings else None)
         stock_import_source = state(db, 'stock_import_source') if managing_stock else ''
         stock_source_received = state(db, 'stock_source_received') if managing_stock else 0
         stock_zeroed_warning = state(db, 'stock_zeroed_warning')
@@ -3029,6 +3050,8 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     refreshed = datetime.fromtimestamp(checked, stock_delivery.MINSK).strftime("%d.%m.%Y %H:%M") if checked else "ожидается"
     stock_time = (datetime.fromtimestamp(stock_checked, stock_delivery.MINSK).strftime("%d.%m.%Y %H:%M")
                   if stock_checked else "ещё не загружены")
+    established_time = (datetime.fromtimestamp(price_imported['imported'], stock_delivery.MINSK).strftime('%d.%m.%Y %H:%M')
+                        if price_imported else 'ещё не загружены')
     market_time = "источник не настроен" if editor else "укажите ссылку в разделе «Источники данных»"
     if OPTIONS.get("competitor_url"):
         market_time = datetime.fromtimestamp(market_checked, stock_delivery.MINSK).strftime(
@@ -3236,12 +3259,17 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                  f'{controls}<div id="watch-results">{table}</div></section><div id="watch-modals">{"".join(comment_modals)}</div>'
                  '<button type="button" id="watch-top" class="watch-top" title="Наверх" aria-label="Вернуться наверх" hidden>↑</button>')
     location_settings = '<li><a href="?locations=1">Регионы, магазины и склады</a></li>'
-    settings_page = ('<section><h2>Загрузка и настройки</h2><ul>'
+    settings_page = ('<section><h2>Загрузка и настройки</h2>'
+                     f'<p>Последнее успешное обновление<br>ShopManager · {esc(refreshed)}<br>'
+                     f'Конкуренты · {esc(market_time)}<br>Остатки 1С · {esc(stock_time)}<br>'
+                     f'Установленные цены 1С · {esc(established_time)}</p><ul>'
                      '<li><a href="?stocks=1">Загрузить остатки 1С и проверить почту</a></li>'
                      '<li><a href="?set_prices=1&price_settings=1#price-mail">Правило и журнал установленных цен</a></li>'
                      '<li><a href="?manage_inventory=1">Товары и сопоставления</a></li>'
                      '<li><a href="?add=1">Добавить товар и импортировать избранное</a></li>'
-                     f'{location_settings}</ul></section>{administration}')
+                     f'{location_settings}'
+                     + ('' if editor else '<li><a href="?shops=1">Настроить магазины конкурентов</a></li>')
+                     + f'</ul></section>{administration}')
     if managing_settings and not editor:
         event_rows = ''.join(f'<li>{esc(row["day"])} · {"ограничено" if row["result"] == "blocked" else "ошибка входа"}: {row["count"]}</li>' for row in login_events)
         settings_page += ('<section><h2>Попытки внешнего входа</h2><p class="sub">Счётчики за 7 дней без паролей и имён пользователей.</p>'
@@ -3699,7 +3727,6 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     if choosing and selected:
         card_url = esc("?" + urllib.parse.urlencode({"item": item}) + "#product-details")
         navigation = f'<p><a href="{card_url}">← К карточке товара</a></p>'
-    shops_link = '<br><a href="?shops=1">Настроить магазины</a>' if on_dashboard and not editor else ""
     add_link = '<a class="quiet primary-link" href="?stocks=1">Остатки 1С</a>' if on_dashboard else ""
     content = dashboard
     if item:
@@ -3807,7 +3834,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     .watch-search>label{{min-width:0}}
     .watch-mobile-filters{{display:block;min-width:0;margin:0;padding:0;border:0}}
     .watch-mobile-filters>summary{{display:none}}
-    .watch-bar{{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px;align-items:end}}
+    .watch-bar{{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,130px),1fr));gap:12px;align-items:end}}
     .watch-submit{{margin-bottom:12px;align-items:center}}
     .watch-extra{{padding:4px 0 0;border:0;margin:0}}
     .watch-extra .fields{{margin-top:10px}} .watch-extra select{{display:block;width:100%;margin-top:5px}}
@@ -3857,8 +3884,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     .supplier-day{{margin-top:8px;padding:10px 14px}}
     .supplier-day[open] .table{{margin-top:8px}}
     .history-period{{margin-top:8px;padding:10px 14px}}
-    </style><main><header><div><h1><a href="?">Монитор закупок</a></h1><p>ShopManager · {refreshed}<br>
-    Конкуренты · {market_time}<br>Остатки 1С · {stock_time}{shops_link}</p></div>
+    </style><main><header><div><h1><a href="?">Монитор закупок</a></h1></div>
     <div class="header-actions"><a class="quiet primary-link" href="?stock_view=appliances">Запас техники</a>
     <a class="quiet primary-link" href="?stock_view=parts">Запас запчастей</a><a class="quiet primary-link" href="?set_prices=1">Установленные цены</a>{registry_link}{add_link}{sync_button}
     <a href="?settings=1" class="quiet settings-link" aria-label="Загрузка и настройки" title="Загрузка и настройки">⚙</a></div></header>

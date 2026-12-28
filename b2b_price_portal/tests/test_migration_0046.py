@@ -1,0 +1,53 @@
+"""Exercise the automatic-update and quarantine migration on a disposable prior database."""
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+class QuarantineMigrationTests(unittest.TestCase):
+    def test_upgrade_from_installed_alpha27(self):
+        self.check_upgrade('0042_mailbox_import_since_and_mailmessage_metadata')
+
+    def test_upgrade_from_alpha28(self):
+        self.check_upgrade('0045_source_use_source_code_for_product')
+
+    def check_upgrade(self, migration_name):
+        root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as directory:
+            env = dict(os.environ, DJANGO_SETTINGS_MODULE='portal.settings',
+                       B2B_DB_PATH=str(Path(directory) / 'upgrade.sqlite3'))
+            env.pop('B2B_PRODUCTION', None)
+            code = """
+import django
+django.setup()
+from django.db import connection
+from django.db.migrations.executor import MigrationExecutor
+executor = MigrationExecutor(connection)
+target = [('inventory', '%s')]
+executor.migrate(target)
+old = executor.loader.project_state(target).apps
+Source = old.get_model('inventory', 'Source')
+Product = old.get_model('inventory', 'Product')
+Offer = old.get_model('inventory', 'Offer')
+SourceMatch = old.get_model('inventory', 'SourceMatch')
+PriceProfile = old.get_model('inventory', 'PriceProfile')
+source = Source.objects.create(name='Existing', supplier='Existing')
+product = Product.objects.create(code='P1', name='Existing')
+SourceMatch.objects.create(source=source, source_code='S1', product=product)
+Offer.objects.create(source=source, source_code='S1', product=product, price=100, quantity=3)
+profile = PriceProfile.objects.create(name='Existing profile', auto_publish=False)
+executor = MigrationExecutor(connection)
+executor.migrate(executor.loader.graph.leaf_nodes())
+from inventory.models import Offer, SourceMatch, PriceProfile, PublicationJob, PriceQuarantine
+assert Offer.objects.get(source_code='S1').price == 100
+assert SourceMatch.objects.get(source_code='S1').product.code == 'P1'
+assert PriceProfile.objects.get(pk=profile.pk).auto_publish is True
+assert PublicationJob.objects.filter(profile_id=profile.pk, status='pending').count() == 1
+assert PriceQuarantine.objects.count() == 0
+""" % migration_name
+            result = subprocess.run([sys.executable, '-c', code], cwd=root, env=env,
+                                    capture_output=True, text=True, timeout=90)
+            self.assertEqual(result.returncode, 0, result.stderr)

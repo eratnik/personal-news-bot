@@ -10,6 +10,11 @@ from .models import (AuditEvent, CustomerOrder, CustomerOrderLine, ExchangeRate,
 
 
 def offer_is_fresh(offer, now):
+    if not offer.available or not offer.source.active:
+        return False
+    quarantine = getattr(offer, 'quarantine', None)
+    if quarantine and quarantine.pending:
+        return False
     checked = offer.source.last_successful_url_check
     freshness = max(offer.updated_at, checked) if checked else offer.updated_at
     return offer.available and offer.source.active and freshness >= now - timedelta(hours=offer.source.max_age_hours)
@@ -19,7 +24,7 @@ def offer_is_fresh(offer, now):
 def prepare_profile(profile_id):
     profile = PriceProfile.objects.select_for_update().get(pk=profile_id)
     now = timezone.now()
-    offers = Offer.objects.select_related('source', 'product', 'product__category').all()
+    offers = Offer.objects.select_related('source', 'product', 'product__category', 'quarantine').all()
     allowed_source_ids = set(profile.allowed_sources.values_list('id', flat=True))
     source_priorities = dict(profile.source_priorities.values_list('source_id', 'priority'))
     allowed_category_ids = set(profile.allowed_categories.values_list('id', flat=True))
@@ -200,7 +205,7 @@ def publish_draft(publication_id, actor=None):
     if not publication.lines.exists():
         raise ValueError('Нет допустимых предложений для публикации; проверьте диагностику черновика')
     now = timezone.now()
-    for line in publication.lines.select_related('offer__source').prefetch_related('dependencies__offer__source').iterator(chunk_size=500):
+    for line in publication.lines.select_related('offer__source', 'offer__quarantine').prefetch_related('dependencies__offer__source', 'dependencies__offer__quarantine').iterator(chunk_size=500):
         if not offer_is_fresh(line.offer, now) or line.offer.updated_at != line.offer_updated_at:
             raise ValueError('Исходные предложения изменились; подготовьте новый черновик')
         if any(not offer_is_fresh(dep.offer, now) or dep.offer.updated_at != dep.offer_updated_at
@@ -236,7 +241,7 @@ def _place_order(organisation, publication_id, idempotency_key, address, contact
         raise ValueError('Прайс изменился: требуется повторное подтверждение')
     if latest.published_at < now - timedelta(hours=profile.maximum_age_hours):
         raise ValueError('Прайс устарел')
-    lines = list(latest.lines.select_related('offer', 'offer__source').prefetch_related('dependencies__offer__source').filter(pk__in=quantities))
+    lines = list(latest.lines.select_related('offer', 'offer__source', 'offer__quarantine').prefetch_related('dependencies__offer__source', 'dependencies__offer__quarantine').filter(pk__in=quantities))
     if len(lines) != len(quantities):
         raise ValueError('Товар отсутствует в публикации')
     total = Decimal('0')

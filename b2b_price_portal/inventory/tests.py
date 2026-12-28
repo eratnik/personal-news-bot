@@ -258,16 +258,17 @@ class ImportSnapshotTests(TestCase):
         self.assertEqual(AuditEvent.objects.get(event='import.applied').details['excluded_rows'], [3])
 
     @patch('inventory.import_service.parse_xls')
-    def test_large_price_change_preserves_old_snapshot(self, parser):
+    def test_large_price_change_quarantines_only_offer(self, parser):
+        from .models import PriceQuarantine
         SourceMatch.objects.create(source=self.source, source_code='002', product=self.old)
         row = dict(self.row, sku='002', purchase_price=Decimal('151'))
         parser.return_value = ([row], [], 0)
         run, _ = stage_xls(self.source, b'large-price-change')
-        with self.assertRaisesRegex(ValueError, 'порога'):
-            apply_snapshot(run.pk)
-        old = Offer.objects.get(source_code='002')
-        self.assertTrue(old.available)
-        self.assertEqual(old.price, Decimal('100'))
+        apply_snapshot(run.pk)
+        offer = Offer.objects.get(source_code='002')
+        self.assertFalse(offer.available)
+        self.assertEqual(offer.price, Decimal('151'))
+        self.assertEqual(PriceQuarantine.objects.get(offer=offer).reference_price, Decimal('100'))
 
     @patch('inventory.import_service.parse_xls')
     def test_staff_can_confirm_threshold_override_without_changing_source_settings(self, parser):
@@ -285,7 +286,10 @@ class ImportSnapshotTests(TestCase):
         self.assertEqual(Offer.objects.get(source_code='002').price, Decimal('100'))
         data['confirm_threshold_override'] = '1'
         self.assertEqual(self.client.post(url, data).status_code, 302)
-        self.assertEqual(Offer.objects.get(source_code='002').price, Decimal('151'))
+        changed_offer = Offer.objects.get(source_code='002')
+        self.assertEqual(changed_offer.price, Decimal('151'))
+        self.assertFalse(changed_offer.available)
+        self.assertTrue(changed_offer.quarantine.pending)
         self.source.refresh_from_db()
         self.assertEqual(self.source.price_change_limit, Decimal('.5'))
         self.assertTrue(AuditEvent.objects.get(event='import.applied').details['threshold_override'])

@@ -9,7 +9,7 @@ import uuid
 from django.db import transaction
 from django.utils import timezone
 from price_import import parse_xls, validate_own_headers
-from .models import AuditEvent, Category, ImportRun, Offer, Product, Source, SourceCategoryMap, SourceMatch
+from .models import AuditEvent, Category, ImportRun, Offer, PriceQuarantine, PriceProfile, PublicationJob, Product, Source, SourceCategoryMap, SourceMatch
 from .normalize import parse_configured, validate_headers
 from .fetch import download_https
 
@@ -61,6 +61,8 @@ def assign_categories_from_applied(run_id, actor=None):
         changed.append(product)
     if changed:
         Product.objects.bulk_update(changed, ['category'], batch_size=500)
+    if changed:
+        queue_all_profiles()
     AuditEvent.objects.create(actor=actor, event='source.categories_assigned',
                               details={'source_id': run.source_id, 'run_id': run.pk, 'count': len(changed)})
     return len(changed)
@@ -93,6 +95,8 @@ def stage_xls(source, content):
     except Exception:
         valid_headers = False
         rows, errors = [], [{'error': 'Не удалось прочитать файл как XLS'}]
+    if not rows and not errors:
+        errors.append({'error': 'Файл не содержит товаров'})
     counts = Counter(row['sku'] for row in rows)
     for row in rows:
         if counts[row['sku']] > 1:
@@ -158,6 +162,8 @@ def stage_configured(source, template, content):
     except Exception as exc:
         valid_headers = False
         rows, errors = [], [{'error': str(exc) if isinstance(exc, ValueError) else 'Не удалось прочитать файл по выбранному шаблону'}]
+    if not rows and not errors:
+        errors.append({'error': 'Файл не содержит товаров'})
     return ImportRun.objects.get_or_create(source=source, content_hash=digest, template_fingerprint=fingerprint,
              defaults={'template': template, 'template_version': template.version, 'original': content,
                        'template_config': config, 'is_delta': template.mode == 'delta', 'rows': rows, 'errors': errors,
@@ -174,7 +180,12 @@ def check_url(source):
         # A returned older snapshot cannot confirm the current catalog's freshness.
         if ImportRun.objects.filter(source=source, status='applied', applied_at__gt=run.applied_at).exists():
             raise StaleSnapshotError('Источник вернул ранее применённый прайс вместо более нового; требуется проверка')
-        Source.objects.filter(pk=source.pk).update(last_successful_url_check=timezone.now())
+        with transaction.atomic():
+            Source.objects.select_for_update().get(pk=source.pk)
+            if ImportRun.objects.filter(source=source, status='applied', applied_at__gt=run.applied_at).exists():
+                raise StaleSnapshotError('Источник вернул ранее применённый прайс вместо более нового; требуется проверка')
+            Source.objects.filter(pk=source.pk).update(last_successful_url_check=timezone.now())
+            queue_profile_updates(source.pk, only_if_stale=True)
     return run, created
 
 
@@ -182,6 +193,45 @@ def reviewed_rows(run):
     excluded = set(run.row_exclusions.values_list('row_number', flat=True))
     unresolved = [error for error in run.errors if error.get('row') not in excluded]
     return [row for row in run.rows if row.get('source_row') not in excluded], unresolved, excluded
+
+
+def _queue_profile(profile, *, only_if_stale=False):
+    now = timezone.now()
+    if only_if_stale:
+        from datetime import timedelta
+        last = profile.publications.filter(status='published').order_by('-published_at', '-pk').first()
+        if last and last.published_at and last.published_at > now - timedelta(hours=profile.maximum_age_hours):
+            return
+    pending = PublicationJob.objects.filter(profile=profile, status='pending').order_by('scheduled_for', 'pk').first()
+    if pending and pending.scheduled_for > now:
+        pending.scheduled_for = now
+        pending.save(update_fields=['scheduled_for', 'updated_at'])
+    elif not pending:
+        PublicationJob.objects.create(profile=profile, scheduled_for=now)
+
+
+@transaction.atomic
+def queue_single_profile(profile_id):
+    profile = PriceProfile.objects.select_for_update().filter(pk=profile_id, auto_publish=True).first()
+    if profile:
+        _queue_profile(profile)
+
+
+@transaction.atomic
+def queue_all_profiles():
+    for profile in PriceProfile.objects.select_for_update().filter(auto_publish=True):
+        _queue_profile(profile)
+
+
+@transaction.atomic
+def queue_profile_updates(source_id, *, only_if_stale=False):
+    """Coalesce pending refreshes without losing an update concurrent with a running job."""
+    for profile in PriceProfile.objects.select_for_update().filter(auto_publish=True):
+        allowed = profile.allowed_sources.all()
+        if (allowed.exists() and not allowed.filter(pk=source_id).exists() and
+                not profile.rules.filter(sale_source_id=source_id).exists()):
+            continue
+        _queue_profile(profile, only_if_stale=only_if_stale)
 
 
 @transaction.atomic
@@ -233,9 +283,9 @@ def approve_gtin_mismatch(run_id, row_number, product_id, actor, reason):
 @transaction.atomic
 def apply_snapshot(run_id, actor=None, *, override_thresholds=False, allow_excluded=False):
     # Lock source first to serialize snapshot replacements on supporting databases.
-    run = ImportRun.objects.select_related('source').get(pk=run_id)
+    run = ImportRun.objects.select_related('source').defer('original').get(pk=run_id)
     Source.objects.select_for_update().get(pk=run.source_id)
-    run = ImportRun.objects.select_for_update().get(pk=run_id)
+    run = ImportRun.objects.select_for_update().defer('original').get(pk=run_id)
     rows, unresolved, excluded = reviewed_rows(run) if allow_excluded else (run.rows, run.errors, set())
     if (run.status not in ('review', 'error') or unresolved or not rows or
             (run.status == 'error' and (not run.errors or not excluded))):
@@ -323,18 +373,37 @@ def apply_snapshot(run_id, actor=None, *, override_thresholds=False, allow_exclu
     if len(codes) != len(set(codes)):
         raise ValueError('Обнаружены повторяющиеся коды')
     existing = {(o.source_code, o.variant): o for o in Offer.objects.filter(source_id=run.source_id, available=True)}
-    change_count = len(deletes) if run.is_delta else abs(len(rows) - len(existing))
-    if not override_thresholds and existing and Decimal(change_count) / Decimal(len(existing)) > run.source.row_change_limit:
+    previous_count = len(existing) + PriceQuarantine.objects.filter(offer__source_id=run.source_id, pending=True, present=True).count()
+    change_count = len(deletes) if run.is_delta else abs(len(rows) - previous_count)
+    if not override_thresholds and previous_count and Decimal(change_count) / Decimal(previous_count) > run.source.row_change_limit:
         raise ValueError('Число строк изменилось сверх порога; требуется разбор')
+    # Compare returning items with their last recorded price too, even after an absence.
+    prior_offers = dict(existing)
+    missing_codes = list({row['sku'] for row in updates if (row['sku'], row.get('variant', '')) not in existing})
+    for start in range(0, len(missing_codes), 500):
+        prior_offers.update({(offer.source_code, offer.variant): offer for offer in
+            Offer.objects.filter(source_id=run.source_id, available=False, source_code__in=missing_codes[start:start + 500])})
+    # Pending quarantines retain the last confirmed reference even across repeated imports.
+    unresolved_prices = {(q.offer.source_code, q.offer.variant): q for q in
+                         PriceQuarantine.objects.select_related('offer').filter(offer__source_id=run.source_id, pending=True)}
+    quarantine_refs = {}
     for row in updates:
-        old = existing.get((row['sku'], row.get('variant', '')))
+        key = (row['sku'], row.get('variant', ''))
+        previous_quarantine = unresolved_prices.get(key)
+        old = prior_offers.get(key) or (previous_quarantine.offer if previous_quarantine else None)
         if old is not None:
-            if old.currency != row.get('currency', 'BYN') or old.vat_included != row.get('vat_included', False):
-                raise ValueError('Предыдущая цена несовместима с шаблоном')
+            incoming_vat = row.get('vat_rate')
+            incoming_vat = None if incoming_vat is None else Decimal(str(incoming_vat))
+            if (old.currency != row.get('currency', 'BYN') or old.vat_included != row.get('vat_included', False)
+                    or old.vat_rate != incoming_vat
+                    or old.units_per_price != Decimal(str(row.get('units_per_price', '1')))):
+                raise ValueError('Предыдущая цена несовместима с валютой, НДС или единицами шаблона')
+            reference = previous_quarantine.reference_price if previous_quarantine else old.price
             new_price = Decimal(row['purchase_price'])
-            if not override_thresholds and ((old.price == 0 and new_price != 0) or
-                    (old.price and abs(new_price - old.price) / old.price > run.source.price_change_limit)):
-                raise ValueError('Цена изменилась сверх порога; требуется разбор')
+            changed = ((reference == 0 and new_price != 0) or
+                       (reference and abs(new_price - reference) / reference > run.source.price_change_limit))
+            if previous_quarantine or changed:
+                quarantine_refs[key] = reference
     category_map = dict(SourceCategoryMap.objects.filter(source_id=run.source_id).values_list('normalized', 'category_id'))
     products = Product.objects.in_bulk(set(mappings.values()))
     category_changes = {}
@@ -350,6 +419,10 @@ def apply_snapshot(run_id, actor=None, *, override_thresholds=False, allow_exclu
     if category_changes:
         Product.objects.bulk_update([products[pk] for pk in category_changes], ['category'], batch_size=500)
     # A full replacement deactivates disappeared rows only within the transaction.
+    if not run.is_delta:
+        PriceQuarantine.objects.filter(offer__source_id=run.source_id, pending=True).update(present=False)
+    elif deletes:
+        PriceQuarantine.objects.filter(offer__source_id=run.source_id, offer__source_code__in=deletes, pending=True).update(present=False)
     if run.is_delta:
         for start in range(0, len(deletes), 500):
             Offer.objects.filter(source_id=run.source_id, source_code__in=deletes[start:start + 500]).update(available=False)
@@ -363,16 +436,29 @@ def apply_snapshot(run_id, actor=None, *, override_thresholds=False, allow_exclu
                     on_order=row.get('on_order', False),
                     vat_rate=row.get('vat_rate'), pack_size=Decimal(row.get('pack_size', '1')),
                     units_per_price=Decimal(row.get('units_per_price', '1')), rrp=row.get('rrp'),
-                    expected_date=row.get('expected_date'), available=True) for row in updates]
+                    expected_date=row.get('expected_date'), available=(row['sku'], row.get('variant', '')) not in quarantine_refs) for row in updates]
     Offer.objects.bulk_create(pending, batch_size=500, update_conflicts=True,
                               unique_fields=['source', 'source_code', 'variant'],
                               update_fields=['product', 'price', 'quantity', 'currency', 'vat_included',
                                              'vat_rate', 'stock_status', 'on_order', 'pack_size', 'units_per_price', 'rrp',
                                              'expected_date', 'available', 'updated_at'])
+    if quarantine_refs:
+        offers = {}
+        source_codes = list({key[0] for key in quarantine_refs})
+        for start in range(0, len(source_codes), 500):
+            offers.update({(offer.source_code, offer.variant): offer for offer in
+                Offer.objects.filter(source_id=run.source_id, source_code__in=source_codes[start:start + 500])})
+        PriceQuarantine.objects.bulk_create([
+            PriceQuarantine(offer=offers[key], run=run, reference_price=reference, pending=True, present=True)
+            for key, reference in quarantine_refs.items()
+        ], batch_size=500, update_conflicts=True, unique_fields=['offer'],
+           update_fields=['run', 'reference_price', 'pending', 'present', 'updated_at'])
     run.status = 'applied'
     run.applied_at = timezone.now()
     run.save(update_fields=['status', 'applied_at'])
     Source.objects.filter(pk=run.source_id).update(last_successful_url_check=None)
+    queue_profile_updates(run.source_id)
     AuditEvent.objects.create(actor=actor, event='import.applied', reference=str(run.pk),
                               details={'source_id': run.source_id, 'rows': len(rows), 'delta': run.is_delta,
-                                       'threshold_override': override_thresholds, 'excluded_rows': sorted(excluded)})
+                                       'threshold_override': override_thresholds, 'excluded_rows': sorted(excluded),
+                                       'quarantined': len(quarantine_refs)})

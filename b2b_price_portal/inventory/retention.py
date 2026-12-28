@@ -19,7 +19,7 @@ def prune_history(now=None):
                 continue
             old = ImportRun.objects.filter(source=source, status='applied',
                          applied_at__lt=baseline.applied_at, created_at__lt=now - timedelta(days=source.retention_days),
-                         mailmessage__isnull=True)
+                         mailmessage__isnull=True, quarantined_prices__isnull=True)
             count, _ = old.delete()
             removed_runs += count
     for profile in PriceProfile.objects.filter(retention_days__isnull=False):

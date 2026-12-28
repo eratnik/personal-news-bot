@@ -104,7 +104,8 @@ class Source(models.Model):
                                      related_name='+')
     scheduled_time = models.TimeField('Ежедневная проверка', null=True, blank=True)
     row_change_limit = models.DecimalField('Допустимое изменение числа строк, доля', max_digits=6, decimal_places=4, default='0.30')
-    price_change_limit = models.DecimalField('Допустимое изменение цены, доля', max_digits=6, decimal_places=4, default='0.50')
+    price_change_limit = models.DecimalField('Порог карантина цен, доля', max_digits=6, decimal_places=4, default='0.50',
+        help_text='Например, 0,50 означает отклонение на 50%. Цена выше порога отправляется на проверку.')
     price_purpose = models.CharField('Назначение цены', max_length=12, default='cost',
                                      choices=[('cost', 'Себестоимость'), ('sale', 'Готовая отпускная цена')])
     trusted_auto_create = models.BooleanField('Создавать новые карточки из доверенного источника', default=False)
@@ -252,6 +253,25 @@ class ImportRun(models.Model):
                                                name='source_hash_config_unique')]
 
 
+class PriceQuarantine(models.Model):
+    """One unresolved price per supplier offer; its reference stays stable across imports."""
+    offer = models.OneToOneField(Offer, on_delete=models.PROTECT, related_name='quarantine')
+    run = models.ForeignKey(ImportRun, on_delete=models.PROTECT, related_name='quarantined_prices')
+    reference_price = models.DecimalField('Последняя подтверждённая цена', max_digits=18, decimal_places=4)
+    present = models.BooleanField('Есть в последнем прайсе', default=True)
+    pending = models.BooleanField('Требует проверки', default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = 'Цена на проверке'
+        verbose_name_plural = 'Карантин цен'
+        ordering = ['-updated_at', '-pk']
+
+    def __str__(self):
+        return f'{self.offer.source}: {self.offer.source_code}'
+
+
 class ImportRowExclusion(models.Model):
     run = models.ForeignKey(ImportRun, on_delete=models.CASCADE, related_name='row_exclusions')
     row_number = models.PositiveIntegerField('Строка исходного файла')
@@ -275,7 +295,8 @@ class PriceProfile(models.Model):
     sale_vat = models.DecimalField('НДС продажи, доля', max_digits=6, decimal_places=4, default=0)
     rounding_step = models.DecimalField('Шаг округления', max_digits=9, decimal_places=4, default='0.01')
     minimum_price = models.DecimalField('Минимальная цена без НДС', max_digits=18, decimal_places=4, default=0)
-    auto_publish = models.BooleanField('Автопубликация', default=False)
+    auto_publish = models.BooleanField('Автоматическое обновление прайса', default=True,
+        help_text='Пересчитывать и публиковать прайс после применения данных поставщика.')
     scheduled_time = models.TimeField('Ежедневное формирование', null=True, blank=True)
     allowed_sources = models.ManyToManyField(Source, blank=True, related_name='price_profiles')
     allowed_categories = models.ManyToManyField(Category, blank=True, related_name='price_profiles')
@@ -479,6 +500,7 @@ class MailMessage(models.Model):
     sender = models.CharField('Отправитель', max_length=320, blank=True)
     subject = models.CharField('Тема', max_length=500, blank=True)
     attachment_names = models.TextField('Вложения', blank=True)
+    acknowledged = models.BooleanField('Проверено сотрудником', default=False)
 
     class Meta:
         verbose_name = 'Журнал почты'

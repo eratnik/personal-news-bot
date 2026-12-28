@@ -10,6 +10,7 @@ from datetime import timedelta
 from email.message import EmailMessage
 from urllib.parse import urlsplit
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from export import PublishedRow, customer_xlsx
 from .models import AuditEvent, Delivery, DownloadToken
@@ -51,20 +52,34 @@ def resolve_token(value):
     return item.organisation
 
 
+def safe_publication_lines(publication):
+    """Hide a price affected by a later quarantine, including old releases after resolution."""
+    return publication.lines.exclude(
+        Q(offer__quarantine__pending=True) | Q(offer__quarantine__updated_at__gte=publication.created_at) |
+        Q(dependencies__offer__quarantine__pending=True) |
+        Q(dependencies__offer__quarantine__updated_at__gte=publication.created_at)
+    ).distinct()
+
+
 def publication_xlsx(publication):
+    safe_lines = safe_publication_lines(publication)
+    if not safe_lines.exists():
+        raise ValueError('Нет доступных позиций: проверьте карантин цен и сформируйте новый прайс')
     rows = (PublishedRow(x.sku, x.category, x.name, x.price, x.quantity, x.expected_date, x.requires_confirmation, x.on_order)
-            for x in publication.lines.all().iterator())
+            for x in safe_lines.iterator(chunk_size=1000))
     return customer_xlsx(rows, sale_vat=publication.sale_vat)
 
 
 def customer_content_hash(publication):
     """Hash the visible workbook values, independently of XLSX archive metadata."""
-    if publication.customer_content_hash:
+    safe_lines = safe_publication_lines(publication)
+    has_exclusions = safe_lines.count() != publication.lines.count()
+    if publication.customer_content_hash and not has_exclusions:
         return publication.customer_content_hash
     digest = hashlib.sha256()
     digest.update(json.dumps(['b2b-xlsx-v1', str(publication.sale_vat)], ensure_ascii=False).encode('utf-8'))
     fields = ('sku', 'category', 'name', 'price', 'quantity', 'expected_date', 'requires_confirmation', 'on_order')
-    for sku, category, name, price, quantity, expected, confirmation, on_order in publication.lines.order_by('sku', 'product_id').values_list(*fields).iterator(chunk_size=1000):
+    for sku, category, name, price, quantity, expected, confirmation, on_order in safe_lines.order_by('sku', 'product_id').values_list(*fields).iterator(chunk_size=1000):
         row = [sku, category, name, str(price), str(quantity) if quantity is not None else None,
                expected.isoformat() if expected else None, bool(confirmation) if quantity is None else False]
         if on_order:
@@ -72,8 +87,9 @@ def customer_content_hash(publication):
         digest.update(b'\n')
         digest.update(json.dumps(row, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
     value = digest.hexdigest()
-    type(publication).objects.filter(pk=publication.pk, customer_content_hash='').update(customer_content_hash=value)
-    publication.customer_content_hash = value
+    if not has_exclusions:
+        type(publication).objects.filter(pk=publication.pk, customer_content_hash='').update(customer_content_hash=value)
+        publication.customer_content_hash = value
     return value
 
 
@@ -106,6 +122,9 @@ def deliver(delivery_id):
             delivery.publication.profile_id != org.profile_id or
             delivery.publication.published_at < now - timedelta(hours=org.profile.maximum_age_hours)):
         Delivery.objects.filter(pk=delivery_id).update(status='failed', error='Получатель или выпуск недоступен')
+        return
+    if not safe_publication_lines(delivery.publication).exists():
+        Delivery.objects.filter(pk=delivery_id).update(status='failed', error='Нет доступных позиций: проверьте карантин цен')
         return
     try:
         host, port = os.environ['B2B_SMTP_HOST'], int(os.environ.get('B2B_SMTP_PORT', '587'))

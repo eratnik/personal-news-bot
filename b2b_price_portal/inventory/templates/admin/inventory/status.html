@@ -7,6 +7,9 @@
 <table><thead><tr><th>Задания</th><th>Ожидают</th><th>Выполняются</th><th>Ошибки</th><th>Нужна проверка</th></tr></thead><tbody>
 {% for label, pending, running, failed, review in jobs %}<tr><td>{{ label }}</td><td>{{ pending }}</td><td>{{ running }}</td><td>{{ failed }}</td><td>{{ review }}</td></tr>{% empty %}<tr><td colspan="5">Нет доступных заданий</td></tr>{% endfor %}
 </tbody></table>
+<h2>Последние проблемы заданий</h2>
+<table><thead><tr><th>Задание</th><th>Источник или профиль</th><th>Описание</th><th>Время</th></tr></thead><tbody>
+{% for label, name, error, updated, link in job_errors %}<tr><td><a href="{{ link }}">{{ label }}</a></td><td>{{ name }}</td><td>{{ error|default:'Требуется проверка' }}</td><td>{{ updated }}</td></tr>{% empty %}<tr><td colspan="4">Нет доступных ошибок</td></tr>{% endfor %}</tbody></table>
 <h2>Последние выпуски</h2>
 <table><thead><tr><th>Профиль</th><th>Выпуск</th><th>Дата</th></tr></thead><tbody>
 {% for profile, publication in publications %}<tr><td>{{ profile.name }}</td><td>{{ publication.pk|default_if_none:'—' }}</td><td>{{ publication.published_at|default_if_none:'—' }}</td></tr>{% empty %}<tr><td colspan="3">Нет доступных профилей</td></tr>{% endfor %}

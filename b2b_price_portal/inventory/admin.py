@@ -1,3 +1,4 @@
+from decimal import Decimal
 from django import forms
 from django.contrib import admin, messages
 from django.contrib.auth import get_user_model
@@ -14,7 +15,8 @@ from django.shortcuts import get_object_or_404, redirect
 from django.template.response import TemplateResponse
 from django.urls import path, reverse
 from django.utils.html import format_html, format_html_join
-from .import_service import MAX_BYTES, apply_snapshot, check_url, reviewed_rows, stage_configured, stage_xls, template_configuration
+from .import_service import (MAX_BYTES, apply_snapshot, check_url, reviewed_rows, stage_configured, stage_xls,
+                             template_configuration, queue_all_profiles, queue_single_profile, queue_profile_updates)
 from .models import AuditEvent, Category, CompatibleModel, CustomerOrder, CustomerOrderLine, Delivery, DownloadToken, ExchangeRate, ImportRowExclusion, ImportRun, Mailbox, MailFilter, MailJob, MailMessage, MailRecipient, MaintenanceJob, OEMCode, Offer, Organisation, PriceOverride, PriceProfile, ProfileSourcePriority, PriceRule, Product, ProductAnalog, Publication, PublicationDiagnostic, PublicationJob, PublicationLine, RegistrationRequest, Source, SourceCategoryMap, SourceJob, SourceMatch, SourceTemplate
 from .delivery import issue_token, publication_xlsx, queue_delivery
 from .sales import prepare_profile, publish_draft
@@ -128,13 +130,22 @@ class ProductAdmin(admin.ModelAdmin):
     actions = ['assign_category', 'assign_manufacturer']
     inlines = [OEMInline, CompatibilityInline, AnalogInline, OfferInline]
 
+    def save_model(self, request, obj, form, change):
+        super().save_model(request, obj, form, change)
+        if change and obj.offers.exists():
+            queue_all_profiles()
+
     @admin.action(permissions=['change'], description='Назначить выбранным товарам категорию')
     def assign_category(self, request, queryset):
         form = CategoryForm(request.POST if 'apply' in request.POST else None)
         if 'apply' in request.POST and form.is_valid():
-            count = queryset.update(category=form.cleaned_data['category'])
-            AuditEvent.objects.create(actor=request.user, event='catalog.category_assigned',
-                                      details={'category_id': form.cleaned_data['category'].pk, 'count': count})
+            from django.db import transaction
+            with transaction.atomic():
+                count = queryset.update(category=form.cleaned_data['category'])
+                AuditEvent.objects.create(actor=request.user, event='catalog.category_assigned',
+                                          details={'category_id': form.cleaned_data['category'].pk, 'count': count})
+                if count:
+                    queue_all_profiles()
             self.message_user(request, f'Категория назначена: {count}', messages.SUCCESS)
             return None
         return TemplateResponse(request, 'admin/inventory/assign_category.html', {
@@ -172,6 +183,8 @@ class ProductAdmin(admin.ModelAdmin):
                     Product.objects.bulk_update(targets, ['manufacturer', 'manufacturer_norm'], batch_size=500)
                     AuditEvent.objects.create(actor=request.user, event='catalog.manufacturer_assigned',
                         details={'manufacturer': manufacturer, 'count': len(targets), 'only_missing': form.cleaned_data['only_missing']})
+                    if targets:
+                        queue_all_profiles()
                 self.message_user(request, f'Производитель назначен: {len(targets)}', messages.SUCCESS)
                 return None
             except ValueError as exc:
@@ -188,6 +201,11 @@ class ProductAdmin(admin.ModelAdmin):
 
 @admin.register(Offer)
 class OfferAdmin(admin.ModelAdmin):
+    def has_change_permission(self, request, obj=None):
+        if obj is not None and getattr(obj, 'quarantine', None) and obj.quarantine.pending:
+            return False
+        return super().has_change_permission(request, obj)
+
     list_display = ('product', 'source', 'price', 'currency', 'quantity', 'updated_at')
     search_fields = ('source_code', 'product__code', 'product__name')
     list_filter = ('source',)
@@ -209,8 +227,35 @@ class MappingUploadForm(forms.Form):
     encoding = forms.ChoiceField(choices=[('utf-8-sig', 'UTF-8'), ('cp1251', 'Windows-1251')])
 
 
+class SourceAdminForm(forms.ModelForm):
+    price_change_percent = forms.DecimalField(label='Порог карантина цен, %', min_value=0, max_value=9999,
+        decimal_places=2, help_text='Например, 50: при изменении более чем на 50% предложение отправится на проверку.')
+
+    class Meta:
+        model = Source
+        exclude = ('price_change_limit',)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields['price_change_percent'].initial = ((self.instance.price_change_limit or Decimal('0')) * 100).quantize(Decimal('0.01'))
+
+    def save(self, commit=True):
+        instance = super().save(commit=False)
+        instance.price_change_limit = self.cleaned_data['price_change_percent'] / 100
+        if commit:
+            instance.save()
+            self.save_m2m()
+        return instance
+
+
 @admin.register(Source)
 class SourceAdmin(admin.ModelAdmin):
+    form = SourceAdminForm
+
+    def save_model(self, request, obj, form, change):
+        super().save_model(request, obj, form, change)
+        if change:
+            queue_profile_updates(obj.pk)
     list_display = ('name', 'supplier', 'active', 'freshness', 'last_confirmation', 'upload_link', 'mapping_link')
     readonly_fields = ('last_successful_url_check',)
     actions = ['fetch_url']
@@ -637,7 +682,7 @@ class ImportRunAdmin(admin.ModelAdmin):
         else:
             self.message_user(request, 'Снимок применён.', messages.SUCCESS)
 
-    @admin.action(description='Подтвердить изменение сверх порогов и применить')
+    @admin.action(description='Подтвердить изменение числа строк и применить')
     def apply_after_threshold_review(self, request, queryset):
         if not request.user.has_perm('inventory.change_offer') or not request.user.has_perm('inventory.change_source'):
             raise PermissionDenied
@@ -655,7 +700,7 @@ class ImportRunAdmin(admin.ModelAdmin):
         except ValueError as exc:
             self.message_user(request, str(exc), messages.ERROR)
         else:
-            self.message_user(request, 'Снимок применён после подтверждения порогов.', messages.SUCCESS)
+            self.message_user(request, 'Снимок применён. Цены сверх порога направлены в карантин.', messages.SUCCESS)
 
 
 @admin.register(SourceMatch)
@@ -673,14 +718,32 @@ class SourceMatchAdmin(admin.ModelAdmin):
 
 admin.site.register(SourceCategoryMap)
 admin.site.register(SourceTemplate)
-admin.site.register(Mailbox)
-admin.site.register(MailFilter)
+@admin.register(Mailbox)
+class MailboxAdmin(admin.ModelAdmin):
+    list_display = ('name', 'username', 'host', 'active', 'scheduled_time')
+    fieldsets = (
+        ('Подключение для получения прайсов', {'fields': ('name', 'host', 'port', 'username', 'password_env', 'folder'),
+         'description': 'Пароль хранится в настройках приложения Home Assistant; здесь указывается только имя секрета.'}),
+        ('Автоматическая проверка', {'fields': ('active', 'scheduled_time'),
+         'description': 'При пустом времени автоматическая проверка не запускается. Время указывается по Минску.'}),
+    )
+
+
+@admin.register(MailFilter)
+class MailFilterAdmin(admin.ModelAdmin):
+    list_display = ('mailbox', 'source', 'sender', 'subject_contains', 'active')
+    fieldsets = (
+        ('Куда загружать', {'fields': ('mailbox', 'source', 'template', 'active')}),
+        ('Как распознать письмо', {'fields': ('sender', 'subject_contains', 'filename_contains'),
+         'description': 'Тема и имя вложения проверяются по частичному совпадению без учёта регистра.'}),
+    )
 
 
 @admin.register(MailMessage)
 class MailMessageAdmin(admin.ModelAdmin):
     list_display = ('mailbox', 'uid', 'created_at', 'status', 'detail', 'import_run')
-    readonly_fields = ('mailbox', 'uidvalidity', 'uid', 'created_at', 'status', 'detail', 'import_run')
+    readonly_fields = ('mailbox', 'uidvalidity', 'uid', 'created_at', 'status', 'detail', 'import_run',
+                       'received_at', 'sender', 'subject', 'attachment_names', 'acknowledged')
     actions = ['retry_unmatched_messages']
     def has_add_permission(self, request): return False
     def has_delete_permission(self, request, obj=None): return False
@@ -704,15 +767,68 @@ class MailMessageAdmin(admin.ModelAdmin):
             for mailbox_id in mailbox_ids:
                 MailJob.objects.get_or_create(mailbox_id=mailbox_id, scheduled_for=timezone.now())
         self.message_user(request, f'Писем поставлено на повторную проверку: {count}. Отключённые ящики и письма с загрузкой пропущены.')
-admin.site.register(ExchangeRate)
+@admin.register(ExchangeRate)
+class ExchangeRateAdmin(admin.ModelAdmin):
+    def save_model(self, request, obj, form, change):
+        super().save_model(request, obj, form, change)
+        queue_all_profiles()
+
+    def delete_model(self, request, obj):
+        super().delete_model(request, obj)
+        queue_all_profiles()
+
+    def delete_queryset(self, request, queryset):
+        super().delete_queryset(request, queryset)
+        queue_all_profiles()
+
+
+class RefreshProfileAfterChange:
+    def save_model(self, request, obj, form, change):
+        old_profile = self.model.objects.filter(pk=obj.pk).values_list('profile_id', flat=True).first() if change else None
+        super().save_model(request, obj, form, change)
+        for profile_id in {old_profile, obj.profile_id} - {None}:
+            queue_single_profile(profile_id)
+
+    def delete_model(self, request, obj):
+        profile_id = obj.profile_id
+        super().delete_model(request, obj)
+        queue_single_profile(profile_id)
+
+    def delete_queryset(self, request, queryset):
+        profile_ids = set(queryset.values_list('profile_id', flat=True))
+        super().delete_queryset(request, queryset)
+        for profile_id in profile_ids:
+            queue_single_profile(profile_id)
+
+
+class PriceRuleAdminForm(forms.ModelForm):
+    class Meta:
+        model = PriceRule
+        fields = '__all__'
+        labels = {'profile': 'Профиль цен', 'priority': 'Приоритет', 'source': 'Прайс поставщика',
+                  'product': 'Товар', 'category': 'Категория', 'manufacturer': 'Производитель',
+                  'supplier': 'Поставщик', 'lower': 'Цена закупки от', 'upper': 'Цена закупки до',
+                  'percent': 'Наценка, доля', 'addend': 'Доплата', 'fixed': 'Фиксированная цена',
+                  'sale_source': 'Источник отпускной цены', 'sale_variant': 'Вариант цены',
+                  'active_from': 'Действует с', 'active_until': 'Действует до'}
+
+
 @admin.register(PriceRule)
-class PriceRuleAdmin(admin.ModelAdmin):
+class PriceRuleAdmin(RefreshProfileAfterChange, admin.ModelAdmin):
+    form = PriceRuleAdminForm
+    fieldsets = (
+        ('Профиль и приоритет', {'fields': ('profile', 'priority', 'active_from', 'active_until')}),
+        ('Условия для товара', {'fields': ('source', 'supplier', 'category', 'manufacturer', 'product', 'lower', 'upper'),
+         'description': 'Пустое условие применяется ко всем значениям.'}),
+        ('Расчёт цены', {'fields': ('percent', 'addend', 'fixed', 'sale_source', 'sale_variant'),
+         'description': 'Наценка задаётся долей: 0,10 означает 10%. Фиксированная цена и источник отпускной цены используются отдельно.'}),
+    )
     autocomplete_fields = ('product',)
     list_display = ('id', 'profile', 'priority', 'source', 'supplier', 'manufacturer', 'category', 'product')
 
 
 @admin.register(PriceOverride)
-class PriceOverrideAdmin(admin.ModelAdmin):
+class PriceOverrideAdmin(RefreshProfileAfterChange, admin.ModelAdmin):
     autocomplete_fields = ('product',)
     list_display = ('profile', 'product', 'price')
 
@@ -724,10 +840,23 @@ class ProfileSourcePriorityInline(admin.TabularInline):
 
 @admin.register(PriceProfile)
 class ProfileAdmin(admin.ModelAdmin):
+    fieldsets = (
+        ('Основные условия', {'fields': ('name', 'markup', 'sale_vat', 'rounding_step', 'minimum_price', 'minimum_margin'),
+         'description': 'Наценка и НДС задаются долей: 0,10 означает 10%.'}),
+        ('Автоматический выпуск', {'fields': ('auto_publish', 'scheduled_time', 'maximum_age_hours'),
+         'description': 'После успешного импорта автоматический профиль пересчитывается; время задаёт дополнительный ежедневный выпуск.'}),
+        ('Отбор товаров и источников', {'fields': ('allowed_sources', 'allowed_categories', 'allowed_products', 'excluded_products', 'strict_priority')}),
+        ('Дополнительные параметры', {'fields': ('show_rrp_diagnostics', 'show_unquantified_available',
+            'allow_unquantified_order', 'allow_sale_without_cost', 'retention_days')}),
+    )
     list_display = ('name', 'markup', 'maximum_age_hours')
     actions = ['publish']
     autocomplete_fields = ('allowed_products', 'excluded_products')
     inlines = [ProfileSourcePriorityInline]
+
+    def save_related(self, request, form, formsets, change):
+        super().save_related(request, form, formsets, change)
+        queue_single_profile(form.instance.pk)
 
     @admin.action(description='Подготовить черновик выпуска')
     def publish(self, request, queryset):
@@ -768,8 +897,11 @@ class PublicationAdmin(admin.ModelAdmin):
         if not self.has_view_permission(request):
             raise PermissionDenied
         publication = get_object_or_404(Publication, pk=publication_id, status='published')
-        response = HttpResponse(publication_xlsx(publication),
-                    content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+        try:
+            content = publication_xlsx(publication)
+        except ValueError as exc:
+            return HttpResponse(str(exc), status=409)
+        response = HttpResponse(content, content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
         response['Content-Disposition'] = f'attachment; filename="price-{publication.pk}.xlsx"'
         response['Cache-Control'] = 'no-store, private'
         response['X-Robots-Tag'] = 'noindex, nofollow'
@@ -959,8 +1091,24 @@ class DownloadTokenAdmin(admin.ModelAdmin):
         queryset.filter(revoked_at__isnull=True).update(revoked_at=timezone.now())
 
 
+class MailRecipientAdminForm(forms.ModelForm):
+    class Meta:
+        model = MailRecipient
+        fields = '__all__'
+        labels = {'organisation': 'Покупатель', 'email': 'Адрес получателя', 'mode': 'Способ доставки',
+                  'active': 'Рассылка включена', 'scheduled_time': 'Ежедневная отправка',
+                  'skip_identical': 'Не отправлять повторно неизменившийся прайс',
+                  'oversize_policy': 'Если вложение превышает допустимый размер'}
+
+
 @admin.register(MailRecipient)
 class MailRecipientAdmin(admin.ModelAdmin):
+    form = MailRecipientAdminForm
+    fieldsets = (
+        ('Получатель', {'fields': ('organisation', 'email', 'active')}),
+        ('Рассылка', {'fields': ('mode', 'scheduled_time', 'skip_identical', 'oversize_policy'),
+         'description': 'Время указывается по Минску. При пустом времени автоматическая отправка не запускается.'}),
+    )
     list_display = ('organisation', 'email', 'mode', 'active')
     actions = ['queue_latest']
 

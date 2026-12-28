@@ -210,10 +210,13 @@ def set_ignored(db, articles, ignored=True):
     if not articles or any(not article or len(article) > 250 for article in articles):
         raise InventoryError('Выберите артикулы для обработки.')
     for article in articles:
-        if not db.execute('''SELECT 1 FROM stock_articles WHERE article=?
+        existing = db.execute('''SELECT 1 FROM stock_articles WHERE article=?
                              UNION SELECT 1 FROM inventory_links WHERE article=?
                              UNION SELECT 1 FROM inventory_ignored WHERE article=?''',
-                          (article, article, article)).fetchone():
+                          (article, article, article)).fetchone()
+        if not existing and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='established_prices'").fetchone():
+            existing = db.execute('SELECT 1 FROM established_prices WHERE article=?', (article,)).fetchone()
+        if not existing:
             raise InventoryError('Артикул отсутствует в отчёте.')
     if ignored:
         db.executemany('INSERT OR IGNORE INTO inventory_ignored(article) VALUES(?)', ((a,) for a in articles))

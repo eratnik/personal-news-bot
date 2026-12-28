@@ -39,6 +39,7 @@ import registry_match
 import stock_export
 import norm_excel
 import stock_delivery
+import established_prices
 
 LIMIT = 32 * 1024 * 1024
 DATA = Path(os.getenv("DATA_DIR", "/data"))
@@ -51,7 +52,7 @@ EDITOR_ACTIONS = frozenset({"add", "watch", "remove", "model_bind", "model_clear
                             "stock_bind", "stock_unbind", "stock_norms", "inventory_add", "inventory_bind",
                             "inventory_ignore", "inventory_restore", "inventory_unbind", "inventory_update",
                             "inventory_norm_save", "inventory_norm_save_all", "inventory_archive_products", "inventory_restore_products", "match_bind", "match_manual", "check_stock_mail", "stock_region_save",
-                            "stock_location_save", "stock_location_alias", "stock_structure_save_all", "inventory_update_all", "stock_aliases_save_all", "norm_import_apply", "watch_note_save", "stock_reports_save_all", "stock_report_retry"})
+                            "stock_location_save", "stock_location_alias", "stock_structure_save_all", "inventory_update_all", "stock_aliases_save_all", "norm_import_apply", "watch_note_save", "stock_reports_save_all", "stock_report_retry", "price_mail_rule_save", "check_price_mail"})
 IMPORT_LIMIT = 5 * 1024 * 1024
 XLSX_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 LOCK = threading.Lock()
@@ -61,6 +62,7 @@ TARGET_TYPES = {"buy": "Лимит закупки", "gap_amount": "Разниц�
                 "gap_percent": "Разница с конкурентом, %"}
 LAST_ERROR = ""
 MAIL_CHECK = {"checked": 0, "status": "Проверка ещё не проводилась.", "messages": []}
+PRICE_MAIL_CHECK = {"checked": 0, "status": "Проверка ещё не проводилась."}
 URL_KEYS = ("competitor_url", "catalog_url")
 MODEL_LETTERS = str.maketrans("авексмнортху", "abekcmhoptxy")
 COMMENT_SCRIPT = r'''(() => {
@@ -454,6 +456,7 @@ def initialize():
                        "SELECT id,? FROM stock_regions WHERE name=?", (code, name))
         inventory.initialize(db)
         inventory_norms.initialize(db)
+        established_prices.initialize(db)
         initialize_inventory_audit(db)
         stock_delivery.initialize(db, time.time())
         stock_delivery.recover_interrupted(db, time.time())
@@ -1603,6 +1606,7 @@ def maintain_database(now=None):
         db.execute("UPDATE stock_report_outbox SET workbook=NULL WHERE status='sent' AND updated<? AND workbook IS NOT NULL",
                    (now - 90 * 86400,))
         db.execute('DELETE FROM stock_mail_events WHERE updated<?', (now - 90 * 86400,))
+        db.execute('DELETE FROM established_price_mail WHERE updated<?', (now - 90 * 86400,))
         db.execute('DELETE FROM alert_delivery_log WHERE happened<?', (now - 90 * 86400,))
         db.execute('DELETE FROM alert_delivery_log WHERE id IN (SELECT id FROM alert_delivery_log ORDER BY id DESC LIMIT -1 OFFSET 10000)')
         db.execute("REPLACE INTO state VALUES('maintenance_checked',?)", (now,))
@@ -1647,6 +1651,10 @@ def worker():
                     except Exception as exc:
                         detail = str(exc) if isinstance(exc, FormError) else type(exc).__name__
                         print(f"Остатки 1С · ошибка почты: {detail}", flush=True)
+                    try:
+                        poll_price_mail()
+                    except Exception as exc:
+                        print(f"Установленные цены · ошибка почты: {type(exc).__name__}", flush=True)
                 if elapsed_or_clock_reset(time.time(), last_alert_failure, 300):
                     try:
                         send_goal_alerts()
@@ -1789,6 +1797,156 @@ def record_mail_event(db, entry, *, imported=False):
         imported=max(stock_mail_events.imported,excluded.imported),updated=excluded.updated,last_status=excluded.last_status''',
         (entry['scope'], entry['validity'], entry['uid'], entry['received'], entry['sender'], entry['subject'],
          entry.get('file', ''), entry['status'], int(imported), int(time.time()), entry['status']))
+
+
+def price_mail_rule():
+    sender = str(OPTIONS.get('price_mail_sender', '') or OPTIONS.get('stock_mail_sender', '')).strip().casefold()
+    subject = str(OPTIONS.get('price_mail_subject', 'Мониторинг установленных цен импорт')).strip().casefold()
+    return sender, subject
+
+
+def price_mail_matches(address, title):
+    sender, subject = price_mail_rule()
+    return bool(sender and subject and address.casefold() == sender and subject in title.casefold())
+
+
+def save_price_mail_event(db, entry, imported=False):
+    db.execute('''INSERT INTO established_price_mail(scope,validity,uid,received,sender,subject,filename,status,imported,updated)
+        VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(scope,validity,uid) DO UPDATE SET
+        filename=CASE WHEN established_price_mail.imported THEN established_price_mail.filename ELSE excluded.filename END,
+        status=CASE WHEN established_price_mail.imported THEN established_price_mail.status ELSE excluded.status END,
+        imported=max(established_price_mail.imported,excluded.imported),updated=excluded.updated''',
+        (entry['scope'], entry['validity'], entry['uid'], entry['received'], entry['sender'][:200],
+         entry['subject'][:300], entry.get('file','')[:200], entry['status'], int(imported), int(time.time())))
+
+
+def poll_price_mail():
+    host = str(OPTIONS.get('stock_imap_host') or '').strip()
+    username = str(OPTIONS.get('stock_imap_user') or '').strip()
+    password = OPTIONS.get('stock_imap_password') or ''
+    sender, subject = price_mail_rule()
+    if not all((host, username, password, sender, subject)):
+        PRICE_MAIL_CHECK.update(checked=int(time.time()), status='Не настроены почта, отправитель или тема.')
+        return
+    scope = hashlib.sha256((host.casefold() + '\0' + username.casefold()).encode()).hexdigest()
+    client = None
+    try:
+        client = imaplib.IMAP4_SSL(host, int(OPTIONS.get('stock_imap_port') or 993),
+                                   ssl_context=ssl.create_default_context(), timeout=20)
+        client.login(username, password)
+        status, _ = client.select('INBOX', readonly=True)
+        if status != 'OK':
+            raise ValueError('Не удалось открыть входящие письма.')
+        try:
+            raw_validity = client.response('UIDVALIDITY')[1]
+            validity = raw_validity[0].decode('ascii') if raw_validity and raw_validity[0] else ''
+            if not validity.isdigit() or len(validity) > 30:
+                validity = ''
+        except (AttributeError, TypeError, UnicodeError, IndexError):
+            validity = ''
+        status, data = client.uid('search', None, 'ALL')
+        if status != 'OK':
+            raise ValueError('Не удалось получить список писем.')
+        candidates = []
+        with database() as db:
+            known = {(r['validity'], r['uid']): dict(r) for r in db.execute(
+                'SELECT * FROM established_price_mail WHERE scope=?', (scope,))}
+            latest = db.execute('SELECT max(received) FROM established_price_imports').fetchone()[0] or 0
+        for uid in reversed(data[0].split()[-100:]):
+            status, details = client.uid('fetch', uid, '(INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)])')
+            record = next((p for p in details if isinstance(p, tuple)), None) if status == 'OK' else None
+            if not record:
+                raise ValueError('Не удалось получить заголовок письма.')
+            stamp = imaplib.Internaldate2tuple(record[0])
+            if stamp is None:
+                raise ValueError('Не удалось проверить дату письма.')
+            received = int(time.mktime(stamp))
+            header = BytesParser(policy=email_policy).parsebytes(record[1])
+            address, title = parseaddr(str(header.get('From', '')))[1], str(header.get('Subject', ''))
+            sender_match = address.casefold() == sender
+            subject_match = subject in title.casefold()
+            if not sender_match and not subject_match:
+                continue
+            uid_text = uid.decode('ascii')
+            if not uid_text.isdigit():
+                raise ValueError('Некорректный UID письма.')
+            event_validity = validity or ('unknown-' + hashlib.sha256(str(received).encode() + b'\0' + record[1]).hexdigest())
+            prior = known.get((event_validity, uid_text))
+            entry = {'scope': scope, 'validity': event_validity, 'uid': uid_text, 'received': received,
+                     'sender': address, 'subject': title, 'file': prior['filename'] if prior else '', 'status': ''}
+            if prior and prior['imported']:
+                continue
+            if not sender_match:
+                entry['status'] = 'Не распознано: отправитель не совпадает'
+            elif not subject_match:
+                entry['status'] = 'Не распознано: тема не совпадает'
+            elif received > int(time.time()):
+                entry['status'] = 'Дата письма в будущем'
+            elif received <= latest:
+                entry['status'] = 'Получено не позже загруженного прайса'
+            else:
+                candidates.append((uid, record, entry))
+                continue
+            with database() as db:
+                save_price_mail_event(db, entry)
+        imported = False
+        blocked_newer = False
+        for uid, record, entry in sorted(candidates, key=lambda x: (x[2]['received'], int(x[2]['uid'])), reverse=True):
+            if imported:
+                entry['status'] = 'Пропущено: загружен более новый прайс'
+            elif blocked_newer:
+                entry['status'] = 'Пропущено: более новый прайс требует проверки'
+            else:
+                try:
+                    size = re.search(rb'RFC822\.SIZE\s+(\d+)', record[0])
+                    if not size or int(size.group(1)) > 12 * 1024 * 1024:
+                        raise ValueError('Письмо слишком большое.')
+                    status, body = client.uid('fetch', uid, '(BODY.PEEK[])')
+                    content = next((p[1] for p in body if isinstance(p, tuple)), None) if status == 'OK' else None
+                    if content is None:
+                        raise ValueError('Не удалось получить письмо.')
+                    message = BytesParser(policy=email_policy).parsebytes(content)
+                    attachments = [p for p in message.walk() if p.get_filename()]
+                    entry['file'] = ', '.join(p.get_filename() for p in attachments)[:200]
+                    files = [p for p in attachments if p.get_filename().lower().endswith('.xlsx')]
+                    if len(files) != 1:
+                        raise ValueError('Нужно одно вложение XLSX.')
+                    entry['file'] = files[0].get_filename() or ''
+                    products = established_prices.parse(files[0].get_payload(decode=True))
+                    with database() as db:
+                        db.execute('BEGIN IMMEDIATE')
+                        result = established_prices.apply(db, products, entry['received'], entry['file'])
+                        entry['status'] = (f'Загружено: {result["count"]}; без сопоставления: {result["unmatched"]}'
+                                           if result else 'Получено не позже загруженного прайса')
+                        save_price_mail_event(db, entry, imported=bool(result))
+                    imported = bool(result)
+                    continue
+                except ValueError as exc:
+                    entry['status'] = 'Не распознано: ' + str(exc)[:250]
+                    blocked_newer = True
+                except Exception as exc:
+                    entry['status'] = f'Ошибка обработки ({type(exc).__name__})'
+                    blocked_newer = True
+            with database() as db:
+                save_price_mail_event(db, entry)
+        PRICE_MAIL_CHECK.update(checked=int(time.time()), status='Проверены последние 100 писем.')
+    except Exception as exc:
+        if isinstance(exc, imaplib.IMAP4.error):
+            detail = 'Ошибка IMAP: проверьте доступ к почтовому ящику.'
+        elif isinstance(exc, (OSError, ssl.SSLError)):
+            detail = 'Не удалось подключиться к почтовому серверу. Проверьте соединение и настройки SSL/TLS.'
+        elif isinstance(exc, ValueError):
+            detail = str(exc)
+        else:
+            detail = f'Не удалось проверить почту ({type(exc).__name__}).'
+        PRICE_MAIL_CHECK.update(checked=int(time.time()), status=detail)
+        raise
+    finally:
+        if client:
+            try:
+                client.logout()
+            except (OSError, imaplib.IMAP4.error):
+                pass
 
 
 def import_stock(raw, received=None, mail_event=None):
@@ -2152,6 +2310,8 @@ def poll_stock_mail():
             header = BytesParser(policy=email_policy).parsebytes(record[1])
             address = parseaddr(str(header.get("From", "")))[1]
             title = str(header.get("Subject", ""))
+            if price_mail_matches(address, title):
+                continue  # Price reports have their own journal and must never become stock reports.
             matched = address.casefold() == sender and (not subjects or any(part in title.casefold() for part in subjects))
             reason = ("Уже загружено" if prior and prior['imported'] else
                       "Не совпадает отправитель" if address.casefold() != sender else
@@ -2596,6 +2756,135 @@ def favicon_link():
     return '<link rel="icon" type="image/png" href="data:image/png;base64,' + base64.b64encode(icon).decode('ascii') + '">'
 
 
+def established_card(db, article):
+    if not article:
+        return ''
+    price = db.execute('SELECT * FROM established_prices WHERE article=?', (article,)).fetchone()
+    if not price:
+        return '<p class="sub">Установленные цены: нет данных.</p>'
+    latest = db.execute('SELECT max(id) FROM established_price_imports').fetchone()[0]
+    stamp = datetime.fromtimestamp(price['received'], stock_delivery.MINSK).strftime('%d.%m.%Y %H:%M')
+    value = lambda v: 'Не указана' if v is None else amount(v)
+    history = db.execute('SELECT * FROM established_price_history WHERE article=? ORDER BY id DESC LIMIT 100', (article,)).fetchall()
+    labels = {'wholesale': 'Цена опт', 'shop': 'Цена магазины', 'rrp': 'РРЦ'}
+    events = ''.join(f'<li>{datetime.fromtimestamp(h["received"], stock_delivery.MINSK):%d.%m.%Y %H:%M} · {esc(labels[h["field"]])}: '
+                     f'{esc(value(h["old_value"]))} → {esc(value(h["new_value"]))}</li>' for h in history)
+    missing = ' · Нет в последнем прайсе' if price['import_id'] != latest else ''
+    return (f'<section><h3>Установленные цены</h3><p>Цена опт: {esc(value(price["wholesale"]))} · '
+            f'Цена магазины: {esc(value(price["shop"]))} · РРЦ: {esc(value(price["rrp"]))}</p>'
+            f'<p class="sub">Получены {stamp}{missing}</p><details><summary>История установленных цен</summary>'
+            f'<ul>{events or "<li>Изменений нет</li>"}</ul></details></section>')
+
+
+def established_monitor(db, query, watched, render_form):
+    latest = db.execute('SELECT * FROM established_price_imports ORDER BY id DESC LIMIT 1').fetchone()
+    imports = {r['article']: dict(r) for r in db.execute('SELECT * FROM established_prices')}
+    linked_articles = {r[0] for r in db.execute('SELECT article FROM inventory_links')}
+    ignored = {r[0] for r in db.execute('SELECT article FROM inventory_ignored')}
+    products = []
+    for category in ('appliances', 'parts'):
+        products.extend(inventory_norms.stock_snapshot(db, category, int(OPTIONS.get('stock_max_age_hours') or 72))['products'])
+    watches = {r['item']: r for r in watched}
+    search = query.get('set_q', [''])[0].strip()[:120]
+    available = query.get('set_stock', ['available'])[0]
+    availability_options = {'available': 'Есть остаток', 'all': 'Все', 'zero': 'Нет остатка', 'unknown': 'Нет данных об остатке'}
+    if available not in availability_options:
+        available = 'available'
+    status_filter = query.get('set_state', [''])[0]
+    status_options = {'': 'Все', 'high': 'Выше рынка', 'low': 'Есть запас для повышения',
+                      'near': 'Около рынка', 'unknown': 'Нет сравнения'}
+    if status_filter not in status_options:
+        status_filter = ''
+    mapping = query.get('set_mapping', ['linked'])[0]
+    if mapping not in ('linked', 'unmatched', 'all'):
+        mapping = 'linked'
+    candidates = []
+    if mapping != 'unmatched':
+        for product in products:
+            if not product['article']:
+                continue
+            candidates.append((product['article'], product['name'], product['stock'], watches.get(product['watch_item']), product))
+    if mapping != 'linked':
+        for article, price in imports.items():
+            if article not in linked_articles and article not in ignored:
+                candidates.append((article, price['name'], None, None, None))
+    html_rows = []
+    state_map = {'Выше рынка': 'high', 'Есть запас для повышения': 'low', 'Около рынка': 'near'}
+    for article, name, stock, watch, product in candidates:
+        if search and search.casefold() not in (article + ' ' + name).casefold():
+            continue
+        if (available == 'available' and (stock is None or stock <= 0)) or (available == 'zero' and stock != 0) or (available == 'unknown' and stock is not None):
+            continue
+        price = imports.get(article)
+        missing = bool(price and latest and price['import_id'] != latest['id'])
+        market = watch['market'] if watch else None
+        status, diff, ratio = established_prices.market_comparison(price['shop'] if price else None, market, missing=missing)
+        if not product:
+            status = 'Нет сопоставления'
+        elif not price:
+            status = 'Нет данных о цене'
+        if status_filter and state_map.get(status, 'unknown') != status_filter:
+            continue
+        price_value = lambda key: ('Нет данных' if not price else 'Не указана' if price[key] is None else amount(price[key]))
+        market_text = amount(market) if market is not None else 'Нет цены конкурента'
+        if watch and watch['market_shops']:
+            market_text += ' · ' + ', '.join(watch['market_shops'])
+        comparison = status + (f' · {amount(diff)} BYN ({ratio:+.1f}%)' if diff is not None else '')
+        date = datetime.fromtimestamp(price['received'], stock_delivery.MINSK).strftime('%d.%m.%Y %H:%M') if price else '—'
+        if missing:
+            date += ' · Нет в последнем прайсе'
+        detail = ('?' + urllib.parse.urlencode({'item': product['watch_item']})) if product and product['watch_item'] else (
+                 inventory_views.stock_url(product['category'], stock_item=product['id']) if product else '?manage_inventory=1&inventory_filter=unmatched')
+        buy = 'Нет актуальной цены'
+        if watch and watch.get('price_fresh'):
+            if watch['buy'] is not None:
+                buy = amount(watch['buy'])
+            elif watch['unavailable_buy'] is not None:
+                buy = amount(watch['unavailable_buy']) + ' · Остаток не подтверждён'
+            else:
+                buy = 'Нет закупочной цены'
+        low = amount(watch['low_90']) if watch else '—'
+        supplier = watch.get('buy_supplier') if watch and watch.get('price_fresh') else None
+        if supplier and (watch['buy'] is not None or watch['unavailable_buy'] is not None):
+            buy += ' · ' + supplier
+        html_rows.append(f'<tr><td><a href="{esc(detail)}">{esc(name)}</a><span class="sub">{esc(article)}</span></td>'
+            f'<td>{esc(stock if stock is not None else "Нет данных")}</td><td>{esc(buy)}</td><td>{esc(low)}</td>'
+            f'<td>{esc(market_text)}</td><td>{esc(price_value("wholesale"))}</td><td>{esc(price_value("shop"))}</td>'
+            f'<td>{esc(price_value("rrp"))}</td><td>{esc(comparison)}</td><td>{esc(date)}</td></tr>')
+    def options(choices, selected):
+        return ''.join(f'<option value="{esc(k)}"{" selected" if k == selected else ""}>{esc(v)}</option>' for k,v in choices.items())
+    filters = (f'<form method="get" class="fields"><input type="hidden" name="set_prices" value="1">'
+        f'<label>Поиск<input name="set_q" maxlength="120" value="{esc(search)}" placeholder="Название или артикул 1С"></label>'
+        f'<label>Остаток<select name="set_stock">{options(availability_options, available)}</select></label>'
+        f'<label>Оценка<select name="set_state">{options(status_options, status_filter)}</select></label>'
+        f'<label>Сопоставление<select name="set_mapping">{options({"linked":"Сопоставленные", "unmatched":"Без сопоставления", "all":"Все"}, mapping)}</select></label>'
+        '<button>Показать</button> <a href="?set_prices=1">Сбросить</a></form>')
+    filter_hint = ('<p class="sub">Для несопоставленных товаров остаток неизвестен. Чтобы увидеть их, выберите «Все» или «Нет данных об остатке».</p>'
+                   if mapping != 'linked' and available == 'available' else '')
+    timestamp = datetime.fromtimestamp(latest['received'], stock_delivery.MINSK).strftime('%d.%m.%Y %H:%M') if latest else 'ещё не загружены'
+    posted_rule = query.get('_price_rule_data', {})
+    rule_sender = posted_rule.get('price_mail_sender', str(OPTIONS.get('price_mail_sender', '') or ''))
+    rule_subject = posted_rule.get('price_mail_subject', str(OPTIONS.get('price_mail_subject', 'Мониторинг установленных цен импорт')))
+    rule_form = render_form('price_mail_rule_save',
+        f'<label>Отправитель<input name="price_mail_sender" maxlength="254" value="{esc(rule_sender)}" placeholder="Как для остатков"></label>'
+        f'<label>Часть темы письма<input name="price_mail_subject" maxlength="200" value="{esc(rule_subject)}" required></label>'
+        '<button>Сохранить правило</button>', 'fields')
+    check = render_form('check_price_mail', '<button class="quiet">Проверить почту</button>')
+    rule_feedback = '<p role="status">Правило сохранено.</p>' if query.get('price_rule_saved') == ['1'] else ''
+    log = db.execute('SELECT * FROM established_price_mail ORDER BY received DESC,uid DESC LIMIT 50').fetchall()
+    events = ''.join(f'<tr><td>{datetime.fromtimestamp(r["received"], stock_delivery.MINSK):%d.%m.%Y %H:%M}</td>'
+        f'<td>{esc(r["sender"])}</td><td>{esc(r["subject"])}</td><td>{esc(r["filename"] or "—")}</td><td>{esc(r["status"])}</td></tr>' for r in log)
+    return (f'<section><h2>Мониторинг установленных цен · {len(html_rows)}</h2><p class="sub">Последний прайс: {esc(timestamp)}. '
+        'Сравнение: разница от минимальной цены конкурента; ±5% включительно — около рынка.</p>'
+        f'{filters}{filter_hint}<div class="table watch-scroll"><table><thead><tr><th>Товар · ID 1С</th><th>Остаток</th><th>Закупка</th>'
+        '<th>Мин. за 90 дней</th><th>Конкуренты</th><th>Цена опт</th><th>Цена магазины</th><th>РРЦ</th><th>Оценка</th><th>Дата цен</th></tr></thead>'
+        f'<tbody>{"".join(html_rows)}</tbody></table></div>{"<p>По выбранным условиям товаров нет.</p>" if not html_rows else ""}</section>'
+        f'<details id="price-mail"{" open" if query.get("price_settings") == ["1"] else ""}><summary>Загрузка цен и журнал</summary><p class="sub">Пустой отправитель — использовать отправителя отчётов об остатках. '
+        f'Тема обязательна; регистр не учитывается. Письма цен и остатков обрабатываются отдельно.</p>{rule_feedback}{rule_form}{check}'
+        f'<p class="sub">{esc(PRICE_MAIL_CHECK["status"])}</p><div class="table"><table><thead><tr><th>Получено</th><th>Отправитель</th>'
+        f'<th>Тема</th><th>Файл</th><th>Результат</th></tr></thead><tbody>{events}</tbody></table></div></details>')
+
+
 def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     render_form = partial(form, token=csrf_token)
     search = query.get("q", [""])[0].strip()[:120]
@@ -2606,6 +2895,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     managing_locations = not item and query.get("locations") == ["1"]
     managing_inventory = not item and query.get("manage_inventory") == ["1"]
     managing_settings = not item and query.get("settings") == ["1"]
+    managing_prices = not item and query.get('set_prices') == ['1']
     match_id = query.get('match_item', [''])[0]
     matching = bool(not item and match_id.isascii() and match_id.isdigit() and len(match_id) <= 10)
     stock_category = query.get("stock_view", [""])[0] if not item else ""
@@ -2613,7 +2903,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         stock_category = ""
     stock_product = query.get("stock_item", [""])[0]
     stock_search = query.get("stock_q", [""])[0].strip()[:120]
-    adding_product = not (item or managing_shops or managing_stock or managing_locations or managing_inventory or managing_settings or stock_category or matching) and (
+    adding_product = not (item or managing_shops or managing_stock or managing_locations or managing_inventory or managing_settings or managing_prices or stock_category or matching) and (
         query.get("add") == ["1"] or "q" in query or addition is not None
         or "import_result" in query or "add_error" in query
     )
@@ -2682,6 +2972,10 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
             UNION SELECT i.article,'' FROM inventory_ignored i
               WHERE NOT EXISTS (SELECT 1 FROM stock_articles s WHERE s.article=i.article)
               AND NOT EXISTS (SELECT 1 FROM inventory_links l WHERE l.article=i.article)
+             UNION SELECT ep.article,ep.name FROM established_prices ep
+               WHERE NOT EXISTS (SELECT 1 FROM stock_articles s WHERE s.article=ep.article)
+               AND NOT EXISTS (SELECT 1 FROM inventory_links l WHERE l.article=ep.article)
+               AND NOT EXISTS (SELECT 1 FROM inventory_ignored i WHERE i.article=ep.article)
             ) SELECT a.article,a.name,p.id AS product_id,p.name AS product_name,p.category,
               EXISTS(SELECT 1 FROM stock_articles s WHERE s.article=a.article) AS in_report,
               i.article IS NOT NULL AS ignored FROM articles a
@@ -2690,6 +2984,13 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
             LEFT JOIN inventory_ignored i ON i.article=a.article
             ORDER BY a.name COLLATE NOCASE,a.article""").fetchall() if managing_inventory else []
         selected = next((row for row in rows if row["item"] == item), None)
+        price_section = established_monitor(db, query, rows, render_form) if managing_prices else ''
+        card_article = selected.get('stock_article') if selected else None
+        price_card = established_card(db, card_article) if item else ''
+        inventory_price_card = ''
+        if stock_category and stock_product.isascii() and stock_product.isdigit() and len(stock_product) <= 10:
+            article_row = db.execute('SELECT article FROM inventory_links WHERE product_id=?', (int(stock_product),)).fetchone()
+            inventory_price_card = established_card(db, article_row['article']) if article_row else ''
         changes = db.execute('SELECT * FROM watch_changes WHERE item=? ORDER BY id DESC LIMIT 100', (item,)).fetchall() if selected else []
         stock_changes = []
         if stock_category and stock_product.isascii() and stock_product.isdigit() and len(stock_product) <= 10:
@@ -2745,7 +3046,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                             f'<a href="{esc(link)}">{esc(added["name"])} · ID {esc(added_item)}</a></p>')
     cards = []
     comment_modals = []
-    on_dashboard = not (item or managing_shops or adding_product or managing_stock or managing_locations or managing_inventory or managing_settings or stock_category or matching)
+    on_dashboard = not (item or managing_shops or adding_product or managing_stock or managing_locations or managing_inventory or managing_settings or managing_prices or stock_category or matching)
     visible_rows, watch_filters = watch_view(rows, query) if on_dashboard else ([], {})
     controls = watch_controls(rows, watch_filters) if rows and watch_filters else ""
     comment_posted = query.get('_comment_data', {})
@@ -2873,7 +3174,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         change_rows = ''.join(f'<li>{esc(datetime.fromtimestamp(c["changed"], stock_delivery.MINSK).strftime("%d.%m.%Y %H:%M"))} · {esc(c["actor"])} · {esc(labels.get(c["field"], c["field"]))}: {esc(c["old_value"] or "—")} → {esc(c["new_value"] or "—")}' + (f' <button type="button" class="quiet" data-restore-name="{esc(c["old_value"] or "")}">Вернуть прежнее название</button>' if c['field'] == 'name' else '') + '</li>' for c in changes)
         changes_view = f'<details><summary>История изменений</summary><p class="sub">История ведётся с момента установки обновления. Показаны последние 100 изменений.</p><ul>{change_rows or "<li>Изменений пока нет</li>"}</ul></details>' if selected else ''
         history = (f'<section id="product-details"><h2>{esc(heading)}</h2><p class="sub">ID {esc(item)}</p>'
-                   f'{summary}{edit}{changes_view}{stock_table(selected, render_form) if selected else ""}{chart}{purchase_history_view(details)}</section>')
+                   f'{summary}{edit}{price_card}{changes_view}{stock_table(selected, render_form) if selected else ""}{chart}{purchase_history_view(details)}</section>')
         history += registry_matches_view(heading)
         history += '<section>' + market_history_view(market_rows) + '</section>'
     sync_context = (f'<input type="hidden" name="item" value="{esc(item)}">' if item else "")
@@ -2932,6 +3233,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     location_settings = '<li><a href="?locations=1">Регионы, магазины и склады</a></li>'
     settings_page = ('<section><h2>Загрузка и настройки</h2><ul>'
                      '<li><a href="?stocks=1">Загрузить остатки 1С и проверить почту</a></li>'
+                     '<li><a href="?set_prices=1&price_settings=1#price-mail">Правило и журнал установленных цен</a></li>'
                      '<li><a href="?manage_inventory=1">Товары и сопоставления</a></li>'
                      '<li><a href="?add=1">Добавить товар и импортировать избранное</a></li>'
                      f'{location_settings}</ul></section>{administration}')
@@ -3409,6 +3711,8 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         content = inventory_page
     elif managing_settings:
         content = settings_page
+    elif managing_prices:
+        content = price_section
     elif matching:
         content = match_page
     elif stock_category:
@@ -3419,7 +3723,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         elif selected_product:
             stock_change_rows = ''.join(f'<li>{esc(datetime.fromtimestamp(c["changed"], stock_delivery.MINSK).strftime("%d.%m.%Y %H:%M"))} · {esc(c["actor"])} · {esc(c["field"])}: {esc(c["old_value"] or "—")} → {esc(c["new_value"] or "—")}</li>' for c in stock_changes)
             stock_change_view = f'<details><summary>История изменений</summary><p class="sub">История ведётся с момента установки обновления. Показаны последние 100 изменений.</p><ul>{stock_change_rows or "<li>Изменений пока нет</li>"}</ul></details>'
-            content = inventory_views.detail(selected_product, stock_category, render_form, query.get('_norm_submitted')) + stock_change_view + registry_matches_view(selected_product['name'])
+            content = inventory_views.detail(selected_product, stock_category, render_form, query.get('_norm_submitted')) + inventory_price_card + stock_change_view + registry_matches_view(selected_product['name'])
         else:
             content = inventory_views.summary(stock_snapshot, stock_category, query, csrf_token)
     return f"""<!doctype html><html lang="ru"><meta charset="utf-8">
@@ -3547,7 +3851,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     </style><main><header><div><h1><a href="?">Монитор закупок</a></h1><p>ShopManager · {refreshed}<br>
     Конкуренты · {market_time}<br>Остатки 1С · {stock_time}{shops_link}</p></div>
     <div class="header-actions"><a class="quiet primary-link" href="?stock_view=appliances">Запас техники</a>
-    <a class="quiet primary-link" href="?stock_view=parts">Запас запчастей</a>{registry_link}{add_link}{sync_button}
+    <a class="quiet primary-link" href="?stock_view=parts">Запас запчастей</a><a class="quiet primary-link" href="?set_prices=1">Установленные цены</a>{registry_link}{add_link}{sync_button}
     <a href="?settings=1" class="quiet settings-link" aria-label="Загрузка и настройки" title="Загрузка и настройки">⚙</a></div></header>
     {navigation}{problem}{zeroing_alert}{form_problem if item else ""}
     {content}
@@ -3686,6 +3990,32 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.editor and action not in EDITOR_ACTIONS:
                 self.send_error(403)
+                return
+            if action == 'price_mail_rule_save':
+                sender = data.get('price_mail_sender', '').strip()
+                subject = data.get('price_mail_subject', '').strip()
+                if len(sender) > 254 or (sender and (parseaddr(sender)[1] != sender or '@' not in sender)):
+                    raise FormError('Укажите корректный адрес отправителя или оставьте поле пустым.')
+                if not subject or len(subject) > 200:
+                    raise FormError('Укажите часть темы письма длиной до 200 символов.')
+                with database() as db:
+                    db.executemany('INSERT OR REPLACE INTO settings VALUES(?,?)',
+                                   [('price_mail_sender', sender), ('price_mail_subject', subject)])
+                OPTIONS.update(price_mail_sender=sender, price_mail_subject=subject)
+                self.render({'set_prices': ['1'], 'price_settings': ['1'], 'price_rule_saved': ['1']})
+                return
+            if action == 'check_price_mail':
+                if not LOCK.acquire(blocking=False):
+                    self.render({'set_prices': ['1'], 'price_settings': ['1']}, 'Уже выполняется фоновая задача.', 409)
+                    return
+                try:
+                    try:
+                        poll_price_mail()
+                    except Exception:
+                        pass
+                finally:
+                    LOCK.release()
+                self.render({'set_prices': ['1'], 'price_settings': ['1']})
                 return
             if action == 'watch_note_save':
                 item_id = data.get('item', '').strip()
@@ -4090,6 +4420,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.render({})
         except FormError as exc:
             query = {}
+            if data.get('action') in {'price_mail_rule_save', 'check_price_mail'}:
+                query['set_prices'] = ['1']
+                query['price_settings'] = ['1']
+                if data.get('action') == 'price_mail_rule_save':
+                    query['_price_rule_data'] = data
             if data.get('action') == 'watch_note_save':
                 safe = watch_return_url(data.get('return', ''), data.get('item', ''))
                 query.update(urllib.parse.parse_qs(urllib.parse.urlsplit(safe).query, keep_blank_values=True))

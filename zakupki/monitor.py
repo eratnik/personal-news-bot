@@ -3897,6 +3897,13 @@ class Handler(BaseHTTPRequestHandler):
     editor = False
     csrf_token = TOKEN
 
+    def handle(self):
+        # A browser or proxy can disconnect while a response is being sent.
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
     def verify_request(self):
         if os.getenv("HA_INGRESS") == "1" and self.client_address[0] != "172.30.32.2":
             self.send_error(403)

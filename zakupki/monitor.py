@@ -2827,30 +2827,32 @@ def established_monitor(db, query, watched, render_form):
             continue
         price_value = lambda key: ('Нет данных' if not price else 'Не указана' if price[key] is None else amount(price[key]))
         market_text = amount(market) if market is not None else 'Нет цены конкурента'
-        if watch and watch['market_shops']:
-            market_text += ' · ' + ', '.join(watch['market_shops'])
-        comparison = status + (f' · {amount(diff)} BYN ({ratio:+.1f}%)' if diff is not None else '')
+        shops = ', '.join(watch['market_shops']) if watch and watch['market_shops'] else ''
+        comparison_detail = f'{amount(diff)} BYN ({ratio:+.1f}%)' if diff is not None else ''
         date = datetime.fromtimestamp(price['received'], stock_delivery.MINSK).strftime('%d.%m.%Y %H:%M') if price else '—'
-        if missing:
-            date += ' · Нет в последнем прайсе'
         detail = ('?' + urllib.parse.urlencode({'item': product['watch_item']})) if product and product['watch_item'] else (
                  inventory_views.stock_url(product['category'], stock_item=product['id']) if product else '?manage_inventory=1&inventory_filter=unmatched')
         buy = 'Нет актуальной цены'
+        buy_note = ''
         if watch and watch.get('price_fresh'):
             if watch['buy'] is not None:
                 buy = amount(watch['buy'])
             elif watch['unavailable_buy'] is not None:
-                buy = amount(watch['unavailable_buy']) + ' · Остаток не подтверждён'
+                buy = amount(watch['unavailable_buy'])
+                buy_note = 'Остаток не подтверждён'
             else:
                 buy = 'Нет закупочной цены'
         low = amount(watch['low_90']) if watch else '—'
         supplier = watch.get('buy_supplier') if watch and watch.get('price_fresh') else None
         if supplier and (watch['buy'] is not None or watch['unavailable_buy'] is not None):
-            buy += ' · ' + supplier
+            buy_note = (buy_note + ' · ' if buy_note else '') + supplier
+        def sub(value):
+            return f'<span class="sub">{esc(value)}</span>' if value else ''
         html_rows.append(f'<tr><td><a href="{esc(detail)}">{esc(name)}</a><span class="sub">{esc(article)}</span></td>'
-            f'<td>{esc(stock if stock is not None else "Нет данных")}</td><td>{esc(buy)}</td><td>{esc(low)}</td>'
-            f'<td>{esc(market_text)}</td><td>{esc(price_value("wholesale"))}</td><td>{esc(price_value("shop"))}</td>'
-            f'<td>{esc(price_value("rrp"))}</td><td>{esc(comparison)}</td><td>{esc(date)}</td></tr>')
+            f'<td>{esc(stock if stock is not None else "Нет данных")}</td><td>{esc(buy)}{sub(buy_note)}</td><td>{esc(low)}</td>'
+            f'<td>{esc(market_text)}{sub(shops)}</td><td>{esc(price_value("wholesale"))}</td><td>{esc(price_value("shop"))}</td>'
+            f'<td>{esc(price_value("rrp"))}</td><td>{esc(status)}{sub(comparison_detail)}</td>'
+            f'<td>{esc(date)}{sub("Нет в последнем прайсе" if missing else "")}</td></tr>')
     def options(choices, selected):
         return ''.join(f'<option value="{esc(k)}"{" selected" if k == selected else ""}>{esc(v)}</option>' for k,v in choices.items())
     filters = (f'<form method="get" class="fields"><input type="hidden" name="set_prices" value="1">'
@@ -2876,7 +2878,10 @@ def established_monitor(db, query, watched, render_form):
         f'<td>{esc(r["sender"])}</td><td>{esc(r["subject"])}</td><td>{esc(r["filename"] or "—")}</td><td>{esc(r["status"])}</td></tr>' for r in log)
     return (f'<section><h2>Мониторинг установленных цен · {len(html_rows)}</h2><p class="sub">Последний прайс: {esc(timestamp)}. '
         'Сравнение: разница от минимальной цены конкурента; ±5% включительно — около рынка.</p>'
-        f'{filters}{filter_hint}<div class="table watch-scroll"><table><thead><tr><th>Товар · ID 1С</th><th>Остаток</th><th>Закупка</th>'
+        f'{filters}{filter_hint}<div class="table watch-scroll" role="region" aria-label="Установленные цены" tabindex="0"><table class="established-table">'
+        '<colgroup><col style="width:19%"><col style="width:5%"><col style="width:10%"><col style="width:8%">'
+        '<col style="width:10%"><col style="width:7%"><col style="width:8%"><col style="width:6%"><col style="width:15%"><col style="width:12%"></colgroup>'
+        '<thead><tr><th>Товар · ID 1С</th><th>Остаток</th><th>Закупка</th>'
         '<th>Мин. за 90 дней</th><th>Конкуренты</th><th>Цена опт</th><th>Цена магазины</th><th>РРЦ</th><th>Оценка</th><th>Дата цен</th></tr></thead>'
         f'<tbody>{"".join(html_rows)}</tbody></table></div>{"<p>По выбранным условиям товаров нет.</p>" if not html_rows else ""}</section>'
         f'<details id="price-mail"{" open" if query.get("price_settings") == ["1"] else ""}><summary>Загрузка цен и журнал</summary><p class="sub">Пустой отправитель — использовать отправителя отчётов об остатках. '
@@ -3763,6 +3768,10 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     .signal-2{{background:#fff0cf;color:#704600}} .signal-3{{background:#e8eff9;color:#234566}}
     .watch-table{{min-width:1300px;table-layout:auto;font-variant-numeric:tabular-nums}}
     .watch-scroll{{max-height:70vh;max-height:70dvh}}
+    .established-table{{width:100%;min-width:1150px;table-layout:fixed;font-variant-numeric:tabular-nums}}
+    .established-table th,.established-table td{{padding:8px;white-space:normal;overflow-wrap:anywhere;vertical-align:middle}}
+    .established-table thead th{{position:sticky;top:0;z-index:2;background:#f7faf9;box-shadow:inset 0 -1px #dce6e3}}
+    .established-table tr:hover td{{background:#f7faf9}}
     .stock-summary{{width:max-content;min-width:100%;font-variant-numeric:tabular-nums}}
     .stock-summary th,.stock-summary td{{white-space:nowrap;min-width:0;vertical-align:middle;padding:6px 8px}}
     .stock-summary .location-heading{{text-align:center;white-space:nowrap;max-width:240px;overflow:hidden;text-overflow:ellipsis}}

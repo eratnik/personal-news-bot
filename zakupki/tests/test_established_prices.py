@@ -143,7 +143,10 @@ class EstablishedPricesTests(unittest.TestCase):
             html = monitor.established_monitor(db, {'set_prices':['1'], 'set_stock':['all']}, [watch], monitor.form)
             self.assertIn('Выше рынка', html)
             self.assertIn('10.00 BYN (+10.0%)', html)
-            self.assertIn('80.00 · Остаток не подтверждён · Поставщик', html)
+            self.assertIn('80.00<span class="sub">Остаток не подтверждён · Поставщик</span>', html)
+            self.assertIn('100.00<span class="sub">shop.example</span>', html)
+            self.assertIn('class="established-table"', html)
+            self.assertIn('aria-label="Установленные цены" tabindex="0"', html)
             self.assertIn('70.00', html)
             watch['market'] = None
             html = monitor.established_monitor(db, {'set_prices':['1'], 'set_stock':['all']}, [watch], monitor.form)

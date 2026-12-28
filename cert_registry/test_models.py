@@ -67,3 +67,43 @@ class Models(unittest.TestCase):
         data={'fields':[dict(label=models.NAME,value='модели ABC123 и DEF456 серийный номер 12345')]}
         self.assertEqual([x[3] for x in models.extract(data,None)],['',''])
 
+
+    def test_brand_across_factories_and_identifier_scope(self):
+        for i,maker in enumerate(['Factory A','Factory B','Factory C'],1):
+            data=parse_detail(detail(i))
+            data['fields'].append(dict(label='Наименование хозяйствующего субъекта',section='Изготовитель',value=maker))
+            if i<3:
+                data['fields'].append(dict(label=models.IDENTIFIER,section='Объект',value='торговая марка «Gorenje» F-%s'%i))
+            else:
+                data['fields'].append(dict(label=models.NAME,section='Объект',value='марки GORENJE F-3'))
+            app.save(BASE+str(i)+'/view',data)
+        h=app.render({'brand':['gore']})
+        self.assertIn('Найдено: 3.',h)
+        self.assertIn('list="brands"',h)
+        self.assertEqual(h.lower().count('<option value="gorenje">'),1)
+        self.assertIn('Найдено: 1.',app.render({'brand':['GORENJE'],'manufacturer':['Factory B'],'identifier':['f 2']}))
+        self.assertIn('Найдено: 2.',app.render({'identifier':['Gorenje']}))
+        self.assertIn('Найдено: 0.',app.render({'identifier':['F-3']}))
+        self.assertIn('Найдено: 0.',app.render({'brand':['Factory']}))
+        with app.db() as c:
+            c.execute('DROP TABLE document_brands')
+            c.execute('DROP TABLE object_ids')
+        self.assertIn('Найдено: 3.',app.render({'brand':['Gorenje']}))
+
+    def test_many_brands_many_makers_and_replacement(self):
+        url=BASE+'8/view'
+        data=parse_detail(detail(8))
+        data.pop('raw_xml')
+        for maker in ('Plant A','Plant B'):
+            data['fields'].append(dict(label='Наименование хозяйствующего субъекта',section='Изготовитель',value=maker))
+        data['fields'].append(dict(label=models.IDENTIFIER,section='Объект',value='торговых марок «Alpha Home», «Beta» модель AB-123'))
+        app.save(url,data)
+        for brand in ('Alpha Home','Beta'):
+            for plant in ('Plant A','Plant B'):
+                h=app.render(dict(brand=[brand],manufacturer=[plant]))
+                self.assertIn('Найдено: 1.',h)
+                self.assertIn('требует проверки',h)
+        with app.db() as c:
+            self.assertEqual(c.execute('SELECT maker,brand FROM model_links').fetchall(),[('','')])
+        app.save(url,parse_detail(detail(8)))
+        self.assertIn('Найдено: 0.',app.render({'brand':['Beta']}))

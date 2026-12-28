@@ -130,6 +130,12 @@ def query(c, filters, page, today):
                 clauses.append('(instr(s.model,:model)>0 OR instr(s.name_model,:model)>0)')
             else:
                 clauses.append(f'instr(s.{key}, :{key})>0')
+    if filters.get('brand'):
+        args['brand']=fold(filters['brand'])
+        clauses.append('EXISTS (SELECT 1 FROM document_brands b WHERE b.url=s.url AND instr(b.token,:brand)>0)')
+    if filters.get('identifier'):
+        args['identifier']=norm(filters['identifier'])
+        clauses.append('EXISTS (SELECT 1 FROM object_ids i WHERE i.url=s.url AND instr(i.content,:identifier)>0)' if args['identifier'] else '0')
     for key in ('registered','valid_to'):
         if filters.get(key):
             clauses.append(f's.{key}=:{key}')

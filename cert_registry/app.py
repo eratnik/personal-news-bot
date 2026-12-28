@@ -92,8 +92,8 @@ def run_collection(manual=False):
 
 
 def render(params):
-    filters = {k:params.get(k,[''])[0].strip() for k in ('model','manufacturer','category','kind','name','status','number','registered','valid_to','scope')}
-    model, manufacturer, category, kind, name, status, number, registered, valid_to, scope = filters.values()
+    filters = {k:params.get(k,[''])[0].strip() for k in ('model','manufacturer','category','kind','name','status','number','registered','valid_to','scope','brand','identifier')}
+    model, manufacturer, category, kind, name, status, number, registered, valid_to, scope, brand, identifier = filters.values()
     e = html.escape
     try:
         page = int(params.get('page',['1'])[0])
@@ -109,6 +109,8 @@ def render(params):
             metrics, warning, message = [], 'Проверьте журнал приложения.', 'Статистика недоступна'
         count = c.execute('SELECT count(*) FROM cert_registry_documents').fetchone()[0]
         total,pages,page,results = query(c,filters,page,stamp_iso(now))
+        brand_options=models.brand_list(models.suggestions(c))
+        labels_by_url={r[0]:[x[0] for x in c.execute('SELECT label FROM document_brands WHERE url=? ORDER BY token',(r[0],))] for r in results}
         histories={row[0]:quality.render_history(c,row[0],stamp) for row in results}
         kinds = [row[0] for row in c.execute("SELECT DISTINCT kind FROM registry_catalog WHERE kind<>'' ORDER BY kind LIMIT 100")]
     kind_options = ''.join(f'<option value="{e(x)}"></option>' for x in kinds)
@@ -141,6 +143,10 @@ def render(params):
             return '<br>'.join(e(v).replace('\n', '<br>') for v in values(data, label, section)) or '—'
         issue = f'<p class="inactive">Ошибка загрузки · {e(error)}. Повтор не ранее {stamp(retry)}</p>' if error else ''
         hint = '<p class="match">Совпадение в наименовании объекта. Проверьте модель и условия действия документа.</p>' if name_hit else ''
+        if labels_by_url[url]:
+            hint+='<p><b>Бренды в документе:</b> '+e(', '.join(labels_by_url[url]))+'</p>'
+        if len(values(data,'Наименование хозяйствующего субъекта','Изготовитель'))>1 or len(labels_by_url[url])>1:
+            hint+='<small>В документе несколько изготовителей или марок. Связь конкретной модели с заводом требует проверки.</small>'
         kind_code,why=models.scope(data)
         hint+=f'<p><b>{models.TYPES[kind_code]}</b> · {e(why)}</p>'
         if preview:
@@ -173,13 +179,16 @@ def render(params):
         <p><b>Даты в карточке:</b> {e(' / '.join(data.get('headings', []))) or '—'}</p><small>Карточка проверена {stamp(datetime.fromisoformat(updated).timestamp())} · список {stamp(seen)}</small>{issue}{histories[url]}</article>''')
     return f'''<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Реестр сертификатов</title>
     <style>body{{font:16px system-ui;max-width:1000px;margin:auto;padding:20px;background:#f4f6f9;color:#203047}}h1{{font-size:28px}}form,.status,article{{background:white;padding:18px;border-radius:12px;margin:12px 0}}form{{display:flex;gap:12px;flex-wrap:wrap;align-items:end}}label{{display:grid;gap:5px;flex:1;min-width:180px}}input,select,button{{font:inherit;padding:10px;border:1px solid #aebaca;border-radius:6px;max-width:100%}}button{{background:#275f97;color:white;cursor:pointer}}article h2{{font-size:19px}}p{{line-height:1.4;overflow-wrap:anywhere}}small{{color:#586679}}dl{{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:12px}}dl div{{padding:10px;background:#f4f6f9;border-radius:8px}}dt{{font-size:14px;color:#44566a}}dd{{margin:6px 0 0;font-weight:bold}}*{{box-sizing:border-box}}.status{{font-size:13px;padding:10px 14px}}summary{{cursor:pointer;font-weight:600}}.status form{{margin:6px 0 0;padding:0}}.status dt,.status small{{font-size:12px}}.status dl{{gap:6px}}.status dl div{{padding:7px}}.filters{{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}}label,input,select{{min-width:0;width:100%}}.filters div{{display:flex;align-items:center;gap:15px}}.nav{{align-items:center;padding:10px 14px}}.nav span{{margin-right:auto}}button:disabled{{opacity:.45;cursor:default}}.active{{color:#166749}}.inactive{{color:#9e342b}}.unknown{{color:#845100}}article{{overflow-wrap:anywhere}}a{{color:#225d92}}@media(max-width:720px){{body{{padding:10px}}.filters{{grid-template-columns:1fr}}h1{{font-size:23px}}.nav span{{width:100%}}}}.urgent{{padding:0;margin:10px 0 0}}.urgent button{{font-size:14px}}.status dd{{overflow-wrap:anywhere}}.status dl>div:last-child{{grid-column:1/-1}}.filters div{{flex-wrap:wrap}}.match{{padding:8px 12px;background:#edf5ff;border-left:3px solid #275f97;font-size:14px}}</style>
-    <h1>Реестр сертификатов НСПС</h1><a href="models?{e(urlencode(dict(model=model)))}">Справочник моделей и проверка применимости →</a><details class="status"><summary>Состояние синхронизации · загружено {count}</summary><p>{e(message)} {e(warning)}</p>
+    <h1>Реестр сертификатов НСПС</h1><a href="models?{e(urlencode(dict(model=model,brand=brand)))}">Справочник моделей и проверка применимости →</a><details class="status"><summary>Состояние синхронизации · загружено {count}</summary><p>{e(message)} {e(warning)}</p>
     <dl>{metrics_html}</dl><small>Время по Минску. Полных карточек: {count}. Пока идёт сверка, показатели могут быть неполными. Прогноз зависит от ограничений реестра.</small>
     <p><a href="notifications">Настроить уведомление о простое</a></p><form method="post" action="update"><button type="submit" {"disabled" if state['running'] else ""}>Обновить из реестра</button></form></details>
     <form method="get" class="filters">
     <label>Модель или часть модели<input name="model" value="{e(model)}"></label>
+    <label>Бренд<input name="brand" list="brands" autocomplete="off" placeholder="Все бренды" value="{e(brand)}"></label>
+    {brand_options}
     <label>Изготовитель<input name="manufacturer" value="{e(manufacturer)}"></label>
     <label>Категория<select name="category">{options}</select></label>
+    <label>Идентификатор объекта<input name="identifier" placeholder="Часть текста идентификатора" value="{e(identifier)}"></label>
     <label>Вид объекта<input name="kind" list="kinds" value="{e(kind)}" placeholder="Например, партия"></label>
     <label>Наименование объекта<input name="name" value="{e(name)}" placeholder="Часть наименования"></label>
     <label>Статус<select name="status">{statuses}</select></label>
@@ -188,7 +197,7 @@ def render(params):
     <label>Действителен по<input type="date" name="valid_to" value="{e(valid_to)}"></label>
     <label>Карточки<select name="scope">{scope_options}</select></label>
     <datalist id="kinds">{kind_options}</datalist><div><button>Найти</button><a href="./">Сбросить</a></div></form>
-    <small>В предварительных записях модель ищется в наименовании объекта. В полных карточках также проверяются идентификаторы и описания. Время по Минску.</small>{nav}{''.join(cards) or '<p>Совпадений нет. Это не означает, что сертификат отсутствует.</p>'}{nav if pages>1 else ''}</html>'''
+    <small>Бренд и изготовитель проверяются по документу. Идентификаторы доступны в полных карточках. В предварительных записях модель ищется в наименовании объекта. В полных карточках также проверяются идентификаторы и описания. Время по Минску.</small>{nav}{''.join(cards) or '<p>Совпадений нет. Это не означает, что сертификат отсутствует.</p>'}{nav if pages>1 else ''}</html>'''
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -200,7 +209,8 @@ class Handler(BaseHTTPRequestHandler):
                 c.execute('BEGIN')
                 initialize(c)
                 result=models.directory(c,parse_qs(parsed.query),time.time())
-            body=(json.dumps(result,ensure_ascii=False) if is_json else models.render(result)).encode()
+                suggestions=[] if is_json else models.suggestions(c)
+            body=(json.dumps(result,ensure_ascii=False) if is_json else models.render(result,suggestions)).encode()
             self.send_response(200)
             self.send_header('Cache-Control','no-store')
             self.send_header('Content-Type',('application/json' if is_json else 'text/html')+'; charset=utf-8')

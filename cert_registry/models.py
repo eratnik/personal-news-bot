@@ -11,7 +11,10 @@ from registry_sync import stamp_iso, stamp
 
 TYPES = {'series':'Серийное производство','batch':'Партия продукции',
          'unit':'Единичное изделие','unknown':'Требуется уточнение'}
-BRAND = re.compile(r'(?:торгов\w*\s+марк\w*|товарн\w*\s+знак\w*|бренд\w*|марки|тм)\s*[:«"“]?\s*([«"“][^»"”]{1,60}[»"”]|[\w-]+)',re.I)
+BRAND = re.compile(r'(?<!\w)(?:торгов\w*\s+маро?к\w*|товарн\w*\s+знак\w*|бренд\w*|марки|марка|марок|тм|trademark|brand)\b\s*[:–-]?\s*',re.I)
+LABEL = re.compile(r"""[«"“„']([^»"”“']{1,60})[»"”“']|([\w][\w.&+‐‑–-]{0,59})""")
+MORE = re.compile(r'\s*(?:[,;/]|\bи\b)\s*')
+IDENTIFIER = 'Идентификатор объекта оценки соответствия'
 SERIAL = re.compile(r'(?:серийн\w*|заводск\w*)\s*(?:номер\w*|№|N)|\bS/N\b',re.I)
 TOKEN = re.compile(r'(?<![\w/-])[\w]+(?:[./‐‑–-][\w]+)*(?![\w/-])')
 MARKER = re.compile(r'\b(?:модел\w*|model|тип)\s*[:№]?\s*$',re.I)
@@ -35,8 +38,45 @@ def scope(data):
 
 
 def brands(line):
-    return {m[1].strip('«»"“”') for m in BRAND.finditer(line)
-            if m[1].casefold() not in ('модель','модели','и','продукции')}
+    found={}
+    for marker in BRAND.finditer(line):
+        pos=marker.end()
+        while True:
+            match=LABEL.match(line,pos)
+            if not match:
+                break
+            value=' '.join((match[1] or match[2]).split()).strip(' .')
+            if not value or not any(x.isalpha() for x in value) or fold(value) in {
+                    'модель','моделей','модели','и','продукции','марки','тип','артикул','товарный','торговой','тм'}:
+                break
+            found.setdefault(fold(value),value)
+            sep=MORE.match(line,match.end())
+            if not sep:
+                break
+            pos=sep.end()
+            if line[pos:pos+1] not in ('«','"','“','„',"'"):
+                if not re.search(r'марок|брендов|знаков|марки',marker[0],re.I) or not re.match(r'[A-ZА-ЯЁ][A-Za-zА-Яа-яЁё-]{1,39}(?=[,;/ ]|$)',line[pos:]):
+                    break
+    return set(found.values())
+
+
+def index_facets(c,url,data):
+    ids=values(data,IDENTIFIER)
+    c.execute('INSERT OR REPLACE INTO object_ids VALUES(?,?)',(url,'\n'.join(map(norm,ids))))
+    found={}
+    for line in ids+values(data,NAME)+values(data,'Наименование единицы объекта оценки соответствия'):
+        for label in sorted(brands(line)):
+            found.setdefault(fold(label),label)
+    c.execute('DELETE FROM document_brands WHERE url=?',(url,))
+    c.executemany('INSERT INTO document_brands VALUES(?,?,?)',((url,k,v) for k,v in found.items()))
+
+
+def suggestions(c):
+    return [row[0] for row in c.execute('SELECT min(label) FROM document_brands GROUP BY token ORDER BY token')]
+
+
+def brand_list(labels):
+    return '<datalist id="brands">'+''.join(f'<option value="{html.escape(v)}"></option>' for v in labels)+'</datalist>'
 
 
 def only(items):
@@ -122,6 +162,7 @@ def extract(data,raw):
 
 
 def index_document(c,url,data,raw=None):
+    index_facets(c,url,data)
     kind,reason=scope(data)
     tests=list(dict.fromkeys(f['value'] for f in data['fields'] if f.get('section')=='Испытания'
                or f['label'].startswith(('Иные сведения об объекте','Иная дополнительная информация'))))
@@ -134,10 +175,15 @@ def index_document(c,url,data,raw=None):
 
 
 def prepare(c):
-    if c.execute("SELECT 1 FROM sqlite_master WHERE name='model_links'").fetchone():
+    if c.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('model_links','document_brands','object_ids')").fetchone()[0]==3:
         return
     if not c.connection.in_transaction:
         c.execute('BEGIN IMMEDIATE')
+    c.execute('CREATE TABLE IF NOT EXISTS object_ids(url TEXT PRIMARY KEY, content TEXT NOT NULL)')
+    c.execute('CREATE TABLE IF NOT EXISTS document_brands(url TEXT,token TEXT,label TEXT,PRIMARY KEY(url,token)) WITHOUT ROWID')
+    c.execute('CREATE INDEX IF NOT EXISTS brand_lookup ON document_brands(token,label)')
+    c.execute("""CREATE TRIGGER IF NOT EXISTS clear_facets AFTER DELETE ON cert_registry_documents
+                 BEGIN DELETE FROM document_brands WHERE url=OLD.url; DELETE FROM object_ids WHERE url=OLD.url; END""")
     c.execute("""CREATE TABLE IF NOT EXISTS object_scope(url TEXT PRIMARY KEY,kind TEXT,reason TEXT,tests TEXT,number TEXT)""")
     c.execute("""CREATE TABLE IF NOT EXISTS model_links(
         url TEXT, token TEXT, model TEXT, brand TEXT, maker TEXT, serial TEXT, evidence TEXT,
@@ -204,11 +250,12 @@ def directory(c,params,now):
     return dict(version=1,filters=f,page=page,pages=pages,total=total,items=result)
 
 
-def render(result):
+def render(result,labels_available=()):
     e=html.escape
     f=result['filters']
     names={'model':'Модель','brand':'Бренд','manufacturer':'Изготовитель','serial':'Серийный номер','subject':'Предмет испытаний'}
-    inputs=''.join(f'<label>{label}<input name="{k}" value="{e(f[k])}"></label>' for k,label in names.items())
+    lists={'brand':'list="brands" autocomplete="off"'}
+    inputs=''.join(f'<label>{label}<input name="{k}" value="{e(f[k])}" {lists.get(k,"")}></label>' for k,label in names.items())
     types=''.join(f'<option value="{k}" {"selected" if f["type"]==k else ""}>{v}</option>' for k,v in TYPES.items())
     cards=[]
     labels={'unknown':'нет данных','match':'совпадает','partial':'частичное совпадение','different':'другой номер',
@@ -232,7 +279,7 @@ def render(result):
     button{{background:#275f97;color:white}}a{{color:#225d92}}h2{{font-size:19px}}blockquote{{margin:12px 0;padding:12px;background:#edf5ff}}li{{font-weight:bold}}</style>
     <a href="./">← К документам</a><h1>Справочник моделей</h1>
     <p>Модель, бренд и вид объекта отбирают записи. Остальные поля сравниваются отдельно, чтобы показать расхождения. Сверьте партию, изделие и испытания с оригиналом. Распознавание может быть неполным.</p>
-    <form>{inputs}<label>Вид объекта<select name="type"><option value="">Все виды</option>{types}</select></label>
+    <form>{inputs}{brand_list(labels_available)}<label>Вид объекта<select name="type"><option value="">Все виды</option>{types}</select></label>
     <label><span><input type="checkbox" name="exact" value="1" {'checked' if f['exact']=='1' else ''}> Точная модель</span></label>
     <button>Проверить</button><a href="models">Сбросить</a></form>
     Найдено связей {result['total']} · Страница {result['page']} из {result['pages']} {nav}

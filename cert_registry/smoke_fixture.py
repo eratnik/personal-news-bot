@@ -43,6 +43,7 @@ with tempfile.TemporaryDirectory() as tmp:
         now, message = sync.tick(app.db, app.persist, fake_fetch, 24, 100, clock=lambda:now)
         assert 'Ошибка' not in message, message
     html = app.render({'model': ['U8F082'], 'manufacturer': ['smeg'], 'category': ['freezer']})
+    assert 'Найдено: 1.' in app.render(dict(brand=['SMEG'],identifier=['марка smeg'],manufacturer=['Smeg']))
     assert 'BY/112 03.13. 003.02 04296' in html and 'U8F082DF1' in html
     assert 'протокол испытаний' in html and 'Найдено: 1' in html
     assert 'Состояние синхронизации' in html and 'Действуют по известному статусу' in html

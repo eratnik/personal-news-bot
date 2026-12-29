@@ -954,6 +954,42 @@ class WorkerRecoveryTests(TestCase):
             tick(now)
         self.assertEqual(Delivery.objects.get(recipient=recipient).publication_id, new.pk)
 
+    def test_queued_delivery_waits_for_failed_rebuild_without_blocking_other_profiles(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from inventory.management.commands.b2b_worker import tick
+        now = timezone.now()
+        source = Source.objects.create(name='S', supplier='S')
+        product = Product.objects.create(code='P', name='P')
+        Offer.objects.create(source=source, product=product, source_code='P', price=100, quantity=1)
+        profile = PriceProfile.objects.create(name='Blocked', auto_publish=True)
+        other = PriceProfile.objects.create(name='Other', auto_publish=True)
+        old = publish_profile(profile.pk)
+        other_release = publish_profile(other.pk)
+        org = Organisation.objects.create(name='Blocked buyer', profile=profile)
+        other_org = Organisation.objects.create(name='Other buyer', profile=other)
+        recipient = MailRecipient.objects.create(organisation=org, email='one@example.test', mode='attachment')
+        other_recipient = MailRecipient.objects.create(organisation=other_org, email='two@example.test', mode='attachment')
+        blocked = Delivery.objects.create(recipient=recipient, publication=old, scheduled_for=now-timedelta(seconds=2))
+        ready = Delivery.objects.create(recipient=other_recipient, publication=other_release, scheduled_for=now-timedelta(seconds=1))
+        PublicationJob.objects.create(profile=profile, scheduled_for=now-timedelta(seconds=3), status='failed')
+        with patch('inventory.management.commands.b2b_worker.deliver') as send:
+            tick(now)
+            send.assert_called_once_with(ready.pk)
+        blocked.refresh_from_db()
+        self.assertEqual(blocked.status, 'pending')
+        Delivery.objects.filter(pk=ready.pk).update(status='sent')
+        new = publish_profile(profile.pk)
+        with patch('inventory.management.commands.b2b_worker.deliver') as send:
+            tick(now)
+            send.assert_not_called()
+            blocked.refresh_from_db()
+            self.assertEqual(blocked.status, 'skipped')
+            replacement = Delivery.objects.get(recipient=recipient, publication=new)
+            self.assertEqual(replacement.scheduled_for, blocked.scheduled_for)
+            tick(now)
+            send.assert_called_once_with(replacement.pk)
+
     def test_scheduled_delivery_uses_new_publication_once(self):
         from django.utils import timezone
         from inventory.management.commands.b2b_worker import MINSK, tick
@@ -970,6 +1006,7 @@ class WorkerRecoveryTests(TestCase):
             tick(now)
             first = Delivery.objects.get(recipient=recipient)
             self.assertNotEqual(first.publication_id, old.pk)
+            Delivery.objects.filter(pk=first.pk).update(status='sent')
             publish_profile(profile.pk)
             tick(now)
         self.assertEqual(Delivery.objects.filter(recipient=recipient).count(), 1)

@@ -4,11 +4,12 @@ from datetime import datetime, time as wall_time
 from zoneinfo import ZoneInfo
 from django.core.management.base import BaseCommand
 from django.db import close_old_connections, transaction
+from django.db.models import Exists, OuterRef, Q, Subquery
 from django.utils import timezone
 from inventory.delivery import deliver, queue_delivery
 from inventory.import_service import StaleSnapshotError, apply_snapshot, can_auto_apply, check_url
 from inventory.incoming_mail import poll_mailbox
-from inventory.models import Delivery, Mailbox, MailJob, MailRecipient, MaintenanceJob, PriceProfile, PublicationJob, Source, SourceJob
+from inventory.models import Delivery, Mailbox, MailJob, MailRecipient, MaintenanceJob, PriceProfile, Publication, PublicationJob, Source, SourceJob
 from inventory.sales import publish_profile
 from inventory.retention import prune_history
 
@@ -115,9 +116,31 @@ def tick(now=None):
             if job is None:
                 Delivery.objects.get_or_create(recipient=recipient, publication=latest, scheduled_for=target,
                                                defaults={'status': 'skipped'})
-    delivery = Delivery.objects.filter(status='pending', scheduled_for__lte=now).order_by('scheduled_for', 'id').first()
+    # A queued retry may predate a subsequent import. Hold it while its profile
+    # is rebuilding or needs attention, without blocking deliveries for others.
+    latest_published = Publication.objects.filter(profile_id=OuterRef('publication__profile_id'), status='published',
+                                                  published_at__isnull=False).order_by('-published_at', '-id')
+    blocking_jobs = PublicationJob.objects.filter(
+        profile_id=OuterRef('publication__profile_id'), scheduled_for__lte=now
+    ).filter(Q(status__in=['pending', 'running']) |
+             Q(status__in=['failed', 'review'], updated_at__gte=OuterRef('latest_published_at')))
+    delivery = (Delivery.objects.select_related('recipient__organisation__profile', 'publication')
+                .filter(status='pending', scheduled_for__lte=now, publication__published_at__isnull=False)
+                .annotate(latest_published_at=Subquery(latest_published.values('published_at')[:1]))
+                .annotate(rebuild_blocked=Exists(blocking_jobs)).filter(rebuild_blocked=False)
+                .order_by('scheduled_for', 'id').first())
     if delivery:
-        deliver(delivery.pk)
+        latest = (delivery.recipient.organisation.profile.publications.filter(status='published')
+                  .order_by('-published_at', '-id').first())
+        if latest and latest.pk != delivery.publication_id:
+            # Keep the original delivery in the audit trail and enqueue the
+            # current release for the same recipient and scheduled slot.
+            with transaction.atomic():
+                queue_delivery(delivery.recipient, latest, delivery.scheduled_for)
+                Delivery.objects.filter(pk=delivery.pk, status='pending').update(
+                    status='skipped', error='Заменён более новым выпуском')
+        else:
+            deliver(delivery.pk)
     with transaction.atomic():
         maintenance = MaintenanceJob.objects.select_for_update().filter(status='pending', scheduled_for__lte=now).order_by('scheduled_for', 'id').first()
         if maintenance:

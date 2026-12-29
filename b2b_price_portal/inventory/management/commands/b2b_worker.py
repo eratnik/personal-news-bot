@@ -30,10 +30,19 @@ def tick(now=None):
     maintenance_time = datetime.combine(local.date(), wall_time(3, 0), MINSK)
     if local >= maintenance_time:
         MaintenanceJob.objects.get_or_create(scheduled_for=maintenance_time)
-    for source in Source.objects.filter(active=True, scheduled_time__isnull=False).exclude(url=''):
-        target = datetime.combine(local.date(), source.scheduled_time, MINSK)
-        if local >= target:
+    for source in Source.objects.filter(active=True).exclude(url='').filter(
+            Q(poll_interval_minutes__isnull=False) | Q(scheduled_time__isnull=False)):
+        if source.poll_interval_minutes is not None:
+            interval = source.poll_interval_minutes
+            if not 5 <= interval <= 1440:
+                continue
+            seconds = interval * 60
+            target = datetime.fromtimestamp((int(now.timestamp()) // seconds) * seconds, ZoneInfo('UTC'))
             SourceJob.objects.get_or_create(source=source, scheduled_for=target)
+        else:
+            target = datetime.combine(local.date(), source.scheduled_time, MINSK)
+            if local >= target:
+                SourceJob.objects.get_or_create(source=source, scheduled_for=target)
     for mailbox in Mailbox.objects.filter(active=True).filter(
             Q(poll_interval_minutes__isnull=False) | Q(scheduled_time__isnull=False)):
         if mailbox.poll_interval_minutes is not None:

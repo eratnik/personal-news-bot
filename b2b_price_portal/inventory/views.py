@@ -386,6 +386,9 @@ class WorkspaceSourceSettingsForm(WorkspaceSourceForm):
     scheduled_time = forms.TimeField(label='Ежедневная проверка ссылки', required=False,
         widget=forms.TimeInput(format='%H:%M', attrs={'type': 'time'}),
         help_text='Время по Минску. Оставьте пустым, если файл поступает только по почте.')
+    poll_interval_minutes = forms.IntegerField(label='Проверять ссылку каждые, минут', required=False,
+        min_value=5, max_value=1440,
+        help_text='Например, 60 для проверки раз в час. Интервал имеет приоритет над ежедневным временем.')
     allowed_hosts = forms.CharField(label='Дополнительные домены для перенаправлений', required=False,
         widget=forms.Textarea(attrs={'rows': 3}),
         help_text='По одному домену в строке. Домен самой ссылки добавляется автоматически.')
@@ -427,7 +430,7 @@ def source_settings_version(source):
     import hashlib
     import json
     fields = ('name', 'supplier', 'url', 'allowed_hosts', 'active', 'use_source_code_for_product', 'price_purpose',
-              'max_age_hours', 'priority', 'scheduled_time', 'trusted_auto_create',
+              'max_age_hours', 'priority', 'scheduled_time', 'poll_interval_minutes', 'trusted_auto_create',
               'auto_create_without_manufacturer', 'price_change_limit', 'row_change_limit')
     payload = json.dumps([getattr(source, field) for field in fields], default=str, ensure_ascii=False,
                          separators=(',', ':'))
@@ -448,7 +451,8 @@ def workspace_source_settings(request, source_id):
         'trusted': source.trusted_auto_create, 'allow_unknown': source.auto_create_without_manufacturer,
         'active': source.active, 'own_catalogue': source.use_source_code_for_product,
         'price_purpose': source.price_purpose, 'max_age_hours': source.max_age_hours, 'priority': source.priority,
-        'scheduled_time': source.scheduled_time, 'allowed_hosts': '\n'.join(source.allowed_hosts),
+        'scheduled_time': source.scheduled_time, 'poll_interval_minutes': source.poll_interval_minutes,
+        'allowed_hosts': '\n'.join(source.allowed_hosts),
         'price_change_percent': (source.price_change_limit * 100).quantize(Decimal('0.01')),
         'row_change_percent': (source.row_change_limit * 100).quantize(Decimal('0.01'))}
     version = request.POST.get('settings_version', '') if request.method == 'POST' else source_settings_version(source)
@@ -474,12 +478,13 @@ def workspace_source_settings(request, source_id):
                 source.max_age_hours = data['max_age_hours']
                 source.priority = data['priority']
                 source.scheduled_time = data['scheduled_time']
+                source.poll_interval_minutes = data['poll_interval_minutes']
                 source.trusted_auto_create = data['trusted']
                 source.auto_create_without_manufacturer = data['allow_unknown']
                 source.price_change_limit = data['price_change_percent'] / 100
                 source.row_change_limit = data['row_change_percent'] / 100
                 source.save(update_fields=['name', 'supplier', 'url', 'allowed_hosts', 'active', 'max_age_hours',
-                    'priority', 'scheduled_time', 'trusted_auto_create', 'auto_create_without_manufacturer',
+                    'priority', 'scheduled_time', 'poll_interval_minutes', 'trusted_auto_create', 'auto_create_without_manufacturer',
                     'use_source_code_for_product', 'price_purpose', 'price_change_limit', 'row_change_limit'])
                 AuditEvent.objects.create(actor=request.user, event='source.settings_changed', reference=str(source.pk))
                 from .import_service import queue_profile_updates

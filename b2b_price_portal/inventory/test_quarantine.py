@@ -169,12 +169,14 @@ class QuarantineFlowTests(TestCase):
         payload = {'settings_version': self.client.get(url).context['settings_version'],
                    'name': 'Один', 'supplier': 'Один', 'active': 'on', 'trusted': 'on', 'own_catalogue': 'on',
                    'max_age_hours': '24', 'priority': '100', 'price_change_percent': '25', 'row_change_percent': '30',
-                   'url': 'https://example.com/price.xlsx', 'allowed_hosts': 'files.example.com', 'price_purpose': 'sale'}
+                   'url': 'https://example.com/price.xlsx', 'allowed_hosts': 'files.example.com', 'price_purpose': 'sale',
+                   'poll_interval_minutes': '60'}
         self.assertEqual(self.client.post(url, payload).status_code, 302)
         self.source.refresh_from_db()
         self.assertTrue(self.source.use_source_code_for_product)
         self.assertEqual(self.source.price_purpose, 'sale')
         self.assertEqual(self.source.price_change_limit, Decimal('0.25'))
+        self.assertEqual(self.source.poll_interval_minutes, 60)
         self.assertEqual(self.source.allowed_hosts, ['example.com', 'files.example.com'])
         bad = {**payload, 'url': 'https://example.com:8443/price.xlsx'}
         self.assertEqual(self.client.post(url, bad).status_code, 200)
@@ -184,6 +186,10 @@ class QuarantineFlowTests(TestCase):
         self.source.refresh_from_db()
         self.assertTrue(self.source.trusted_auto_create)
         current = self.client.get(url).context['settings_version']
+        self.assertContains(self.client.post(url, {**payload, 'settings_version': current, 'poll_interval_minutes': '4'}),
+                            'Убедитесь, что это значение больше либо равно 5')
+        self.source.refresh_from_db()
+        self.assertEqual(self.source.poll_interval_minutes, 60)
         response = self.client.post(url, {**payload, 'settings_version': current, 'allowed_hosts': 'files.example.com:443'})
         self.assertContains(response, 'Укажите домены без протокола')
         self.source.refresh_from_db()

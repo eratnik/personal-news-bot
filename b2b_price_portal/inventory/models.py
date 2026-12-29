@@ -103,6 +103,9 @@ class Source(models.Model):
     url_template = models.ForeignKey('SourceTemplate', null=True, blank=True, on_delete=models.PROTECT,
                                      related_name='+')
     scheduled_time = models.TimeField('Ежедневная проверка', null=True, blank=True)
+    poll_interval_minutes = models.PositiveIntegerField('Проверять ссылку каждые, минут', null=True, blank=True,
+        validators=[MinValueValidator(5), MaxValueValidator(1440)],
+        help_text='От 5 до 1440 минут. Если задано, интервал используется вместо ежедневного времени.')
     row_change_limit = models.DecimalField('Допустимое изменение числа строк, доля', max_digits=6, decimal_places=4, default='0.30')
     price_change_limit = models.DecimalField('Порог карантина цен, доля', max_digits=6, decimal_places=4, default='0.50',
         help_text='Например, 0,50 означает отклонение на 50%. Цена выше порога отправляется на проверку.')

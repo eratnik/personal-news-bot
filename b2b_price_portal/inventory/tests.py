@@ -843,6 +843,23 @@ class RegistrationTests(TestCase):
 
 
 class WorkerRecoveryTests(TestCase):
+    def test_source_interval_schedules_once_per_slot_and_keeps_daily_sources(self):
+        from datetime import datetime, timedelta, time as wall_time, timezone as utc
+        from inventory.management.commands.b2b_worker import tick
+        now = datetime(2026, 12, 3, 10, 5, tzinfo=utc.utc)
+        hourly = Source.objects.create(name='Часто', supplier='S', url='https://example.test/a.xlsx',
+                                       poll_interval_minutes=60, scheduled_time=wall_time(0, 0))
+        daily = Source.objects.create(name='Ежедневно', supplier='S', url='https://example.test/b.xlsx',
+                                      scheduled_time=wall_time(0, 0))
+        Source.objects.create(name='Без ссылки', supplier='S', poll_interval_minutes=60)
+        run = type('Run', (), {'status': 'applied'})()
+        with patch('inventory.management.commands.b2b_worker.check_url', return_value=(run, False)):
+            for moment in (now, now, now + timedelta(minutes=10), now + timedelta(minutes=60)):
+                tick(moment)
+        self.assertEqual(SourceJob.objects.filter(source=hourly).count(), 2)
+        self.assertEqual(SourceJob.objects.filter(source=daily).count(), 1)
+        self.assertEqual(SourceJob.objects.count(), 3)
+
     def test_mail_interval_checks_current_slot_once_and_keeps_daily_schedule(self):
         from datetime import datetime, timedelta, time as wall_time, timezone as utc
         from inventory.management.commands.b2b_worker import tick

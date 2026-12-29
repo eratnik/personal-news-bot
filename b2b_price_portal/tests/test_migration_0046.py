@@ -41,7 +41,7 @@ Organisation = old.get_model('inventory', 'Organisation')
 MailRecipient = old.get_model('inventory', 'MailRecipient')
 Mailbox = old.get_model('inventory', 'Mailbox')
 MailFilter = old.get_model('inventory', 'MailFilter')
-source = Source.objects.create(name='Existing', supplier='Existing')
+source = Source.objects.create(name='Existing', supplier='Existing', scheduled_time=time(8, 0))
 product = Product.objects.create(code='P1', name='Existing')
 SourceMatch.objects.create(source=source, source_code='S1', product=product)
 Offer.objects.create(source=source, source_code='S1', product=product, price=100, quantity=3)
@@ -60,13 +60,15 @@ pending_job = PublicationJob.objects.create(profile=pending_profile,
                                               scheduled_for=timezone.now() + timedelta(hours=1))
 executor = MigrationExecutor(connection)
 executor.migrate(executor.loader.graph.leaf_nodes())
-from inventory.models import (Offer, SourceMatch, PriceProfile, PublicationJob, PriceQuarantine,
+from inventory.models import (Offer, Source, SourceMatch, PriceProfile, PublicationJob, PriceQuarantine,
                               MailRecipient, Mailbox, MailFilter)
 assert Offer.objects.get(source_code='S1').price == 100
 assert SourceMatch.objects.get(source_code='S1').product.code == 'P1'
 assert PriceProfile.objects.get(pk=profile.pk).auto_publish is True
 assert PublicationJob.objects.filter(profile_id=profile.pk, status='pending').count() == 1
 assert PriceQuarantine.objects.count() == 0
+assert Source.objects.get(pk=source.pk).scheduled_time == time(8, 0)
+assert Source.objects.get(pk=source.pk).poll_interval_minutes is None
 assert PriceProfile.objects.get(pk=profile.pk).allowed_sources.filter(pk=source.pk).exists()
 assert MailRecipient.objects.get(pk=recipient.pk).scheduled_time == time(10, 30)
 assert Mailbox.objects.get(pk=mailbox.pk).password_env == 'B2B_IMAP_TEST'

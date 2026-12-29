@@ -195,13 +195,34 @@ class QuarantineFlowTests(TestCase):
         mailbox = Mailbox.objects.create(name='Приём', host='mail.example', username='u', password_env='B2B_IMAP_TEST')
         item = MailMessage.objects.create(mailbox=mailbox, uidvalidity='1', uid='1', status='review',
             detail='Ошибка проверки вложения', received_at=timezone.now())
-        self.assertContains(self.client.get(reverse('staff_workspace')), 'Ошибки вложений: 1')
+        self.assertContains(self.client.get(reverse('staff_workspace')), 'Письма требуют проверки: 1')
         self.assertContains(self.client.get(reverse('workspace_mail_log', args=['unrecognized'])), 'Отметить проверенным')
         self.client.post(reverse('workspace_mail_acknowledge', args=[item.pk]))
         item.refresh_from_db()
         self.assertTrue(item.acknowledged)
-        self.assertNotContains(self.client.get(reverse('staff_workspace')), 'Ошибки вложений: 1')
+        self.assertNotContains(self.client.get(reverse('staff_workspace')), 'Письма требуют проверки: 1')
         self.assertTrue(MailMessage.objects.filter(pk=item.pk).exists())
+
+    def test_mail_import_error_and_ambiguous_message_are_visible_on_dashboard(self):
+        from .models import Mailbox, MailMessage
+        from django.utils import timezone
+        mailbox = Mailbox.objects.create(name='Приём', host='mail.example', username='u', password_env='B2B_IMAP_TEST')
+        run = ImportRun.objects.create(source=self.source, content_hash='b' * 64, status='error',
+                                       errors=[{'row': 1, 'error': 'Повреждённый файл'}])
+        MailMessage.objects.create(mailbox=mailbox, uidvalidity='1', uid='1', status='error',
+                                   import_run=run, received_at=timezone.now())
+        ambiguous = MailMessage.objects.create(mailbox=mailbox, uidvalidity='1', uid='2', status='review',
+            detail='Неоднозначный источник или вложение', received_at=timezone.now())
+        response = self.client.get(reverse('staff_workspace'))
+        self.assertContains(response, 'Прайсы из писем требуют проверки: 1')
+        self.assertContains(response, 'Письма требуют проверки: 1')
+        self.assertContains(self.client.get(reverse('workspace_mail_log', args=['processed'])), 'ошибка загрузки')
+        self.assertContains(self.client.get(reverse('workspace_mail_log', args=['unrecognized'])), 'Отметить проверенным')
+        self.client.post(reverse('workspace_mail_acknowledge', args=[ambiguous.pk]))
+        ambiguous.refresh_from_db()
+        self.assertTrue(ambiguous.acknowledged)
+        self.assertNotContains(self.client.get(reverse('staff_workspace')), 'Письма требуют проверки: 1')
+        self.assertTrue(MailMessage.objects.filter(pk=ambiguous.pk).exists())
 
     def test_empty_safe_release_is_not_sent(self):
         from .delivery import deliver

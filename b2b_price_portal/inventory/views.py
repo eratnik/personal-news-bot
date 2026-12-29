@@ -105,9 +105,9 @@ def staff_workspace(request, section='sources'):
         context['failed_jobs_count'] = failed_jobs
         if request.user.has_perm('inventory.view_mailmessage'):
             context['mail_attention_count'] = MailMessage.objects.filter(status='review', import_run__isnull=True,
-                detail='Ошибка проверки вложения', acknowledged=False).count()
+                acknowledged=False).count()
             latest = ImportRun.objects.filter(source_id=OuterRef('import_run__source_id'), status='applied').order_by('-applied_at', '-pk')
-            unresolved_mail = MailMessage.objects.filter(status='review', import_run__isnull=False,
+            unresolved_mail = MailMessage.objects.filter(status__in=['review', 'error'], import_run__isnull=False,
                 import_run__source__active=True).exclude(
                 detail='Письмо получено не позже последнего применённого прайса; требуется проверка').annotate(
                     latest_applied=Subquery(latest.values('applied_at')[:1])).filter(
@@ -303,8 +303,7 @@ def workspace_mail_acknowledge(request, message_id):
     from .models import MailMessage
     if not request.user.has_perm('inventory.change_mailmessage'):
         raise PermissionDenied
-    item = get_object_or_404(MailMessage, pk=message_id, status='review', import_run__isnull=True,
-                             detail='Ошибка проверки вложения')
+    item = get_object_or_404(MailMessage, pk=message_id, status='review', import_run__isnull=True)
     if not item.acknowledged:
         item.acknowledged = True
         item.save(update_fields=['acknowledged'])

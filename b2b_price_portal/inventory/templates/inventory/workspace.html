@@ -22,7 +22,7 @@ select{font:inherit;padding:8px;border:1px solid #cddadd;border-radius:5px;backg
 {% if quarantine_count %}<a href="{% url 'workspace_quarantine' %}">Цены на проверке: {{ quarantine_count }} →</a>{% endif %}
 {% if error_import_count %}<a href="{% url 'workspace_review' %}">Файлы требуют проверки: {{ error_import_count }} →</a>{% endif %}
 {% if mail_review_count %}<a href="{% url 'workspace_mail_log' 'processed' %}">Прайсы из писем требуют проверки: {{ mail_review_count }} →</a>{% endif %}
-{% if mail_attention_count %}<a href="{% url 'workspace_mail_log' 'unrecognized' %}">Ошибки вложений: {{ mail_attention_count }} →</a>{% endif %}
+{% if mail_attention_count %}<a href="{% url 'workspace_mail_log' 'unrecognized' %}">Письма требуют проверки: {{ mail_attention_count }} →</a>{% endif %}
 {% if failed_jobs_count %}<a href="{% url 'staff_status' %}">Ошибки фоновых заданий: {{ failed_jobs_count }} →</a>{% endif %}</div>
 <p style="min-height:0;margin:6px 0 0">Корректные данные обрабатываются автоматически. Откройте задачу, чтобы проверить причину.</p></section>{% endif %}
 <div class="heading"><div><h1>Прайсы поставщиков</h1><p class="hint">Импорт, состояние источников и задачи, требующие проверки.</p></div>{% if perms.inventory.add_source %}<a class="button" href="{% url 'workspace_source_create' %}">＋ Добавить источник</a>{% endif %}</div>

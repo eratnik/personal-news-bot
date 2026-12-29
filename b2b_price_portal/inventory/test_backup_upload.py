@@ -76,11 +76,26 @@ class BackupStagingTests(TestCase):
         content = archive_with_database(self.tmp.name)
         with patch.dict(os.environ, {'B2B_DATA_DIR': self.tmp.name}):
             self.assertEqual(self.client.post(reverse('staff_backup_upload'), {'backup': self.upload(content)}).status_code, 403)
+            self.assertEqual(self.client.post(reverse('staff_backup_upload'), {'backup': self.upload(content)},
+                HTTP_X_INGRESS_PATH='/api/hassio_ingress/forgedtoken').status_code, 403)
             employee = get_user_model().objects.create_user('employee', password='synthetic-password', is_staff=True)
             self.client.force_login(employee)
             self.assertEqual(self.client.post(reverse('staff_backup_upload'), {'backup': self.upload(content)},
                                               **{'b2b.trusted_ingress': True}).status_code, 403)
         self.assertFalse((Path(self.tmp.name) / 'backups').exists())
+
+    def test_backup_form_shown_only_via_ingress(self):
+        with patch.dict(os.environ, {'B2B_DATA_DIR': self.tmp.name}):
+            public = self.client.get(reverse('staff_backups'))
+            ingress = self.client.get(reverse('staff_backups'), **{'b2b.trusted_ingress': True})
+        self.assertNotContains(public, 'Проверить и сохранить')
+        self.assertContains(ingress, 'Проверить и сохранить')
+
+    def test_missing_ancestor_migrations_are_rejected(self):
+        content = archive_with_database(self.tmp.name, migration='0042_mailbox_import_since_and_mailmessage_metadata')
+        with self.assertRaisesMessage(ValueError, 'История миграций базы неполная'):
+            stage_database_archive(self.upload(content), self.tmp.name)
+        self.assertFalse(list((Path(self.tmp.name) / 'backups').iterdir()))
 
     def test_csrf_required_for_ingress_upload(self):
         client = Client(enforce_csrf_checks=True)

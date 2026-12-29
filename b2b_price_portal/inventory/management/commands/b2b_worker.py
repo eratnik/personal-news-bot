@@ -104,6 +104,13 @@ def tick(now=None):
             continue
         latest = profile.publications.filter(status='published').order_by('-published_at', '-id').first()
         if latest:
+            # Do not silently send an older release after a failed or interrupted
+            # rebuild. A newer successful publication (including a manual one)
+            # clears the block without modifying the audit history.
+            if latest.published_at is None or PublicationJob.objects.filter(profile=profile, status__in=['failed', 'review'],
+                                             updated_at__gte=latest.published_at,
+                                             scheduled_for__lte=now).exists():
+                continue
             job, _ = queue_delivery(recipient, latest, target)
             if job is None:
                 Delivery.objects.get_or_create(recipient=recipient, publication=latest, scheduled_for=target,

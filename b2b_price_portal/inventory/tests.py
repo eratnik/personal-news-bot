@@ -923,6 +923,37 @@ class WorkerRecoveryTests(TestCase):
             tick(now)
         self.assertTrue(Delivery.objects.filter(recipient=recipient).exists())
 
+    def test_failed_or_interrupted_publication_blocks_old_scheduled_delivery_until_rebuilt(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from inventory.management.commands.b2b_worker import MINSK, tick
+        now = timezone.now()
+        scheduled = now.astimezone(MINSK).time().replace(tzinfo=None, microsecond=0)
+        source = Source.objects.create(name='S', supplier='S')
+        product = Product.objects.create(code='P', name='P')
+        Offer.objects.create(source=source, product=product, source_code='P', price=100, quantity=1)
+        profile = PriceProfile.objects.create(name='P', auto_publish=True)
+        old = publish_profile(profile.pk)
+        org = Organisation.objects.create(name='O', profile=profile)
+        recipient = MailRecipient.objects.create(organisation=org, email='buyer@example.test', mode='attachment', scheduled_time=scheduled)
+        job = PublicationJob.objects.create(profile=profile, scheduled_for=now-timedelta(seconds=1))
+        with patch('inventory.management.commands.b2b_worker.publish_profile', side_effect=ValueError('bad price')), \
+             patch('inventory.management.commands.b2b_worker.deliver') as send:
+            tick(now)
+            job.refresh_from_db()
+            self.assertEqual(job.status, 'failed')
+            self.assertFalse(Delivery.objects.filter(recipient=recipient).exists())
+            send.assert_not_called()
+            job.status = 'review'
+            job.save(update_fields=['status', 'updated_at'])
+            tick(now)
+            self.assertFalse(Delivery.objects.filter(recipient=recipient).exists())
+        new = publish_profile(profile.pk)
+        self.assertNotEqual(new.pk, old.pk)
+        with patch('inventory.management.commands.b2b_worker.deliver'):
+            tick(now)
+        self.assertEqual(Delivery.objects.get(recipient=recipient).publication_id, new.pk)
+
     def test_scheduled_delivery_uses_new_publication_once(self):
         from django.utils import timezone
         from inventory.management.commands.b2b_worker import MINSK, tick

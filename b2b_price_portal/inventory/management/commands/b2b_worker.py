@@ -151,7 +151,8 @@ def tick(now=None):
     if delivery:
         latest = (delivery.recipient.organisation.profile.publications.filter(status='published')
                   .order_by('-published_at', '-id').first())
-        if latest and latest.pk != delivery.publication_id:
+        if (delivery.recipient.active and delivery.recipient.organisation.active and latest and
+                latest.pk != delivery.publication_id):
             # Keep the original delivery in the audit trail and enqueue the
             # current release for the same recipient and scheduled slot.
             with transaction.atomic():

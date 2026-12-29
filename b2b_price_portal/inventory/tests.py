@@ -1032,6 +1032,24 @@ class WorkerRecoveryTests(TestCase):
             tick(now)
             send.assert_called_once_with(replacement.pk)
 
+    def test_disabled_recipient_with_old_queued_release_does_not_block_queue(self):
+        from django.utils import timezone
+        from inventory.management.commands.b2b_worker import tick
+        now = timezone.now()
+        source = Source.objects.create(name='S', supplier='S')
+        product = Product.objects.create(code='P', name='P')
+        Offer.objects.create(source=source, product=product, source_code='P', price=100, quantity=1)
+        profile = PriceProfile.objects.create(name='P')
+        old = publish_profile(profile.pk)
+        org = Organisation.objects.create(name='O', profile=profile)
+        recipient = MailRecipient.objects.create(organisation=org, email='buyer@example.test', mode='attachment', active=False)
+        delivery = Delivery.objects.create(recipient=recipient, publication=old, scheduled_for=now)
+        publish_profile(profile.pk)
+        tick(now)
+        delivery.refresh_from_db()
+        self.assertEqual(delivery.status, 'failed')
+        self.assertIn('недоступен', delivery.error)
+
     def test_scheduled_delivery_uses_new_publication_once(self):
         from django.utils import timezone
         from inventory.management.commands.b2b_worker import MINSK, tick

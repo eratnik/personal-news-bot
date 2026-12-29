@@ -843,6 +843,31 @@ class RegistrationTests(TestCase):
 
 
 class WorkerRecoveryTests(TestCase):
+    def test_mail_interval_checks_current_slot_once_and_keeps_daily_schedule(self):
+        from datetime import datetime, timedelta, time as wall_time, timezone as utc
+        from inventory.management.commands.b2b_worker import tick
+        now = datetime(2026, 12, 3, 10, 5, tzinfo=utc.utc)
+        interval = Mailbox.objects.create(name='Часто', host='imap.example.test', username='u',
+                                          password_env='B2B_IMAP_TEST', poll_interval_minutes=60,
+                                          scheduled_time=wall_time(0, 0))
+        daily = Mailbox.objects.create(name='Ежедневно', host='imap.example.test', username='u',
+                                       password_env='B2B_IMAP_TEST', scheduled_time=wall_time(0, 0))
+        with patch('inventory.management.commands.b2b_worker.poll_mailbox', return_value=0):
+            for moment in (now, now, now + timedelta(minutes=10), now + timedelta(minutes=60)):
+                tick(moment)
+        self.assertEqual(MailJob.objects.filter(mailbox=interval).count(), 2)
+        self.assertEqual(MailJob.objects.filter(mailbox=daily).count(), 1)
+
+    def test_new_mailbox_form_suggests_hourly_polling_and_validates_interval(self):
+        self.client.force_login(get_user_model().objects.create_superuser('mail-admin', password='test-password'))
+        response = self.client.get(reverse('admin:inventory_mailbox_add'))
+        self.assertEqual(response.context['adminform'].form['poll_interval_minutes'].value(), 60)
+        response = self.client.post(reverse('admin:inventory_mailbox_add'), {
+            'name': 'Почта', 'host': 'imap.example.test', 'port': '993', 'username': 'u',
+            'password_env': 'B2B_IMAP_TEST', 'folder': 'INBOX', 'active': 'on', 'poll_interval_minutes': '1'})
+        self.assertContains(response, '5')
+        self.assertFalse(Mailbox.objects.filter(name='Почта').exists())
+
     def test_only_staff_with_change_permission_can_retry_failed_jobs(self):
         from django.contrib.auth.models import Permission
         from django.utils import timezone

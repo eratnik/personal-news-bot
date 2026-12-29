@@ -51,7 +51,8 @@ organisation = Organisation.objects.create(name='Existing client', profile=profi
 recipient = MailRecipient.objects.create(organisation=organisation, email='client@example.invalid',
                                          mode='attachment', scheduled_time=time(10, 30))
 mailbox = Mailbox.objects.create(name='Existing mailbox', host='mail.example.invalid',
-                                 username='prices@example.invalid', password_env='B2B_IMAP_TEST')
+                                 username='prices@example.invalid', password_env='B2B_IMAP_TEST',
+                                 scheduled_time=time(9, 0))
 mail_filter = MailFilter.objects.create(mailbox=mailbox, source=source, sender='supplier@example.invalid',
                                         subject_contains='Минск SM')
 pending_profile = PriceProfile.objects.create(name='Profile with pending job', auto_publish=False)
@@ -69,6 +70,8 @@ assert PriceQuarantine.objects.count() == 0
 assert PriceProfile.objects.get(pk=profile.pk).allowed_sources.filter(pk=source.pk).exists()
 assert MailRecipient.objects.get(pk=recipient.pk).scheduled_time == time(10, 30)
 assert Mailbox.objects.get(pk=mailbox.pk).password_env == 'B2B_IMAP_TEST'
+assert Mailbox.objects.get(pk=mailbox.pk).scheduled_time == time(9, 0)
+assert Mailbox.objects.get(pk=mailbox.pk).poll_interval_minutes is None
 assert MailFilter.objects.get(pk=mail_filter.pk).subject_contains == 'Минск SM'
 assert PriceProfile.objects.get(pk=pending_profile.pk).auto_publish is True
 assert list(PublicationJob.objects.filter(profile_id=pending_profile.pk, status='pending')

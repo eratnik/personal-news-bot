@@ -1,6 +1,6 @@
 from django.db import models
 from django.conf import settings
-from django.core.validators import RegexValidator
+from django.core.validators import RegexValidator, MinValueValidator, MaxValueValidator
 from django.utils import timezone
 
 
@@ -465,6 +465,9 @@ class Mailbox(models.Model):
     folder = models.CharField('Папка', max_length=200, default='INBOX')
     active = models.BooleanField('Активен', default=True)
     scheduled_time = models.TimeField('Ежедневная проверка', null=True, blank=True)
+    poll_interval_minutes = models.PositiveIntegerField('Проверять каждые, минут', null=True, blank=True,
+        validators=[MinValueValidator(5), MaxValueValidator(1440)],
+        help_text='От 5 до 1440 минут. Если задано, интервал используется вместо ежедневного времени.')
     import_since = models.DateTimeField('Получать письма начиная с', default=timezone.now, editable=False)
 
     class Meta:

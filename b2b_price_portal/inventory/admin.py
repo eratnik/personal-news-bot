@@ -720,13 +720,16 @@ admin.site.register(SourceCategoryMap)
 admin.site.register(SourceTemplate)
 @admin.register(Mailbox)
 class MailboxAdmin(admin.ModelAdmin):
-    list_display = ('name', 'username', 'host', 'active', 'scheduled_time')
+    list_display = ('name', 'username', 'host', 'active', 'poll_interval_minutes', 'scheduled_time')
     fieldsets = (
         ('Подключение для получения прайсов', {'fields': ('name', 'host', 'port', 'username', 'password_env', 'folder'),
          'description': 'Пароль хранится в настройках приложения Home Assistant; здесь указывается только имя секрета.'}),
-        ('Автоматическая проверка', {'fields': ('active', 'scheduled_time'),
-         'description': 'При пустом времени автоматическая проверка не запускается. Время указывается по Минску.'}),
+        ('Автоматическая проверка', {'fields': ('active', 'poll_interval_minutes', 'scheduled_time'),
+         'description': 'Интервал имеет приоритет над ежедневным временем. Если оба поля пусты, автоматическая проверка выключена. Время — по Минску.'}),
     )
+
+    def get_changeform_initial_data(self, request):
+        return {**super().get_changeform_initial_data(request), 'poll_interval_minutes': 60}
 
 
 @admin.register(MailFilter)

@@ -34,10 +34,20 @@ def tick(now=None):
         target = datetime.combine(local.date(), source.scheduled_time, MINSK)
         if local >= target:
             SourceJob.objects.get_or_create(source=source, scheduled_for=target)
-    for mailbox in Mailbox.objects.filter(active=True, scheduled_time__isnull=False):
-        target = datetime.combine(local.date(), mailbox.scheduled_time, MINSK)
-        if local >= target:
+    for mailbox in Mailbox.objects.filter(active=True).filter(
+            Q(poll_interval_minutes__isnull=False) | Q(scheduled_time__isnull=False)):
+        if mailbox.poll_interval_minutes is not None:
+            # One current slot only: a restart does not enqueue a backlog.
+            interval = mailbox.poll_interval_minutes
+            if not 5 <= interval <= 1440:
+                continue
+            seconds = interval * 60
+            target = datetime.fromtimestamp((int(now.timestamp()) // seconds) * seconds, ZoneInfo('UTC'))
             MailJob.objects.get_or_create(mailbox=mailbox, scheduled_for=target)
+        else:
+            target = datetime.combine(local.date(), mailbox.scheduled_time, MINSK)
+            if local >= target:
+                MailJob.objects.get_or_create(mailbox=mailbox, scheduled_for=target)
     for profile in PriceProfile.objects.filter(auto_publish=True, scheduled_time__isnull=False):
         target = datetime.combine(local.date(), profile.scheduled_time, MINSK)
         if local >= target and profile.publications.filter(status='published').exists():

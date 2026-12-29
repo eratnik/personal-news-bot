@@ -1,4 +1,6 @@
 import sys
+import json
+import hashlib
 import tempfile
 import time
 import unittest
@@ -19,6 +21,38 @@ class PriceObservationsTests(unittest.TestCase):
     def tearDown(self):
         monitor.DATA, monitor.OPTIONS = self.old_data, self.old_options
         self.tmp.cleanup()
+
+    def test_positive_numeric_stock_overrides_unavailable_status(self):
+        raw = json.dumps({'products': [
+            {'id': 'SKU', 'name': 'Товар', 'priceId': 'a', 'origPriceWRate': 90,
+             'stock': 3, 'inStock': 0,
+             'extraPrices': [{'priceId': 'b', 'origPriceWRate': 80, 'stock': 0, 'inStock': 0},
+                             {'priceId': 'c', 'origPriceWRate': 70, 'inStock': 0}]}]}).encode()
+        with monitor.database() as db:
+            db.execute("INSERT INTO watch VALUES('SKU','Товар',10000,'buy')")
+        monitor.ingest(raw)
+        with monitor.database() as db:
+            row = monitor.results(db)[0]
+            self.assertEqual((row['buy'], row['low_90']), (9000, 9000))
+            self.assertEqual(row['buy_suppliers'], ['a'])
+            self.assertEqual(monitor.decision(row)[0], 'Цель достигнута')
+            self.assertEqual(sorted(x['stock'] for x in db.execute('SELECT stock FROM offers')), [0, 0, 3])
+
+    def test_existing_feed_is_reprocessed_after_rule_change(self):
+        raw = json.dumps({'products': [{'id': 'SKU', 'priceId': 'a',
+            'origPriceWRate': 90, 'stock': 3, 'inStock': 0}]}).encode()
+        with monitor.database() as db:
+            db.execute("INSERT INTO watch VALUES('SKU','Товар',NULL,'buy')")
+            db.execute("INSERT INTO snapshots VALUES(1,?,?,'')", (hashlib.sha256(raw).hexdigest(), int(time.time())))
+            db.execute("INSERT INTO sources VALUES('a','a','supplier')")
+            db.execute("INSERT INTO offers VALUES(1,'SKU','a',NULL,9000,0)")
+        monitor.ingest(raw)
+        with monitor.database() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM snapshots').fetchone()[0], 2)
+            self.assertEqual(monitor.results(db)[0]['buy'], 9000)
+        monitor.ingest(raw)
+        with monitor.database() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM snapshots').fetchone()[0], 2)
 
     def test_unchanged_feed_observations_keep_minimum_and_actual_days(self):
         now = int(time.time())

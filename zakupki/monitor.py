@@ -525,7 +525,7 @@ def parse(raw, feed_role, currency):
             stock = offer.get("stock")
             stock = int(stock) if str(stock).isdigit() else None
             available = offer.get("inStock")
-            if available is not None and str(available) != "1":
+            if available is not None and str(available) != "1" and not (stock is not None and stock > 0):
                 stock = 0
             retail = money(offer.get("price"))
             cost = money(offer.get("origPriceWRate"))
@@ -543,7 +543,8 @@ def offer_priority(row):
 
 
 def ingest(raw):
-    digest = hashlib.sha256(raw).hexdigest()
+    # A parser version prefix forces one fresh snapshot after availability rules change.
+    digest = hashlib.sha256(b"supplier-stock-v2\0" + raw).hexdigest()
     generated, sources, offers, names = parse(raw, OPTIONS.get("feed_role", "unassigned"),
                                               OPTIONS.get("currency", "BYN"))
     now = int(time.time())

@@ -10,6 +10,11 @@ from .models import (AuditEvent, CustomerOrder, CustomerOrderLine, ExchangeRate,
 
 
 def offer_is_fresh(offer, now):
+    if not offer.available or not offer.source.active:
+        return False
+    quarantine = getattr(offer, 'quarantine', None)
+    if quarantine and quarantine.pending:
+        return False
     checked = offer.source.last_successful_url_check
     freshness = max(offer.updated_at, checked) if checked else offer.updated_at
     return offer.available and offer.source.active and freshness >= now - timedelta(hours=offer.source.max_age_hours)
@@ -19,7 +24,7 @@ def offer_is_fresh(offer, now):
 def prepare_profile(profile_id):
     profile = PriceProfile.objects.select_for_update().get(pk=profile_id)
     now = timezone.now()
-    offers = Offer.objects.select_related('source', 'product', 'product__category').all()
+    offers = Offer.objects.select_related('source', 'product', 'product__category', 'quarantine').all()
     allowed_source_ids = set(profile.allowed_sources.values_list('id', flat=True))
     source_priorities = dict(profile.source_priorities.values_list('source_id', 'priority'))
     allowed_category_ids = set(profile.allowed_categories.values_list('id', flat=True))
@@ -82,8 +87,9 @@ def prepare_profile(profile_id):
             else:
                 eligible.append(offer)
         candidates = [PricingOffer(id=o.id, supplier_id=o.source_id, priority=source_priorities.get(o.source_id, o.source.priority),
-                       price=o.price, quantity=(Decimal('1') if o.quantity is None and o.stock_status == 'available'
-                                                and profile.show_unquantified_available else o.quantity),
+                       price=o.price, quantity=(Decimal('1') if o.quantity is None and
+                                                (o.stock_status == 'positive' or
+                                                 (o.stock_status == 'available' and profile.show_unquantified_available)) else o.quantity),
                        rate_to_byn=rates.get(o.currency.upper()),
                        vat_included=o.vat_included, vat_rate=o.vat_rate,
                        units_per_price=o.units_per_price, fresh=offer_is_fresh(o, now))
@@ -95,8 +101,9 @@ def prepare_profile(profile_id):
         has_cost = selected is not None
         if selected is None and profile.allow_sale_without_cost and profile.minimum_margin is None:
             sale_candidates = [PricingOffer(id=o.id, supplier_id=o.source_id, priority=source_priorities.get(o.source_id, o.source.priority),
-                               price=o.price, quantity=(Decimal('1') if o.quantity is None and o.stock_status == 'available'
-                               and profile.show_unquantified_available else o.quantity),
+                               price=o.price, quantity=(Decimal('1') if o.quantity is None and
+                               (o.stock_status == 'positive' or
+                                (o.stock_status == 'available' and profile.show_unquantified_available)) else o.quantity),
                                rate_to_byn=rates.get(o.currency.upper()), vat_included=o.vat_included,
                                vat_rate=o.vat_rate, units_per_price=o.units_per_price, fresh=offer_is_fresh(o, now))
                                for o in group if o.source.price_purpose == 'sale' and o.available and o.source.active
@@ -171,7 +178,7 @@ def prepare_profile(profile_id):
                                     'fixed': str(applied.fixed) if applied.fixed is not None else None},
                      pricing_rule_id=applied.id if applied.id > 0 else None,
                      category=offer.product.category.name if offer.product.category else '', price=price,
-                     quantity=offer.quantity, pack_size=offer.pack_size, expected_date=offer.expected_date,
+                     quantity=offer.quantity, on_order=offer.on_order, pack_size=offer.pack_size, expected_date=offer.expected_date,
                      requires_confirmation=offer.quantity is None,
                      allow_unquantified_order=profile.allow_unquantified_order if offer.quantity is None else False))
         dependency_map[product_id] = line_dependencies
@@ -198,7 +205,7 @@ def publish_draft(publication_id, actor=None):
     if not publication.lines.exists():
         raise ValueError('Нет допустимых предложений для публикации; проверьте диагностику черновика')
     now = timezone.now()
-    for line in publication.lines.select_related('offer__source').prefetch_related('dependencies__offer__source').iterator(chunk_size=500):
+    for line in publication.lines.select_related('offer__source', 'offer__quarantine').prefetch_related('dependencies__offer__source', 'dependencies__offer__quarantine').iterator(chunk_size=500):
         if not offer_is_fresh(line.offer, now) or line.offer.updated_at != line.offer_updated_at:
             raise ValueError('Исходные предложения изменились; подготовьте новый черновик')
         if any(not offer_is_fresh(dep.offer, now) or dep.offer.updated_at != dep.offer_updated_at
@@ -234,7 +241,7 @@ def _place_order(organisation, publication_id, idempotency_key, address, contact
         raise ValueError('Прайс изменился: требуется повторное подтверждение')
     if latest.published_at < now - timedelta(hours=profile.maximum_age_hours):
         raise ValueError('Прайс устарел')
-    lines = list(latest.lines.select_related('offer', 'offer__source').prefetch_related('dependencies__offer__source').filter(pk__in=quantities))
+    lines = list(latest.lines.select_related('offer', 'offer__source', 'offer__quarantine').prefetch_related('dependencies__offer__source', 'dependencies__offer__quarantine').filter(pk__in=quantities))
     if len(lines) != len(quantities):
         raise ValueError('Товар отсутствует в публикации')
     total = Decimal('0')
@@ -246,7 +253,7 @@ def _place_order(organisation, publication_id, idempotency_key, address, contact
                 amount.as_tuple().exponent < -3 or line.pack_size <= 0 or amount % line.pack_size):
             raise ValueError('Некорректное количество')
         if (not offer_is_fresh(line.offer, now) or line.offer.updated_at != line.offer_updated_at or
-                (line.offer.quantity is None and (not line.allow_unquantified_order or line.offer.stock_status != 'available')) or
+                (line.offer.quantity is None and (not line.allow_unquantified_order or line.offer.stock_status not in ('available', 'positive'))) or
                 (line.offer.quantity is not None and amount > line.offer.quantity)):
             raise ValueError('Наличие или условия изменились: требуется новый прайс')
         if any(not offer_is_fresh(dep.offer, now) or dep.offer.updated_at != dep.offer_updated_at

@@ -11,7 +11,7 @@ from email.utils import parseaddr
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
-from .import_service import MAX_BYTES, apply_snapshot, can_auto_apply, stage_configured, stage_xls
+from .import_service import MAX_BYTES, apply_snapshot, can_auto_apply, queue_profile_updates, stage_configured, stage_xls
 from .models import ImportRun, MailMessage, Source, SourceTemplate
 
 MAX_MESSAGE_BYTES = 16 * 1024 * 1024
@@ -50,9 +50,11 @@ def confirm_repeated_mail_snapshot(run, received_at):
             return True
         if (received_at and timezone.is_aware(received_at) and
                 run.applied_at < received_at <= timezone.now()):
-            Source.objects.filter(pk=run.source_id).filter(
+            changed = Source.objects.filter(pk=run.source_id).filter(
                 Q(last_successful_url_check__isnull=True) | Q(last_successful_url_check__lt=received_at)
             ).update(last_successful_url_check=received_at)
+            if changed:
+                queue_profile_updates(run.source_id, only_if_stale=True)
     return False
 
 
@@ -75,7 +77,18 @@ def auto_apply_recent_mail(run, received_at):
             return 'Письмо получено не позже последнего применённого прайса; требуется проверка'
         try:
             apply_snapshot(current.pk)
-        except ValueError:
+        except ValueError as exc:
+            # Only known local validation messages may be shown; never expose network errors or secrets.
+            detail = str(exc)
+            known = ('Число строк изменилось сверх порога', 'Нет подтверждённых соответствий:',
+                     'Конфликт производителя, строка ', 'Конфликт каталожного артикула, строка ',
+                     'Конфликт GTIN, строка ', 'Конфликт GTIN с другой карточкой, строка ',
+                     'Неоднозначные производитель и артикул, строка ', 'Предыдущая цена несовместима',
+                     'Роль основного каталога изменилась', 'Код карточки не совпадает с основным каталогом',
+                     'Код основного каталога занят или слишком длинный', 'Обнаружены повторяющиеся коды',
+                     'Загрузка не готова к применению', 'Существует более новый применённый снимок')
+            if any(detail.startswith(prefix) for prefix in known):
+                return ('Автоприменение: ' + detail)[:250]
             return 'Автоприменение требует проверки'
         return ''
 

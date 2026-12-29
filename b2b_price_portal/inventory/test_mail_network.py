@@ -389,6 +389,65 @@ class LocalMailProtocolTests(TransactionTestCase):
         self.assertEqual(updated.status, 'applied')
         self.assertEqual(Offer.objects.get(source=source, source_code='001').price, Decimal('105'))
 
+    def test_new_mail_quarantines_price_then_automatically_publishes_and_emails_xlsx(self):
+        from email import message_from_bytes, policy
+        from io import BytesIO
+        from openpyxl import load_workbook
+        from .management.commands.b2b_worker import MINSK, tick
+        from .models import PriceQuarantine, PublicationJob
+        source = Source.objects.create(name='Поставщик', supplier='Тест', row_change_limit=1)
+        fallback = Source.objects.create(name='Другой', supplier='Другой')
+        first = Product.objects.create(code='001', name='Первый')
+        second = Product.objects.create(code='002', name='Второй')
+        SourceMatch.objects.create(source=source, source_code='001', product=first)
+        SourceMatch.objects.create(source=source, source_code='002', product=second)
+        Offer.objects.create(source=fallback, source_code='ALT', product=first, price=110, quantity=2)
+        template = SourceTemplate.objects.create(source=source, name='CSV', version=1, file_type='csv',
+            columns={'sku': 0, 'name': 1, 'price': 2, 'stock': 3},
+            expected_headers={'0': 'code', '1': 'name', '2': 'price', '3': 'stock'})
+        baseline = b'code;name;price;stock\n001;first;100;2\n002;second;100;3\n'
+        run, _ = stage_configured(source, template, baseline)
+        apply_snapshot(run.pk)
+        template.activated_fingerprint = run.template_fingerprint
+        template.save(update_fields=['activated_fingerprint'])
+        run.__class__.objects.filter(pk=run.pk).update(applied_at=django_timezone.now() - timedelta(minutes=2))
+        profile = PriceProfile.objects.create(name='Опт', markup=Decimal('0.1'))
+        old = publish_profile(profile.pk)
+        PublicationJob.objects.all().delete()
+        org = Organisation.objects.create(name='Покупатель', profile=profile)
+        scheduled = django_timezone.now().astimezone(MINSK).time().replace(tzinfo=None, microsecond=0)
+        recipient = MailRecipient.objects.create(organisation=org, email='buyer@example.test',
+                                                  mode='attachment', scheduled_time=scheduled)
+        mail = EmailMessage(); mail['From'] = 'supplier@example.test'; mail['Subject'] = 'Price'
+        mail.add_attachment(b'code;name;price;stock\n001;first;160;2\n002;second;110;3\n',
+                            maintype='text', subtype='csv', filename='price.csv')
+        imap = self.server(ImapHandler); imap.message = mail.as_bytes()
+        mailbox = Mailbox.objects.create(name='Входящая', host='localhost', port=imap.server_address[1],
+            username='update@example.test', password_env='B2B_IMAP_TEST_PASSWORD',
+            import_since=django_timezone.now() - timedelta(minutes=2))
+        MailFilter.objects.create(mailbox=mailbox, source=source, template=template, sender='supplier@example.test')
+        smtp = self.server(AuthenticatedTlsSmtpHandler); smtp.authenticated = False
+        env = {'SSL_CERT_FILE': str(self.certfile), 'B2B_IMAP_TEST_PASSWORD': 'incoming-secret',
+               'B2B_SMTP_HOST': 'localhost', 'B2B_SMTP_PORT': str(smtp.server_address[1]),
+               'B2B_SMTP_FROM': 'sales@example.test', 'B2B_SMTP_USER': 'sales@example.test',
+               'B2B_SMTP_PASSWORD': 'synthetic-password', 'B2B_SMTP_SECURITY': 'ssl'}
+        with patch.dict(os.environ, env, clear=False):
+            poll_mailbox(mailbox)
+            received = MailMessage.objects.get(mailbox=mailbox)
+            self.assertEqual(received.status, 'applied')
+            self.assertTrue(PriceQuarantine.objects.get(offer__source=source, offer__source_code='001').pending)
+            tick()
+        current = profile.publications.filter(status='published').order_by('-published_at', '-pk').first()
+        self.assertNotEqual(current.pk, old.pk)
+        self.assertEqual(current.lines.get(product=first).offer.source_id, fallback.pk)
+        self.assertEqual(len(smtp.received), 1)
+        sent = message_from_bytes(smtp.received[0], policy=policy.default)
+        attachment = next(sent.iter_attachments()).get_payload(decode=True)
+        rows = list(load_workbook(BytesIO(attachment), read_only=True).active.values)
+        self.assertEqual({row[0]: Decimal(str(row[3])) for row in rows[1:]},
+                         {'001': Decimal('121'), '002': Decimal('121')})
+        self.assertTrue(recipient.delivery_set.filter(publication=current, status='sent').exists())
+
     def test_old_or_undated_new_mail_does_not_replace_current_snapshot(self):
         from .incoming_mail import process_message
         source = Source.objects.create(name='Поставщик', supplier='Тест')

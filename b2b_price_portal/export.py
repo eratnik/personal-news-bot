@@ -20,15 +20,16 @@ class PublishedRow:
     quantity: Decimal | None
     expected_date: date | None = None
     requires_confirmation: bool = False
+    on_order: bool = False
 
 
 def customer_xlsx(rows: list[PublishedRow], sale_vat: Decimal = Decimal('0')) -> bytes:
     wb = Workbook(write_only=True)
     ws = wb.create_sheet('Прайс')
     ws.freeze_panes = 'A2'
-    for column, width in {'A': 20, 'B': 25, 'C': 55, 'D': 15, 'E': 15, 'F': 27}.items():
+    for column, width in {'A': 20, 'B': 25, 'C': 55, 'D': 15, 'E': 28, 'F': 27, 'G': 18}.items():
         ws.column_dimensions[column].width = width
-    ws.append(['Артикул', 'Категория', 'Наименование', f'Цена, BYN (НДС {sale_vat * 100:g}%)', 'Количество', 'Ожидаемая дата поступления'])
+    ws.append(['Артикул', 'Категория', 'Наименование', f'Цена, BYN (НДС {sale_vat * 100:g}%)', 'Количество', 'Ожидаемая дата поступления', 'Статус'])
     count = 1
     try:
         for row in rows:
@@ -55,14 +56,14 @@ def customer_xlsx(rows: list[PublishedRow], sale_vat: Decimal = Decimal('0')) ->
             if quantity_cell is None and row.requires_confirmation:
                 quantity_cell = WriteOnlyCell(ws, value='В наличии, количество уточняется')
                 quantity_cell.data_type = 's'
-            ws.append([*text_cells, price_cell, quantity_cell, date_cell])
+            ws.append([*text_cells, price_cell, quantity_cell, date_cell, 'Под заказ' if row.on_order else ''])
             count += 1
     except Exception:
         # Finalize the streaming writer and remove its temporary file on failure.
         ws.close()
         wb.save(BytesIO())
         raise
-    ws.auto_filter.ref = f'A1:F{count}'
+    ws.auto_filter.ref = f'A1:G{count}'
     output = BytesIO()
     wb.save(output)
     return output.getvalue()

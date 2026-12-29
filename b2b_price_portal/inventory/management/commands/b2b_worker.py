@@ -4,11 +4,12 @@ from datetime import datetime, time as wall_time
 from zoneinfo import ZoneInfo
 from django.core.management.base import BaseCommand
 from django.db import close_old_connections, transaction
+from django.db.models import Exists, OuterRef, Q, Subquery
 from django.utils import timezone
 from inventory.delivery import deliver, queue_delivery
 from inventory.import_service import StaleSnapshotError, apply_snapshot, can_auto_apply, check_url
 from inventory.incoming_mail import poll_mailbox
-from inventory.models import Delivery, Mailbox, MailJob, MailRecipient, MaintenanceJob, PriceProfile, PublicationJob, Source, SourceJob
+from inventory.models import Delivery, Mailbox, MailJob, MailRecipient, MaintenanceJob, PriceProfile, Publication, PublicationJob, Source, SourceJob
 from inventory.sales import publish_profile
 from inventory.retention import prune_history
 
@@ -29,14 +30,33 @@ def tick(now=None):
     maintenance_time = datetime.combine(local.date(), wall_time(3, 0), MINSK)
     if local >= maintenance_time:
         MaintenanceJob.objects.get_or_create(scheduled_for=maintenance_time)
-    for source in Source.objects.filter(active=True, scheduled_time__isnull=False).exclude(url=''):
-        target = datetime.combine(local.date(), source.scheduled_time, MINSK)
-        if local >= target:
+    for source in Source.objects.filter(active=True).exclude(url='').filter(
+            Q(poll_interval_minutes__isnull=False) | Q(scheduled_time__isnull=False)):
+        if source.poll_interval_minutes is not None:
+            interval = source.poll_interval_minutes
+            if not 5 <= interval <= 1440:
+                continue
+            seconds = interval * 60
+            target = datetime.fromtimestamp((int(now.timestamp()) // seconds) * seconds, ZoneInfo('UTC'))
             SourceJob.objects.get_or_create(source=source, scheduled_for=target)
-    for mailbox in Mailbox.objects.filter(active=True, scheduled_time__isnull=False):
-        target = datetime.combine(local.date(), mailbox.scheduled_time, MINSK)
-        if local >= target:
+        else:
+            target = datetime.combine(local.date(), source.scheduled_time, MINSK)
+            if local >= target:
+                SourceJob.objects.get_or_create(source=source, scheduled_for=target)
+    for mailbox in Mailbox.objects.filter(active=True).filter(
+            Q(poll_interval_minutes__isnull=False) | Q(scheduled_time__isnull=False)):
+        if mailbox.poll_interval_minutes is not None:
+            # One current slot only: a restart does not enqueue a backlog.
+            interval = mailbox.poll_interval_minutes
+            if not 5 <= interval <= 1440:
+                continue
+            seconds = interval * 60
+            target = datetime.fromtimestamp((int(now.timestamp()) // seconds) * seconds, ZoneInfo('UTC'))
             MailJob.objects.get_or_create(mailbox=mailbox, scheduled_for=target)
+        else:
+            target = datetime.combine(local.date(), mailbox.scheduled_time, MINSK)
+            if local >= target:
+                MailJob.objects.get_or_create(mailbox=mailbox, scheduled_for=target)
     for profile in PriceProfile.objects.filter(auto_publish=True, scheduled_time__isnull=False):
         target = datetime.combine(local.date(), profile.scheduled_time, MINSK)
         if local >= target and profile.publications.filter(status='published').exists():
@@ -104,13 +124,43 @@ def tick(now=None):
             continue
         latest = profile.publications.filter(status='published').order_by('-published_at', '-id').first()
         if latest:
+            # Do not silently send an older release after a failed or interrupted
+            # rebuild. A newer successful publication (including a manual one)
+            # clears the block without modifying the audit history.
+            if latest.published_at is None or PublicationJob.objects.filter(profile=profile, status__in=['failed', 'review'],
+                                             updated_at__gte=latest.published_at,
+                                             scheduled_for__lte=now).exists():
+                continue
             job, _ = queue_delivery(recipient, latest, target)
             if job is None:
                 Delivery.objects.get_or_create(recipient=recipient, publication=latest, scheduled_for=target,
                                                defaults={'status': 'skipped'})
-    delivery = Delivery.objects.filter(status='pending', scheduled_for__lte=now).order_by('scheduled_for', 'id').first()
+    # A queued retry may predate a subsequent import. Hold it while its profile
+    # is rebuilding or needs attention, without blocking deliveries for others.
+    latest_published = Publication.objects.filter(profile_id=OuterRef('publication__profile_id'), status='published',
+                                                  published_at__isnull=False).order_by('-published_at', '-id')
+    blocking_jobs = PublicationJob.objects.filter(
+        profile_id=OuterRef('publication__profile_id'), scheduled_for__lte=now
+    ).filter(Q(status__in=['pending', 'running']) |
+             Q(status__in=['failed', 'review'], updated_at__gte=OuterRef('latest_published_at')))
+    delivery = (Delivery.objects.select_related('recipient__organisation__profile', 'publication')
+                .filter(status='pending', scheduled_for__lte=now, publication__published_at__isnull=False)
+                .annotate(latest_published_at=Subquery(latest_published.values('published_at')[:1]))
+                .annotate(rebuild_blocked=Exists(blocking_jobs)).filter(rebuild_blocked=False)
+                .order_by('scheduled_for', 'id').first())
     if delivery:
-        deliver(delivery.pk)
+        latest = (delivery.recipient.organisation.profile.publications.filter(status='published')
+                  .order_by('-published_at', '-id').first())
+        if (delivery.recipient.active and delivery.recipient.organisation.active and latest and
+                latest.pk != delivery.publication_id):
+            # Keep the original delivery in the audit trail and enqueue the
+            # current release for the same recipient and scheduled slot.
+            with transaction.atomic():
+                queue_delivery(delivery.recipient, latest, delivery.scheduled_for)
+                Delivery.objects.filter(pk=delivery.pk, status='pending').update(
+                    status='skipped', error='Заменён более новым выпуском')
+        else:
+            deliver(delivery.pk)
     with transaction.atomic():
         maintenance = MaintenanceJob.objects.select_for_update().filter(status='pending', scheduled_for__lte=now).order_by('scheduled_for', 'id').first()
         if maintenance:

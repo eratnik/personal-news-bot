@@ -12,7 +12,7 @@ from django.urls import reverse
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_http_methods, require_POST
 from django.views.decorators.clickjacking import xframe_options_sameorigin
-from .delivery import publication_xlsx, resolve_token
+from .delivery import publication_xlsx, resolve_token, safe_publication_lines
 from .models import AuditEvent, CustomerOrder, Organisation, RegistrationRequest
 from .sales import place_order
 
@@ -32,7 +32,7 @@ def staff_entry(request):
 @xframe_options_sameorigin
 def staff_workspace(request, section='sources'):
     """Staff landing pages; underlying administration keeps its own permission checks."""
-    from django.db.models import Count, Max, Q, Subquery, OuterRef
+    from django.db.models import Count, Max, Q, Subquery, OuterRef, F
     from django.utils import timezone
     from datetime import timedelta
     from .models import Source, ImportRun
@@ -70,7 +70,9 @@ def staff_workspace(request, section='sources'):
                 context['publication_stale'] = bool(publication.status == 'published' and (not publication.published_at or
                     publication.published_at < timezone.now() - timedelta(hours=selected.maximum_age_hours)))
                 if request.user.has_perm('inventory.view_publicationline'):
-                    lines = publication.lines.order_by('sku', 'pk')
+                    safe_lines = safe_publication_lines(publication)
+                    context['quarantine_exclusions'] = publication.lines.count() - safe_lines.count()
+                    lines = safe_lines.order_by('sku', 'pk')
                     if request.user.has_perm('inventory.view_source'):
                         lines = lines.select_related('offer__source')
                     if context['query']:
@@ -78,12 +80,46 @@ def staff_workspace(request, section='sources'):
                                              Q(category__icontains=context['query']))
                     context['lines'] = Paginator(lines, 50).get_page(request.GET.get('page'))
     if section == 'sources' and request.user.has_perm('inventory.view_source'):
-        latest = ImportRun.objects.filter(source_id=OuterRef('pk')).order_by('-created_at', '-pk')
+        from .models import PriceQuarantine, MailJob, MailMessage, SourceJob, PublicationJob, Delivery
+        if request.user.has_perm('inventory.view_offer'):
+            context['quarantine_count'] = PriceQuarantine.objects.filter(pending=True, present=True).count()
+        if request.user.has_perm('inventory.view_importrun'):
+            last_applied = ImportRun.objects.filter(source_id=OuterRef('source_id'), status='applied').order_by('-applied_at', '-pk')
+            unresolved_errors = ImportRun.objects.filter(status__in=['error', 'review'], source__active=True,
+                mailmessage__isnull=True).annotate(
+                last_applied=Subquery(last_applied.values('applied_at')[:1])).filter(
+                Q(last_applied__isnull=True) | Q(created_at__gt=F('last_applied')))
+            context['error_import_count'] = unresolved_errors.values('source_id').distinct().count()
+        failed_jobs = 0
+        for model, relation, permission in ((MailJob, 'mailbox_id', 'inventory.view_mailjob'),
+                                             (SourceJob, 'source_id', 'inventory.view_sourcejob'),
+                                             (PublicationJob, 'profile_id', 'inventory.view_publicationjob')):
+            if request.user.has_perm(permission):
+                latest_job = model.objects.filter(**{relation: OuterRef(relation)}).order_by('-scheduled_for', '-pk')
+                failed_jobs += model.objects.annotate(latest_id=Subquery(latest_job.values('pk')[:1])).filter(
+                    pk=F('latest_id'), status__in=['failed', 'review']).count()
+        if request.user.has_perm('inventory.view_delivery'):
+            latest_delivery = Delivery.objects.filter(recipient_id=OuterRef('recipient_id')).order_by('-scheduled_for', '-pk')
+            failed_jobs += Delivery.objects.annotate(latest_id=Subquery(latest_delivery.values('pk')[:1])).filter(
+                pk=F('latest_id'), status__in=['failed', 'review']).count()
+        context['failed_jobs_count'] = failed_jobs
+        if request.user.has_perm('inventory.view_mailmessage'):
+            context['mail_attention_count'] = MailMessage.objects.filter(status='review', import_run__isnull=True,
+                acknowledged=False).count()
+            latest = ImportRun.objects.filter(source_id=OuterRef('import_run__source_id'), status='applied').order_by('-applied_at', '-pk')
+            unresolved_mail = MailMessage.objects.filter(status__in=['review', 'error'], import_run__isnull=False,
+                import_run__source__active=True).exclude(
+                detail='Письмо получено не позже последнего применённого прайса; требуется проверка').annotate(
+                    latest_applied=Subquery(latest.values('applied_at')[:1])).filter(
+                    Q(latest_applied__isnull=True) | Q(received_at__gt=F('latest_applied')) |
+                    Q(received_at__isnull=True, created_at__gt=F('latest_applied')))
+            context['mail_review_count'] = unresolved_mail.values('import_run__source_id').distinct().count()
+        latest = ImportRun.objects.filter(source_id=OuterRef('pk'), status='applied').order_by('-applied_at', '-pk')
         sources = Source.objects.annotate(offer_count=Count('offers', filter=Q(offers__available=True), distinct=True),
             latest_offer=Max('offers__updated_at', filter=Q(offers__available=True)),
             latest_import_id=Subquery(latest.values('pk')[:1]),
             latest_import_status=Subquery(latest.values('status')[:1]),
-            latest_import_at=Subquery(latest.values('created_at')[:1]))
+            latest_import_at=Subquery(latest.values('applied_at')[:1]))
         if context['query']:
             sources = sources.filter(Q(name__icontains=context['query']) | Q(supplier__icontains=context['query']))
         sources = sources.order_by('name')
@@ -95,6 +131,105 @@ def staff_workspace(request, section='sources'):
                 'Актуален' if latest_data >= timezone.now() - timedelta(hours=source.max_age_hours) else 'Требует обновления')
         context['sources'] = page
     return render(request, 'inventory/workspace.html', context)
+
+
+@never_cache
+def workspace_quarantine(request):
+    from django.core.paginator import Paginator
+    from .models import PriceQuarantine
+    if not request.user.has_perm('inventory.view_offer'):
+        raise PermissionDenied
+    from django.db.models import Q
+    query = request.GET.get('q', '').strip()[:200]
+    items = PriceQuarantine.objects.filter(pending=True, present=True).select_related(
+        'offer__product', 'offer__source').order_by('-updated_at', '-pk')
+    if query:
+        items = items.filter(Q(offer__product__name__icontains=query) | Q(offer__product__code__icontains=query) |
+                             Q(offer__source_code__icontains=query) | Q(offer__source__name__icontains=query))
+    page = Paginator(items, 50).get_page(request.GET.get('page'))
+    for item in page:
+        item.deviation_percent = (abs(item.offer.price - item.reference_price) * 100 / item.reference_price
+                                  if item.reference_price else None)
+    return render(request, 'inventory/quarantine.html', {'items': page, 'query': query})
+
+
+def workspace_quarantine_settings(request):
+    from django.contrib import messages
+    from django.core.paginator import Paginator
+    from django.db import transaction
+    from .models import Source
+    if not request.user.has_perm('inventory.change_source'):
+        raise PermissionDenied
+    if request.method == 'POST':
+        source_id = request.POST.get('source_id', '')
+        if not source_id.isascii() or not source_id.isdigit() or len(source_id) > 10:
+            raise Http404
+        source = get_object_or_404(Source, pk=int(source_id))
+        try:
+            percent = Decimal(request.POST.get('percent', '').strip().replace(',', '.'))
+            expected = Decimal(request.POST.get('old_percent', '').strip().replace(',', '.'))
+            if (not percent.is_finite() or not expected.is_finite() or not Decimal(0) <= percent <= Decimal('9999')
+                    or percent.as_tuple().exponent < -2):
+                raise ValueError
+        except (InvalidOperation, ValueError):
+            messages.error(request, 'Введите процент от 0 до 9999, максимум с двумя знаками после запятой.')
+        else:
+            with transaction.atomic():
+                source = Source.objects.select_for_update().get(pk=source.pk)
+                if source.price_change_limit * 100 != expected:
+                    messages.error(request, 'Порог уже изменён в другом окне. Проверьте новое значение.')
+                else:
+                    previous = source.price_change_limit
+                    source.price_change_limit = percent / 100
+                    source.save(update_fields=['price_change_limit'])
+                    AuditEvent.objects.create(actor=request.user, event='price_quarantine.threshold_changed', reference=str(source.pk),
+                        details={'old': str(previous), 'new': str(source.price_change_limit)})
+                    messages.success(request, f'Порог для «{source.name}» сохранён.')
+        return redirect('workspace_quarantine_settings')
+    sources = Paginator(Source.objects.order_by('name', 'pk'), 50).get_page(request.GET.get('page'))
+    for source in sources:
+        source.price_change_percent = (source.price_change_limit * 100).quantize(Decimal('0.01'))
+    return render(request, 'inventory/quarantine_settings.html', {'sources': sources})
+
+
+@require_POST
+def workspace_quarantine_approve(request, quarantine_id):
+    from django.contrib import messages
+    from django.db import transaction
+    from django.utils import timezone
+    from .models import PriceQuarantine, Offer, Source
+    from .import_service import queue_profile_updates
+    if not request.user.has_perm('inventory.change_offer'):
+        raise PermissionDenied
+    with transaction.atomic():
+        entry = get_object_or_404(PriceQuarantine.objects.select_related('offer'), pk=quarantine_id)
+        Source.objects.select_for_update().get(pk=entry.offer.source_id)
+        entry = PriceQuarantine.objects.select_for_update().select_related('offer__source').get(pk=quarantine_id)
+        if not entry.pending or not entry.present or not entry.offer.source.active:
+            messages.error(request, 'Цена больше не ожидает подтверждения или отсутствует в текущем прайсе.')
+            return redirect('workspace_quarantine')
+        try:
+            expected_run = int(request.POST.get('run_id', ''))
+            expected_price = Decimal(request.POST.get('price', '').strip())
+            if not expected_price.is_finite():
+                raise ValueError
+        except (ValueError, InvalidOperation):
+            messages.error(request, 'Не удалось проверить версию цены. Обновите страницу и повторите.')
+            return redirect('workspace_quarantine')
+        offer = Offer.objects.select_for_update().get(pk=entry.offer_id)
+        if entry.run_id != expected_run or offer.price != expected_price:
+            messages.error(request, 'Цена изменилась после открытия страницы. Проверьте новое значение.')
+            return redirect('workspace_quarantine')
+        offer.available = True
+        offer.save(update_fields=['available', 'updated_at'])
+        entry.pending = False
+        entry.save(update_fields=['pending', 'updated_at'])
+        AuditEvent.objects.create(actor=request.user, event='price_quarantine.approved', reference=str(entry.pk),
+            details={'offer_id': offer.pk, 'source_id': offer.source_id,
+                     'old_price': str(entry.reference_price), 'new_price': str(offer.price)})
+        queue_profile_updates(offer.source_id)
+    messages.success(request, 'Цена подтверждена. Сводный прайс будет пересчитан автоматически.')
+    return redirect('workspace_quarantine')
 
 
 @require_POST
@@ -163,6 +298,21 @@ def workspace_mail_log(request, kind):
 
 
 @require_POST
+def workspace_mail_acknowledge(request, message_id):
+    from django.contrib import messages
+    from .models import MailMessage
+    if not request.user.has_perm('inventory.change_mailmessage'):
+        raise PermissionDenied
+    item = get_object_or_404(MailMessage, pk=message_id, status='review', import_run__isnull=True)
+    if not item.acknowledged:
+        item.acknowledged = True
+        item.save(update_fields=['acknowledged'])
+        AuditEvent.objects.create(actor=request.user, event='mail_issue.acknowledged', reference=str(item.pk))
+    messages.success(request, 'Ошибка отмечена как просмотренная. Письмо остаётся в журнале.')
+    return redirect('workspace_mail_log', kind='unrecognized')
+
+
+@require_POST
 def workspace_fetch_source(request, source_id):
     from django.contrib import messages
     from .import_service import check_url
@@ -187,11 +337,17 @@ class WorkspaceSourceForm(forms.Form):
         help_text='После проверки и применения загрузки отсутствующие товары с производителем и артикулом могут создаваться в базе.')
     allow_unknown = forms.BooleanField(label='Разрешить создавать карточки без производителя', required=False,
         help_text='Для доверенного источника: такие карточки не сопоставляются автоматически с другими прайсами, возможны дубликаты.')
+    own_catalogue = forms.BooleanField(label='Это основной каталог: использовать мои коды товаров', required=False,
+        help_text='Новые карточки получат код товара из этого файла. Используйте только для собственной номенклатуры.')
+    price_purpose = forms.ChoiceField(label='Назначение цены', required=False, initial='cost',
+        choices=[('cost', 'Себестоимость'), ('sale', 'Готовая отпускная цена')])
 
     def clean(self):
         data = super().clean()
         if data.get('allow_unknown') and not data.get('trusted'):
             self.add_error('allow_unknown', 'Сначала отметьте источник как доверенный.')
+        if data.get('own_catalogue') and not data.get('trusted'):
+            self.add_error('own_catalogue', 'Для основного каталога разрешите создание карточек из доверенного источника.')
         return data
 
     def clean_url(self):
@@ -214,11 +370,128 @@ def workspace_source_create(request):
         host = urlsplit(data['url']).hostname if data['url'] else None
         source = Source.objects.create(name=data['name'], supplier=data['supplier'], url=data['url'],
                       allowed_hosts=[host] if host else [], trusted_auto_create=data['trusted'],
-                      auto_create_without_manufacturer=data['allow_unknown'])
+                      auto_create_without_manufacturer=data['allow_unknown'],
+                      use_source_code_for_product=data['own_catalogue'], price_purpose=data['price_purpose'] or 'cost')
         if request.user.has_perm('inventory.change_source') and request.user.has_perm('inventory.add_sourcetemplate') and request.user.has_perm('inventory.add_importrun'):
             return redirect('workspace_source_setup', source_id=source.pk)
         return redirect('staff_workspace')
     return render(request, 'inventory/source_create.html', {'form': form})
+
+
+class WorkspaceSourceSettingsForm(WorkspaceSourceForm):
+    active = forms.BooleanField(label='Источник включён', required=False)
+    max_age_hours = forms.IntegerField(label='Считать данные актуальными, часов', min_value=1, max_value=8760)
+    priority = forms.IntegerField(label='Приоритет источника', min_value=0, max_value=2147483647,
+        help_text='Чем меньше число, тем выше приоритет, если он включён в профиле цен.')
+    scheduled_time = forms.TimeField(label='Ежедневная проверка ссылки', required=False,
+        widget=forms.TimeInput(format='%H:%M', attrs={'type': 'time'}),
+        help_text='Время по Минску. Оставьте пустым, если файл поступает только по почте.')
+    poll_interval_minutes = forms.IntegerField(label='Проверять ссылку каждые, минут', required=False,
+        min_value=5, max_value=1440,
+        help_text='Например, 60 для проверки раз в час. Интервал имеет приоритет над ежедневным временем.')
+    allowed_hosts = forms.CharField(label='Дополнительные домены для перенаправлений', required=False,
+        widget=forms.Textarea(attrs={'rows': 3}),
+        help_text='По одному домену в строке. Домен самой ссылки добавляется автоматически.')
+    price_change_percent = forms.DecimalField(label='Порог карантина цен, %', min_value=0, max_value=9999,
+        decimal_places=2, help_text='Например, 50: при отклонении более 50% цена потребует проверки.')
+    row_change_percent = forms.DecimalField(label='Допустимое изменение количества строк, %', min_value=0,
+        max_value=9999, decimal_places=2,
+        help_text='При большем изменении полный файл ожидает проверки.')
+
+    def clean_url(self):
+        from urllib.parse import urlsplit
+        value = super().clean_url()
+        try:
+            parsed = urlsplit(value)
+            if value and (parsed.fragment or parsed.port not in (None, 443)):
+                raise forms.ValidationError('Укажите HTTPS-ссылку на стандартном порту без фрагмента.')
+        except ValueError:
+            raise forms.ValidationError('Некорректный адрес ссылки.')
+        return value
+
+    def clean_allowed_hosts(self):
+        from urllib.parse import urlsplit
+        values = [value.strip().lower().rstrip('.') for value in self.cleaned_data['allowed_hosts'].splitlines() if value.strip()]
+        if len(values) > 30:
+            raise forms.ValidationError('Укажите не более 30 доменов.')
+        for host in values:
+            try:
+                parsed = urlsplit('https://' + host)
+                valid = (parsed.hostname == host and parsed.netloc == host and parsed.port is None and
+                         parsed.username is None and not parsed.path and not parsed.query and not parsed.fragment)
+            except ValueError:
+                valid = False
+            if not valid:
+                raise forms.ValidationError('Укажите домены без протокола, пути и порта, по одному в строке.')
+        return list(dict.fromkeys(values))
+
+
+def source_settings_version(source):
+    import hashlib
+    import json
+    fields = ('name', 'supplier', 'url', 'allowed_hosts', 'active', 'use_source_code_for_product', 'price_purpose',
+              'max_age_hours', 'priority', 'scheduled_time', 'poll_interval_minutes', 'trusted_auto_create',
+              'auto_create_without_manufacturer', 'price_change_limit', 'row_change_limit')
+    payload = json.dumps([getattr(source, field) for field in fields], default=str, ensure_ascii=False,
+                         separators=(',', ':'))
+    return hashlib.sha256(payload.encode('utf-8')).hexdigest()
+
+
+@never_cache
+@require_http_methods(['GET', 'POST'])
+def workspace_source_settings(request, source_id):
+    from urllib.parse import urlsplit
+    from django.contrib import messages
+    from django.db import transaction
+    from .models import Source
+    if not request.user.has_perm('inventory.change_source'):
+        raise PermissionDenied
+    source = get_object_or_404(Source, pk=source_id)
+    initial = {'name': source.name, 'supplier': source.supplier, 'url': source.url,
+        'trusted': source.trusted_auto_create, 'allow_unknown': source.auto_create_without_manufacturer,
+        'active': source.active, 'own_catalogue': source.use_source_code_for_product,
+        'price_purpose': source.price_purpose, 'max_age_hours': source.max_age_hours, 'priority': source.priority,
+        'scheduled_time': source.scheduled_time, 'poll_interval_minutes': source.poll_interval_minutes,
+        'allowed_hosts': '\n'.join(source.allowed_hosts),
+        'price_change_percent': (source.price_change_limit * 100).quantize(Decimal('0.01')),
+        'row_change_percent': (source.row_change_limit * 100).quantize(Decimal('0.01'))}
+    version = request.POST.get('settings_version', '') if request.method == 'POST' else source_settings_version(source)
+    form = WorkspaceSourceSettingsForm(request.POST or None, initial=initial)
+    if request.method == 'POST' and form.is_valid():
+        data = form.cleaned_data
+        host = urlsplit(data['url']).hostname
+        hosts = data['allowed_hosts']
+        if host and host.lower().rstrip('.') not in hosts:
+            hosts.insert(0, host.lower().rstrip('.'))
+        with transaction.atomic():
+            source = Source.objects.select_for_update().get(pk=source.pk)
+            if version != source_settings_version(source):
+                form.add_error(None, 'Настройки изменились в другом окне или на другом компьютере. Обновите страницу и проверьте значения.')
+            else:
+                source.name = data['name']
+                source.supplier = data['supplier']
+                source.url = data['url']
+                source.allowed_hosts = hosts
+                source.active = data['active']
+                source.use_source_code_for_product = data['own_catalogue']
+                source.price_purpose = data['price_purpose'] or 'cost'
+                source.max_age_hours = data['max_age_hours']
+                source.priority = data['priority']
+                source.scheduled_time = data['scheduled_time']
+                source.poll_interval_minutes = data['poll_interval_minutes']
+                source.trusted_auto_create = data['trusted']
+                source.auto_create_without_manufacturer = data['allow_unknown']
+                source.price_change_limit = data['price_change_percent'] / 100
+                source.row_change_limit = data['row_change_percent'] / 100
+                source.save(update_fields=['name', 'supplier', 'url', 'allowed_hosts', 'active', 'max_age_hours',
+                    'priority', 'scheduled_time', 'poll_interval_minutes', 'trusted_auto_create', 'auto_create_without_manufacturer',
+                    'use_source_code_for_product', 'price_purpose', 'price_change_limit', 'row_change_limit'])
+                AuditEvent.objects.create(actor=request.user, event='source.settings_changed', reference=str(source.pk))
+                from .import_service import queue_profile_updates
+                queue_profile_updates(source.pk)
+                messages.success(request, 'Настройки источника сохранены.')
+                return redirect('workspace_source_settings', source_id=source.pk)
+    return render(request, 'inventory/source_settings.html', {'form': form, 'source': source, 'settings_version': version})
 
 
 def workspace_source_trust(request):
@@ -266,9 +539,11 @@ def workspace_source_setup(request, source_id):
     source = get_object_or_404(Source, pk=source_id)
     labels = [('sku', 'Уникальный код в прайсе', True), ('name', 'Наименование', True),
               ('price', 'Закупочная цена', True), ('stock', 'Количество / наличие', True),
+              ('stock_extra', 'Остаток второго собственного склада', False),
+              ('availability', 'Статус наличия (например, под заказ)', False),
               ('price2', 'Вторая закупочная цена', False), ('stock2', 'Наличие для второй цены', False),
               ('manufacturer', 'Производитель', False), ('article', 'Артикул производителя', False),
-              ('category', 'Категория', False), ('rrp', 'РРЦ', False), ('expected_date', 'Дата поступления', False)]
+              ('gtin', 'Штрихкод', False), ('category', 'Категория', False), ('rrp', 'РРЦ', False), ('expected_date', 'Дата поступления', False)]
     error = ''
     if request.method == 'POST':
         is_preview = request.POST.get('action') == 'preview'
@@ -309,6 +584,9 @@ def workspace_source_setup(request, source_id):
                 raise ValueError('Для обязательных полей выберите разные колонки')
             if ('price2' in columns) != ('stock2' in columns):
                 raise ValueError('Для второй цены выберите и цену, и соответствующее наличие')
+            if 'stock_extra' in columns and ('price2' in columns or any(columns['stock_extra'] == value
+                    for key, value in columns.items() if key != 'stock_extra')):
+                raise ValueError('Для второго склада выберите отдельную колонку; с вариантами цен она несовместима')
             source_key_columns = []
             if request.POST.get('source_key_use_article') == 'on':
                 if 'article' not in columns or columns['article'] == columns['sku']:
@@ -361,6 +639,8 @@ def workspace_source_setup(request, source_id):
                        if number in header_numbers}
             indexes = set(columns.values()) | {variant[key] for variant in variants for key in ('price', 'stock')}
             stock_indexes = {columns['stock']} | {variant['stock'] for variant in variants}
+            if 'stock_extra' in columns:
+                stock_indexes.add(columns['stock_extra'])
             price_indexes = {columns['price']} | {variant['price'] for variant in variants}
             expected = {}
             for index in indexes:
@@ -384,7 +664,7 @@ def workspace_source_setup(request, source_id):
                 if source.url and not source.url_template_id and run.status == 'review':
                     source.url_template = template
                     source.save(update_fields=['url_template'])
-            return redirect('admin:inventory_importrun_change', run.pk)
+            return redirect('workspace_import_review', run.pk)
         except (ValueError, TypeError, OSError) as exc:
             error = str(exc) or 'Не удалось прочитать файл'
             if is_preview:
@@ -488,7 +768,7 @@ def catalog(request, org_id):
     org = buyer_org(request, org_id)
     publication = latest_publication(org)
     query = request.GET.get('q', '').strip()
-    lines = publication.lines.all() if publication else []
+    lines = safe_publication_lines(publication) if publication else []
     if query and publication:
         from django.db.models import Q
         lines = lines.filter(Q(name__icontains=query) | Q(sku__icontains=query))
@@ -513,7 +793,11 @@ def download_for_org(org):
     from datetime import timedelta
     if publication.published_at < timezone.now() - timedelta(hours=org.profile.maximum_age_hours):
         return HttpResponse('Прайс устарел. Обратитесь к менеджеру.', status=409)
-    response = HttpResponse(publication_xlsx(publication), content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    try:
+        content = publication_xlsx(publication)
+    except ValueError:
+        return HttpResponse('Прайс временно недоступен. Обратитесь к менеджеру.', status=409)
+    response = HttpResponse(content, content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
     response['Content-Disposition'] = 'attachment; filename="price.xlsx"'
     response['X-Robots-Tag'] = 'noindex, nofollow'
     return response
@@ -551,7 +835,7 @@ def add_to_cart(request, org_id, line_id):
     publication = latest_publication(org)
     if not publication:
         raise Http404
-    line = get_object_or_404(publication.lines, pk=line_id)
+    line = get_object_or_404(safe_publication_lines(publication), pk=line_id)
     try:
         amount = checked_cart_quantity(request.POST.get('quantity', ''), line)
     except ValueError:
@@ -589,7 +873,7 @@ def cart_view(request, org_id):
     publication = org.profile.publications.filter(pk=cart['publication']).first()
     if not publication:
         raise Http404
-    items = [(line, cart['items'][str(line.pk)]) for line in publication.lines.filter(pk__in=cart['items'])]
+    items = [(line, cart['items'][str(line.pk)]) for line in safe_publication_lines(publication).filter(pk__in=cart['items'])]
     error = None
     if request.method == 'POST':
         if 'remove' in request.POST:
@@ -698,13 +982,20 @@ def staff_status(request):
             else:
                 state = 'Актуален'
             sources.append((source, state))
-    jobs = []
+    jobs, job_errors = [], []
     for model, label in ((SourceJob, 'Загрузка по URL'), (MailJob, 'Почта'),
                          (PublicationJob, 'Публикации'), (MaintenanceJob, 'Обслуживание'), (Delivery, 'Рассылка')):
         if user.has_perm(f'inventory.view_{model._meta.model_name}'):
             counts = {row['status']: row['count'] for row in model.objects.values('status').annotate(count=Count('id'))}
             jobs.append((label, counts.get('pending', 0), counts.get('running', 0) + counts.get('sending', 0),
                          counts.get('failed', 0), counts.get('review', 0)))
+            if model in (SourceJob, MailJob, PublicationJob):
+                field = {SourceJob: 'source', MailJob: 'mailbox', PublicationJob: 'profile'}[model]
+                for job in model.objects.select_related(field).filter(status__in=['failed', 'review']).order_by('-updated_at', '-pk')[:20]:
+                    job_errors.append((label, str(getattr(job, field)), job.error, job.updated_at,
+                        reverse(f'admin:inventory_{model._meta.model_name}_change', args=[job.pk])))
+    job_errors.sort(key=lambda item: item[3], reverse=True)
+    job_errors = job_errors[:20]
     publications = []
     if user.has_perm('inventory.view_publication'):
         for profile in PriceProfile.objects.order_by('name'):
@@ -713,7 +1004,7 @@ def staff_status(request):
               .order_by('-updated_at', '-id')[:20] if user.has_perm('inventory.view_delivery') else [])
     return render(request, 'admin/inventory/status.html', {**admin.site.each_context(request),
                   'title': 'Состояние портала', 'sources': sources, 'jobs': jobs,
-                  'publications': publications, 'delivery_errors': errors})
+                  'publications': publications, 'delivery_errors': errors, 'job_errors': job_errors})
 
 
 @never_cache

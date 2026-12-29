@@ -53,6 +53,10 @@ def validate_headers(data, template):
             required.update((variant.get('price'), variant.get('stock')))
     else:
         required.update((template.columns.get('price'), template.columns.get('stock')))
+        if 'stock_extra' in template.columns:
+            required.add(template.columns['stock_extra'])
+    if 'availability' in template.columns:
+        required.add(template.columns['availability'])
     if template.mode == 'delta':
         required.add(template.columns.get('operation'))
     covered_columns = {index for _, index, _ in parsed_headers}
@@ -85,6 +89,14 @@ def bounded(value, max_integer_digits, decimal_places):
     return result
 
 
+def section_total(value):
+    try:
+        bounded(value, 15, 3)
+    except ValueError:
+        return False
+    return True
+
+
 def configured_price(value, template):
     decimal = template.price_decimal_separator
     thousands = template.price_thousands_separator
@@ -111,6 +123,8 @@ def configured_price(value, template):
 def parse_configured(data, template, *, allow_empty_variant=False):
     if template.price_variants:
         from copy import copy
+        if 'stock_extra' in template.columns:
+            raise ValueError('Суммирование складов несовместимо с вариантами цен')
         if template.mode != 'full' or not isinstance(template.price_variants, list) or len(template.price_variants) > 10:
             raise ValueError('Варианты цен поддерживаются только для полного снимка, не более 10')
         all_rows, all_errors, names = [], [], set()
@@ -147,6 +161,10 @@ def parse_configured(data, template, *, allow_empty_variant=False):
     required = ('sku', 'name', 'price', 'stock')
     if any(not isinstance(columns.get(key), int) or columns[key] < 0 for key in required):
         raise ValueError('Настройте обязательные колонки')
+    if 'stock_extra' in columns and (type(columns['stock_extra']) is not int or
+            columns['stock_extra'] < 0 or any(columns['stock_extra'] == value
+                for key, value in columns.items() if key != 'stock_extra')):
+        raise ValueError('Для второго склада выберите отдельную колонку остатка')
     key_columns = template.source_key_columns
     if key_columns and (not isinstance(key_columns, list) or not 2 <= len(key_columns) <= 4 or
             any(type(index) is not int or index < 0 for index in key_columns) or
@@ -167,12 +185,15 @@ def parse_configured(data, template, *, allow_empty_variant=False):
         present = [(index, value) for index, value in enumerate(values) if value is not None and value != '']
         if template.category_header_rows:
             name_index, stock_index = columns['name'], columns['stock']
+            section_stock_indexes = {stock_index}
+            if 'stock_extra' in columns:
+                section_stock_indexes.add(columns['stock_extra'])
             group_name = values[name_index] if name_index < len(values) else None
             # Some spreadsheets include a section total in the stock column.
             # This opt-in rule treats a row as a section only when the name
             # and an optional numeric stock cell are its only populated cells.
             if (isinstance(group_name, str) and group_name.strip() and
-                    all(index == name_index or (index == stock_index and isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0)
+                    all(index == name_index or (index in section_stock_indexes and section_total(value))
                         for index, value in present)):
                 current_category = group_name.strip()
                 continue
@@ -214,6 +235,14 @@ def parse_configured(data, template, *, allow_empty_variant=False):
             if not isinstance(name, str) or not name.strip():
                 raise ValueError('Отсутствует наименование')
             raw_stock = values[columns['stock']]
+            if 'stock_extra' in columns:
+                index = columns['stock_extra']
+                if index >= len(values):
+                    raise ValueError('Отсутствует колонка второго склада')
+                stock_parts = [value for value in (raw_stock, values[index]) if value not in (None, '')]
+                raw_stock = sum((bounded(value, 15, 3) for value in stock_parts), Decimal('0')) if stock_parts else None
+                if raw_stock is not None:
+                    raw_stock = bounded(raw_stock, 15, 3)
             stock_map = {str(key).strip().casefold(): value for key, value in template.stock_values.items()}
             mapped = stock_map.get(str(raw_stock).strip().casefold(), raw_stock)
             if mapped in (None, '', 'unknown', 'available'):
@@ -222,6 +251,10 @@ def parse_configured(data, template, *, allow_empty_variant=False):
             elif isinstance(mapped, str) and mapped.strip().endswith('+'):
                 stock_status = 'range'
                 stock = bounded(mapped.strip()[:-1], 15, 3) if template.range_lower_bound else None
+            elif isinstance(mapped, str) and re.fullmatch(r'>\s*\d+(?:[.,]\d+)?', mapped.strip()):
+                # The supplier confirms availability, not an exact quantity.
+                bounded(mapped.strip()[1:], 15, 3)
+                stock_status, stock = 'positive', None
             else:
                 stock_status = 'quantity'
                 stock = bounded(mapped, 15, 3)
@@ -249,6 +282,24 @@ def parse_configured(data, template, *, allow_empty_variant=False):
             article = text_column('article', original_sku)
             gtin = text_column('gtin')
             category = text_column('category', current_category)
+            availability = text_column('availability').casefold()
+            transit = re.fullmatch(r'транзит\s*\|\s*(\d{2}\.\d{2}\.\d{4})', availability)
+            if availability and availability not in ('в наличии', 'под заказ', 'нет в наличии') and not transit:
+                raise ValueError('Неизвестный статус наличия')
+            status_date = None
+            if transit:
+                try:
+                    status_date = datetime.strptime(transit.group(1), '%d.%m.%Y').date()
+                except ValueError as exc:
+                    raise ValueError('Некорректная дата транзита') from exc
+            on_order = availability == 'под заказ' or bool(transit)
+            if availability == 'нет в наличии':
+                stock, stock_status = Decimal('0'), 'quantity'
+            elif on_order and (stock is None or stock == 0):
+                if str(raw_stock).strip().casefold() in stock_map and mapped == 0:
+                    raise ValueError('Статус под заказ противоречит правилу отсутствия')
+                # The product can be ordered, but its exact quantity is unknown.
+                stock, stock_status = None, 'positive'
             if template.units_per_price <= 0:
                 raise ValueError('Единиц в цене должно быть больше нуля')
             rrp = None
@@ -285,10 +336,15 @@ def parse_configured(data, template, *, allow_empty_variant=False):
                             expected_date = datetime.strptime(str(raw_date).strip(), '%d.%m.%Y').date()
                         except ValueError as exc:
                             raise ValueError('Неизвестный формат даты поступления') from exc
+            if status_date:
+                if expected_date and expected_date != status_date:
+                    raise ValueError('Даты транзита и поступления различаются')
+                expected_date = status_date
             rows.append({'source_row': row_number, 'sku': sku, 'name': name.strip(),
                          'operation': 'update',
                          'purchase_price': str(price), 'stock': None if stock is None else str(stock),
                          'stock_status': stock_status,
+                         'on_order': on_order,
                          'rrp': str(rrp) if rrp is not None else None, 'currency': template.currency.upper(),
                          'units_per_price': str(template.units_per_price),
                          'manufacturer': manufacturer, 'article': article, 'gtin': gtin, 'source_category': category,

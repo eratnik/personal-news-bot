@@ -1,0 +1,12 @@
+{% extends "admin/base_site.html" %}
+{% block content %}
+<p>Проверьте полную модель, модификацию и оба штрихкода. Подтверждение относится только к этой паре кодов и этой карточке; при изменении одного из штрихкодов потребуется новая проверка.</p>
+<p>Поставщик: {{ run.source }}; строка: {{ row.source_row }}; код: {{ row.sku }}<br>Название: {{ row.name }}<br>Штрихкод поставщика: <strong>{{ row.gtin }}</strong></p>
+<p>Ваш товар: {{ product.name }} ({{ product.code }})<br>Производитель: {{ product.manufacturer }}; артикул: {{ product.article }}<br>Штрихкод в каталоге: <strong>{{ product.gtin }}</strong></p>
+{% if error %}<p class="errornote" role="alert">{{ error }}</p>{% endif %}
+<form method="post">{% csrf_token %}
+<p><label for="reason">Причина подтверждения:</label><br><textarea id="reason" name="reason" maxlength="500" required></textarea></p>
+<p><label><input type="checkbox" name="confirm" required> Я проверил товар и оба штрихкода</label></p>
+<button type="submit">Подтвердить соответствие</button>
+</form>
+{% endblock %}

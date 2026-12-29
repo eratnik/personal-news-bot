@@ -1,3 +1,4 @@
+from decimal import Decimal
 from django import forms
 from django.contrib import admin, messages
 from django.contrib.auth import get_user_model
@@ -7,12 +8,15 @@ from django.conf import settings
 import os
 from django.contrib.admin.helpers import ACTION_CHECKBOX_NAME
 from django.core.exceptions import PermissionDenied
+from django.core import signing
+from django.db import transaction
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404, redirect
 from django.template.response import TemplateResponse
 from django.urls import path, reverse
 from django.utils.html import format_html, format_html_join
-from .import_service import MAX_BYTES, apply_snapshot, check_url, reviewed_rows, stage_configured, stage_xls, template_configuration
+from .import_service import (MAX_BYTES, apply_snapshot, check_url, reviewed_rows, stage_configured, stage_xls,
+                             template_configuration, queue_all_profiles, queue_single_profile, queue_profile_updates)
 from .models import AuditEvent, Category, CompatibleModel, CustomerOrder, CustomerOrderLine, Delivery, DownloadToken, ExchangeRate, ImportRowExclusion, ImportRun, Mailbox, MailFilter, MailJob, MailMessage, MailRecipient, MaintenanceJob, OEMCode, Offer, Organisation, PriceOverride, PriceProfile, ProfileSourcePriority, PriceRule, Product, ProductAnalog, Publication, PublicationDiagnostic, PublicationJob, PublicationLine, RegistrationRequest, Source, SourceCategoryMap, SourceJob, SourceMatch, SourceTemplate
 from .delivery import issue_token, publication_xlsx, queue_delivery
 from .sales import prepare_profile, publish_draft
@@ -126,13 +130,22 @@ class ProductAdmin(admin.ModelAdmin):
     actions = ['assign_category', 'assign_manufacturer']
     inlines = [OEMInline, CompatibilityInline, AnalogInline, OfferInline]
 
+    def save_model(self, request, obj, form, change):
+        super().save_model(request, obj, form, change)
+        if change and obj.offers.exists():
+            queue_all_profiles()
+
     @admin.action(permissions=['change'], description='Назначить выбранным товарам категорию')
     def assign_category(self, request, queryset):
         form = CategoryForm(request.POST if 'apply' in request.POST else None)
         if 'apply' in request.POST and form.is_valid():
-            count = queryset.update(category=form.cleaned_data['category'])
-            AuditEvent.objects.create(actor=request.user, event='catalog.category_assigned',
-                                      details={'category_id': form.cleaned_data['category'].pk, 'count': count})
+            from django.db import transaction
+            with transaction.atomic():
+                count = queryset.update(category=form.cleaned_data['category'])
+                AuditEvent.objects.create(actor=request.user, event='catalog.category_assigned',
+                                          details={'category_id': form.cleaned_data['category'].pk, 'count': count})
+                if count:
+                    queue_all_profiles()
             self.message_user(request, f'Категория назначена: {count}', messages.SUCCESS)
             return None
         return TemplateResponse(request, 'admin/inventory/assign_category.html', {
@@ -170,6 +183,8 @@ class ProductAdmin(admin.ModelAdmin):
                     Product.objects.bulk_update(targets, ['manufacturer', 'manufacturer_norm'], batch_size=500)
                     AuditEvent.objects.create(actor=request.user, event='catalog.manufacturer_assigned',
                         details={'manufacturer': manufacturer, 'count': len(targets), 'only_missing': form.cleaned_data['only_missing']})
+                    if targets:
+                        queue_all_profiles()
                 self.message_user(request, f'Производитель назначен: {len(targets)}', messages.SUCCESS)
                 return None
             except ValueError as exc:
@@ -186,6 +201,11 @@ class ProductAdmin(admin.ModelAdmin):
 
 @admin.register(Offer)
 class OfferAdmin(admin.ModelAdmin):
+    def has_change_permission(self, request, obj=None):
+        if obj is not None and getattr(obj, 'quarantine', None) and obj.quarantine.pending:
+            return False
+        return super().has_change_permission(request, obj)
+
     list_display = ('product', 'source', 'price', 'currency', 'quantity', 'updated_at')
     search_fields = ('source_code', 'product__code', 'product__name')
     list_filter = ('source',)
@@ -207,8 +227,35 @@ class MappingUploadForm(forms.Form):
     encoding = forms.ChoiceField(choices=[('utf-8-sig', 'UTF-8'), ('cp1251', 'Windows-1251')])
 
 
+class SourceAdminForm(forms.ModelForm):
+    price_change_percent = forms.DecimalField(label='Порог карантина цен, %', min_value=0, max_value=9999,
+        decimal_places=2, help_text='Например, 50: при изменении более чем на 50% предложение отправится на проверку.')
+
+    class Meta:
+        model = Source
+        exclude = ('price_change_limit',)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields['price_change_percent'].initial = ((self.instance.price_change_limit or Decimal('0')) * 100).quantize(Decimal('0.01'))
+
+    def save(self, commit=True):
+        instance = super().save(commit=False)
+        instance.price_change_limit = self.cleaned_data['price_change_percent'] / 100
+        if commit:
+            instance.save()
+            self.save_m2m()
+        return instance
+
+
 @admin.register(Source)
 class SourceAdmin(admin.ModelAdmin):
+    form = SourceAdminForm
+
+    def save_model(self, request, obj, form, change):
+        super().save_model(request, obj, form, change)
+        if change:
+            queue_profile_updates(obj.pk)
     list_display = ('name', 'supplier', 'active', 'freshness', 'last_confirmation', 'upload_link', 'mapping_link')
     readonly_fields = ('last_successful_url_check',)
     actions = ['fetch_url']
@@ -320,7 +367,7 @@ class SourceAdmin(admin.ModelAdmin):
                     run, created = (stage_configured(source, template, file.read()) if template
                                     else stage_xls(source, file.read()))
                     self.message_user(request, 'Файл проверен' if created else 'Этот файл уже загружен')
-                    return redirect('admin:inventory_importrun_change', run.pk)
+                    return redirect('workspace_import_review', run.pk)
                 except ValueError as exc:
                     form.add_error('file', str(exc))
         return TemplateResponse(request, 'admin/inventory/upload.html', {
@@ -338,6 +385,38 @@ class ImportRunAdmin(admin.ModelAdmin):
 
     def has_add_permission(self, request): return False
     def has_delete_permission(self, request, obj=None): return False
+
+    def get_urls(self):
+        return [path('<int:run_id>/review-gtin/<int:row_number>/<int:product_id>/',
+                     self.admin_site.admin_view(self.review_gtin), name='inventory_review_gtin')] + super().get_urls()
+
+    def review_gtin(self, request, run_id, row_number, product_id):
+        if not all(request.user.has_perm('inventory.' + permission) for permission in
+                   ('view_importrun', 'view_product', 'add_sourcematch', 'change_sourcematch')):
+            raise PermissionDenied
+        from .import_service import approve_gtin_mismatch
+        run = get_object_or_404(ImportRun.objects.select_related('source'), pk=run_id)
+        rows, _, _ = reviewed_rows(run)
+        row = next((item for item in rows if item.get('source_row') == row_number), None)
+        if row is None:
+            from django.http import Http404
+            raise Http404
+        product = get_object_or_404(Product, pk=product_id)
+        error = ''
+        if request.method == 'POST':
+            if request.POST.get('confirm') != 'on':
+                error = 'Подтвердите проверку товара и штрихкодов.'
+            else:
+                try:
+                    approve_gtin_mismatch(run_id, row_number, product_id, request.user, request.POST.get('reason', ''))
+                except ValueError as exc:
+                    error = str(exc)
+                else:
+                    self.message_user(request, 'Соответствие и проверка штрихкодов сохранены.', messages.SUCCESS)
+                    return redirect('admin:inventory_importrun_change', run_id)
+        return TemplateResponse(request, 'admin/inventory/review_gtin.html', {
+            **self.admin_site.each_context(request), 'title': 'Проверка различающихся штрихкодов',
+            'run': run, 'row': row, 'product': product, 'error': error, 'opts': self.model._meta})
 
     def get_queryset(self, request):
         return super().get_queryset(request).defer('original', 'rows')
@@ -401,7 +480,7 @@ class ImportRunAdmin(admin.ModelAdmin):
                 pairs.setdefault(key, []).append(product)
             if product.gtin in wanted_gtins:
                 gtins.setdefault(product.gtin, set()).add(product.pk)
-        confirmed = {item.source_code: item.product for item in
+        confirmed = {item.source_code: item for item in
                      SourceMatch.objects.filter(source=run.source).select_related('product')}
         issues, seen = [], set()
         for row in rows:
@@ -410,7 +489,8 @@ class ImportRunAdmin(admin.ModelAdmin):
                 continue
             seen.add(code)
             key = (row.get('manufacturer', '').strip().casefold(), row.get('article', '').strip().casefold())
-            product = confirmed.get(code)
+            match = confirmed.get(code)
+            product = match.product if match else None
             reason = ''
             if product:
                 if row.get('manufacturer_explicit') and key[0] and product.manufacturer_norm != key[0]:
@@ -426,16 +506,44 @@ class ImportRunAdmin(admin.ModelAdmin):
                 else:
                     product = candidates[0]
             gtin = row.get('gtin', '')
-            if product and gtin and ((product.gtin and product.gtin != gtin) or (gtins.get(gtin, set()) - {product.pk})):
+            approved = (match and match.review_reason and match.reviewed_source_gtin == gtin and
+                        match.reviewed_product_gtin == product.gtin) if product else False
+            if product and gtin and ((product.gtin and product.gtin != gtin and not approved) or (gtins.get(gtin, set()) - {product.pk})):
                 reason = reason or 'Конфликт GTIN'
             if reason:
                 add_url = reverse('admin:inventory_sourcematch_add') + '?' + urlencode({'source': run.source_id, 'source_code': code})
                 issues.append({'row': row.get('source_row'), 'code': code, 'name': row.get('name', ''),
                                'manufacturer': row.get('manufacturer', ''), 'article': row.get('article', ''),
+                               'gtin': gtin, 'matching_row': row, 'confirmed_product_id': product.pk if match else None,
                                'reason': reason, 'add_url': add_url if code not in confirmed else None})
+        query = request.POST.get('review_query', '').strip()[:200]
+        reason_filter = request.POST.get('review_reason', '')
+        reason_options = sorted({item['reason'] for item in issues})
+        if reason_filter not in reason_options:
+            reason_filter = ''
+        total_issues = len(issues)
+        if reason_filter:
+            issues = [item for item in issues if item['reason'] == reason_filter]
+        if query:
+            needle = query.casefold()
+            issues = [item for item in issues if any(needle in str(item[field]).casefold()
+                      for field in ('row', 'code', 'name', 'manufacturer', 'article', 'gtin'))]
         page = Paginator(issues, 100).get_page(request.POST.get('page', 1))
+        from .matching import CandidateIndex
+        index = CandidateIndex(Product.objects.only('id', 'code', 'name', 'manufacturer', 'article', 'gtin').iterator(chunk_size=2000))
+        for issue in page:
+            issue['candidates'] = index.suggest(issue.pop('matching_row'))
+            for candidate in issue['candidates']:
+                candidate['add_url'] = (reverse('admin:inventory_sourcematch_add') + '?' + urlencode({
+                    'source': run.source_id, 'source_code': issue['code'], 'product': candidate['product'].pk
+                })) if issue['add_url'] and not candidate['conflict'] else None
+                candidate['review_url'] = (reverse('admin:inventory_review_gtin', args=[run.pk, issue['row'], candidate['product'].pk])
+                    if candidate['gtin_reviewable'] and isinstance(issue['row'], int) and
+                    (issue['confirmed_product_id'] in (None, candidate['product'].pk)) else None)
         return TemplateResponse(request, 'admin/inventory/review_unmatched.html', {
             **self.admin_site.each_context(request), 'title': 'Разбор сопоставлений', 'run': run,
+            'review_query': query, 'review_reason': reason_filter, 'reason_options': reason_options,
+            'total_issues': total_issues,
             'page': page, 'action_checkbox_name': ACTION_CHECKBOX_NAME, 'opts': self.model._meta})
 
     @admin.action(description='Исключить проверенную ошибочную строку')
@@ -485,26 +593,39 @@ class ImportRunAdmin(admin.ModelAdmin):
         self.message_user(request, 'Шаблон активирован для автоматической обработки.', messages.SUCCESS)
 
     @admin.action(description='Подтвердить однозначные совпадения производителя и артикула')
+    @transaction.atomic
     def confirm_suggested(self, request, queryset):
-        if not request.user.has_perm('inventory.add_sourcematch'):
+        if not all(request.user.has_perm('inventory.' + permission) for permission in
+                   ('view_importrun', 'view_product', 'add_sourcematch')):
             raise PermissionDenied
         if queryset.count() != 1:
             self.message_user(request, 'Выберите одну загрузку.', messages.ERROR)
             return
         run = queryset.first()
+        Source.objects.select_for_update().get(pk=run.source_id)
+        run = ImportRun.objects.select_for_update().get(pk=run.pk)
+        if run.status not in ('review', 'error'):
+            self.message_user(request, 'Нужна неприменённая загрузка.', messages.ERROR)
+            return
         rows, unresolved, _ = reviewed_rows(run)
         if unresolved:
             self.message_user(request, 'Сначала устраните ошибки загрузки.', messages.ERROR)
             return
         products, gtins = {}, {}
-        for product in Product.objects.all().iterator():
+        for product in Product.objects.select_for_update().all().iterator():
             products.setdefault((product.manufacturer_norm, product.article_norm), []).append(product)
             if product.gtin:
                 gtins.setdefault(product.gtin, set()).add(product.pk)
         known = set(SourceMatch.objects.filter(source=run.source).values_list('source_code', flat=True))
-        suggestions = []
+        identities = {}
         for row in rows:
-            if row.get('operation') == 'delete' or row['sku'] in known:
+            if row.get('operation') != 'delete':
+                identities.setdefault(row['sku'], set()).add((row.get('manufacturer', '').strip().casefold(),
+                    row.get('article', '').strip().casefold(), row.get('gtin', '')))
+        suggestions, preview = [], []
+        from .matching import possible_model_suffix, tokens
+        for row in rows:
+            if row.get('operation') == 'delete' or row['sku'] in known or len(identities[row['sku']]) != 1:
                 continue
             key = (row.get('manufacturer', '').strip().casefold(), row.get('article', '').strip().casefold())
             candidates = products.get(key, []) if all(key) else []
@@ -514,10 +635,38 @@ class ImportRunAdmin(admin.ModelAdmin):
             gtin = row.get('gtin', '')
             if gtin and ((product.gtin and product.gtin != gtin) or (gtins.get(gtin, set()) - {product.pk})):
                 continue
+            if possible_model_suffix(tokens(row.get('name', '')), tokens(product.article)):
+                continue
             suggestions.append(SourceMatch(source=run.source, source_code=row['sku'], product=product))
+            preview.append({'source_code': row['sku'], 'source_name': row.get('name', ''),
+                'source_gtin': gtin, 'product_id': product.pk, 'code': product.code, 'name': product.name,
+                'manufacturer': product.manufacturer, 'article': product.article, 'gtin': product.gtin})
             known.add(row['sku'])
-        SourceMatch.objects.bulk_create(suggestions, batch_size=500, ignore_conflicts=True)
-        self.message_user(request, f'Обработано однозначных соответствий: {len(suggestions)}', messages.SUCCESS)
+            if len(suggestions) == 100:
+                break
+        snapshot = {'run': run.pk, 'source': run.source_id, 'items': preview}
+        error = ''
+        if 'confirm_batch' in request.POST:
+            try:
+                previous = signing.loads(request.POST.get('snapshot', ''), salt='match-preview', max_age=1800)
+            except signing.BadSignature:
+                previous = None
+            if previous != snapshot:
+                error = 'Данные изменились или подтверждение устарело. Проверьте обновлённый список.'
+            elif request.POST.get('confirm') != 'on':
+                error = 'Подтвердите проверку всех показанных соответствий.'
+            elif suggestions:
+                SourceMatch.objects.bulk_create(suggestions, batch_size=100)
+                AuditEvent.objects.create(actor=request.user, event='match.batch_confirmed', reference=str(run.pk),
+                    details={'source_id': run.source_id, 'matches': [
+                        {'id': item.pk, 'source_code': item.source_code, 'product_id': item.product_id}
+                        for item in suggestions]})
+                self.message_user(request, f'Подтверждено соответствий: {len(suggestions)}', messages.SUCCESS)
+                return redirect('workspace_import_review', run.pk)
+        return TemplateResponse(request, 'admin/inventory/confirm_matches.html', {
+            **self.admin_site.each_context(request), 'title': 'Проверка точных совпадений', 'run': run,
+            'preview': preview, 'snapshot': signing.dumps(snapshot, salt='match-preview', compress=True),
+            'error': error, 'action_checkbox_name': ACTION_CHECKBOX_NAME, 'opts': self.model._meta})
 
     @admin.action(description='Применить один проверенный полный снимок')
     def apply_selected(self, request, queryset):
@@ -533,7 +682,7 @@ class ImportRunAdmin(admin.ModelAdmin):
         else:
             self.message_user(request, 'Снимок применён.', messages.SUCCESS)
 
-    @admin.action(description='Подтвердить изменение сверх порогов и применить')
+    @admin.action(description='Подтвердить изменение числа строк и применить')
     def apply_after_threshold_review(self, request, queryset):
         if not request.user.has_perm('inventory.change_offer') or not request.user.has_perm('inventory.change_source'):
             raise PermissionDenied
@@ -551,7 +700,7 @@ class ImportRunAdmin(admin.ModelAdmin):
         except ValueError as exc:
             self.message_user(request, str(exc), messages.ERROR)
         else:
-            self.message_user(request, 'Снимок применён после подтверждения порогов.', messages.SUCCESS)
+            self.message_user(request, 'Снимок применён. Цены сверх порога направлены в карантин.', messages.SUCCESS)
 
 
 @admin.register(SourceMatch)
@@ -559,18 +708,45 @@ class SourceMatchAdmin(admin.ModelAdmin):
     list_display = ('source', 'source_code', 'product')
     search_fields = ('source_code', 'product__code', 'product__name')
     autocomplete_fields = ('product',)
+    readonly_fields = ('reviewed_source_gtin', 'reviewed_product_gtin', 'review_reason')
+
+    def save_model(self, request, obj, form, change):
+        if change and {'source', 'source_code', 'product'} & set(form.changed_data):
+            obj.reviewed_source_gtin = obj.reviewed_product_gtin = obj.review_reason = ''
+        super().save_model(request, obj, form, change)
 
 
 admin.site.register(SourceCategoryMap)
 admin.site.register(SourceTemplate)
-admin.site.register(Mailbox)
-admin.site.register(MailFilter)
+@admin.register(Mailbox)
+class MailboxAdmin(admin.ModelAdmin):
+    list_display = ('name', 'username', 'host', 'active', 'poll_interval_minutes', 'scheduled_time')
+    fieldsets = (
+        ('Подключение для получения прайсов', {'fields': ('name', 'host', 'port', 'username', 'password_env', 'folder'),
+         'description': 'Пароль хранится в настройках приложения Home Assistant; здесь указывается только имя секрета.'}),
+        ('Автоматическая проверка', {'fields': ('active', 'poll_interval_minutes', 'scheduled_time'),
+         'description': 'Интервал имеет приоритет над ежедневным временем. Если оба поля пусты, автоматическая проверка выключена. Время — по Минску.'}),
+    )
+
+    def get_changeform_initial_data(self, request):
+        return {**super().get_changeform_initial_data(request), 'poll_interval_minutes': 60}
+
+
+@admin.register(MailFilter)
+class MailFilterAdmin(admin.ModelAdmin):
+    list_display = ('mailbox', 'source', 'sender', 'subject_contains', 'active')
+    fieldsets = (
+        ('Куда загружать', {'fields': ('mailbox', 'source', 'template', 'active')}),
+        ('Как распознать письмо', {'fields': ('sender', 'subject_contains', 'filename_contains'),
+         'description': 'Тема и имя вложения проверяются по частичному совпадению без учёта регистра.'}),
+    )
 
 
 @admin.register(MailMessage)
 class MailMessageAdmin(admin.ModelAdmin):
     list_display = ('mailbox', 'uid', 'created_at', 'status', 'detail', 'import_run')
-    readonly_fields = ('mailbox', 'uidvalidity', 'uid', 'created_at', 'status', 'detail', 'import_run')
+    readonly_fields = ('mailbox', 'uidvalidity', 'uid', 'created_at', 'status', 'detail', 'import_run',
+                       'received_at', 'sender', 'subject', 'attachment_names', 'acknowledged')
     actions = ['retry_unmatched_messages']
     def has_add_permission(self, request): return False
     def has_delete_permission(self, request, obj=None): return False
@@ -594,15 +770,68 @@ class MailMessageAdmin(admin.ModelAdmin):
             for mailbox_id in mailbox_ids:
                 MailJob.objects.get_or_create(mailbox_id=mailbox_id, scheduled_for=timezone.now())
         self.message_user(request, f'Писем поставлено на повторную проверку: {count}. Отключённые ящики и письма с загрузкой пропущены.')
-admin.site.register(ExchangeRate)
+@admin.register(ExchangeRate)
+class ExchangeRateAdmin(admin.ModelAdmin):
+    def save_model(self, request, obj, form, change):
+        super().save_model(request, obj, form, change)
+        queue_all_profiles()
+
+    def delete_model(self, request, obj):
+        super().delete_model(request, obj)
+        queue_all_profiles()
+
+    def delete_queryset(self, request, queryset):
+        super().delete_queryset(request, queryset)
+        queue_all_profiles()
+
+
+class RefreshProfileAfterChange:
+    def save_model(self, request, obj, form, change):
+        old_profile = self.model.objects.filter(pk=obj.pk).values_list('profile_id', flat=True).first() if change else None
+        super().save_model(request, obj, form, change)
+        for profile_id in {old_profile, obj.profile_id} - {None}:
+            queue_single_profile(profile_id)
+
+    def delete_model(self, request, obj):
+        profile_id = obj.profile_id
+        super().delete_model(request, obj)
+        queue_single_profile(profile_id)
+
+    def delete_queryset(self, request, queryset):
+        profile_ids = set(queryset.values_list('profile_id', flat=True))
+        super().delete_queryset(request, queryset)
+        for profile_id in profile_ids:
+            queue_single_profile(profile_id)
+
+
+class PriceRuleAdminForm(forms.ModelForm):
+    class Meta:
+        model = PriceRule
+        fields = '__all__'
+        labels = {'profile': 'Профиль цен', 'priority': 'Приоритет', 'source': 'Прайс поставщика',
+                  'product': 'Товар', 'category': 'Категория', 'manufacturer': 'Производитель',
+                  'supplier': 'Поставщик', 'lower': 'Цена закупки от', 'upper': 'Цена закупки до',
+                  'percent': 'Наценка, доля', 'addend': 'Доплата', 'fixed': 'Фиксированная цена',
+                  'sale_source': 'Источник отпускной цены', 'sale_variant': 'Вариант цены',
+                  'active_from': 'Действует с', 'active_until': 'Действует до'}
+
+
 @admin.register(PriceRule)
-class PriceRuleAdmin(admin.ModelAdmin):
+class PriceRuleAdmin(RefreshProfileAfterChange, admin.ModelAdmin):
+    form = PriceRuleAdminForm
+    fieldsets = (
+        ('Профиль и приоритет', {'fields': ('profile', 'priority', 'active_from', 'active_until')}),
+        ('Условия для товара', {'fields': ('source', 'supplier', 'category', 'manufacturer', 'product', 'lower', 'upper'),
+         'description': 'Пустое условие применяется ко всем значениям.'}),
+        ('Расчёт цены', {'fields': ('percent', 'addend', 'fixed', 'sale_source', 'sale_variant'),
+         'description': 'Наценка задаётся долей: 0,10 означает 10%. Фиксированная цена и источник отпускной цены используются отдельно.'}),
+    )
     autocomplete_fields = ('product',)
     list_display = ('id', 'profile', 'priority', 'source', 'supplier', 'manufacturer', 'category', 'product')
 
 
 @admin.register(PriceOverride)
-class PriceOverrideAdmin(admin.ModelAdmin):
+class PriceOverrideAdmin(RefreshProfileAfterChange, admin.ModelAdmin):
     autocomplete_fields = ('product',)
     list_display = ('profile', 'product', 'price')
 
@@ -614,10 +843,23 @@ class ProfileSourcePriorityInline(admin.TabularInline):
 
 @admin.register(PriceProfile)
 class ProfileAdmin(admin.ModelAdmin):
+    fieldsets = (
+        ('Основные условия', {'fields': ('name', 'markup', 'sale_vat', 'rounding_step', 'minimum_price', 'minimum_margin'),
+         'description': 'Наценка и НДС задаются долей: 0,10 означает 10%.'}),
+        ('Автоматический выпуск', {'fields': ('auto_publish', 'scheduled_time', 'maximum_age_hours'),
+         'description': 'После успешного импорта автоматический профиль пересчитывается; время задаёт дополнительный ежедневный выпуск.'}),
+        ('Отбор товаров и источников', {'fields': ('allowed_sources', 'allowed_categories', 'allowed_products', 'excluded_products', 'strict_priority')}),
+        ('Дополнительные параметры', {'fields': ('show_rrp_diagnostics', 'show_unquantified_available',
+            'allow_unquantified_order', 'allow_sale_without_cost', 'retention_days')}),
+    )
     list_display = ('name', 'markup', 'maximum_age_hours')
     actions = ['publish']
     autocomplete_fields = ('allowed_products', 'excluded_products')
     inlines = [ProfileSourcePriorityInline]
+
+    def save_related(self, request, form, formsets, change):
+        super().save_related(request, form, formsets, change)
+        queue_single_profile(form.instance.pk)
 
     @admin.action(description='Подготовить черновик выпуска')
     def publish(self, request, queryset):
@@ -658,8 +900,11 @@ class PublicationAdmin(admin.ModelAdmin):
         if not self.has_view_permission(request):
             raise PermissionDenied
         publication = get_object_or_404(Publication, pk=publication_id, status='published')
-        response = HttpResponse(publication_xlsx(publication),
-                    content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+        try:
+            content = publication_xlsx(publication)
+        except ValueError as exc:
+            return HttpResponse(str(exc), status=409)
+        response = HttpResponse(content, content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
         response['Content-Disposition'] = f'attachment; filename="price-{publication.pk}.xlsx"'
         response['Cache-Control'] = 'no-store, private'
         response['X-Robots-Tag'] = 'noindex, nofollow'
@@ -849,8 +1094,24 @@ class DownloadTokenAdmin(admin.ModelAdmin):
         queryset.filter(revoked_at__isnull=True).update(revoked_at=timezone.now())
 
 
+class MailRecipientAdminForm(forms.ModelForm):
+    class Meta:
+        model = MailRecipient
+        fields = '__all__'
+        labels = {'organisation': 'Покупатель', 'email': 'Адрес получателя', 'mode': 'Способ доставки',
+                  'active': 'Рассылка включена', 'scheduled_time': 'Ежедневная отправка',
+                  'skip_identical': 'Не отправлять повторно неизменившийся прайс',
+                  'oversize_policy': 'Если вложение превышает допустимый размер'}
+
+
 @admin.register(MailRecipient)
 class MailRecipientAdmin(admin.ModelAdmin):
+    form = MailRecipientAdminForm
+    fieldsets = (
+        ('Получатель', {'fields': ('organisation', 'email', 'active')}),
+        ('Рассылка', {'fields': ('mode', 'scheduled_time', 'skip_identical', 'oversize_policy'),
+         'description': 'Время указывается по Минску. При пустом времени автоматическая отправка не запускается.'}),
+    )
     list_display = ('organisation', 'email', 'mode', 'active')
     actions = ['queue_latest']
 

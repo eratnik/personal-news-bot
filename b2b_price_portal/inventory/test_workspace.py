@@ -194,6 +194,24 @@ class WorkspaceTests(TestCase):
         self.assertEqual(run.rows[0]['sku'], 'A-1')
         self.assertEqual(run.errors, [])
 
+    def test_setup_maps_second_warehouse_status_and_barcode(self):
+        source = Source.objects.create(name='Прайс', supplier='Пример')
+        workbook = Workbook()
+        workbook.active.append(['Код', 'Наименование', 'Цена', 'Склад 1', 'Склад 2', 'Статус', 'Штрихкод'])
+        workbook.active.append(['A-1', 'Товар', 100, 2, 3, 'под заказ', '1234567890123'])
+        buffer = BytesIO()
+        workbook.save(buffer)
+        response = self.client.post(reverse('workspace_source_setup', args=[source.pk]), {
+            'file': SimpleUploadedFile('price.xlsx', buffer.getvalue()), 'col_sku': 1, 'col_name': 2,
+            'col_price': 3, 'col_stock': 4, 'col_stock_extra': 5, 'col_availability': 6, 'col_gtin': 7})
+        self.assertEqual(response.status_code, 302)
+        run = ImportRun.objects.get()
+        self.assertEqual(run.errors, [])
+        self.assertTrue(run.auto_safe_structure)
+        self.assertEqual(run.rows[0]['stock'], '5')
+        self.assertTrue(run.rows[0]['on_order'])
+        self.assertEqual(run.rows[0]['gtin'], '1234567890123')
+
     def test_setup_requires_and_records_vat_rate_for_gross_prices(self):
         source = Source.objects.create(name='Прайс', supplier='Пример')
         workbook = Workbook()
@@ -281,6 +299,16 @@ class WorkspaceTests(TestCase):
         source = Source.objects.get()
         self.assertEqual(source.allowed_hosts, ['supplier.example.test'])
         self.assertTrue(source.trusted_auto_create)
+
+    def test_create_own_catalogue_requires_trust_and_records_price_purpose(self):
+        url = reverse('workspace_source_create')
+        data = {'name': 'Мой каталог', 'supplier': 'Моя компания', 'own_catalogue': 'on', 'price_purpose': 'sale'}
+        self.assertContains(self.client.post(url, data), 'Для основного каталога разрешите создание')
+        self.assertFalse(Source.objects.exists())
+        self.assertEqual(self.client.post(url, {**data, 'trusted': 'on'}).status_code, 302)
+        source = Source.objects.get()
+        self.assertTrue(source.use_source_code_for_product)
+        self.assertEqual(source.price_purpose, 'sale')
 
     def test_setup_with_two_price_and_stock_pairs(self):
         source = Source.objects.create(name='Прайс', supplier='Пример')

@@ -79,7 +79,7 @@ class StaffCatalogueTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn('no-store', response['Cache-Control'])
         rows = list(load_workbook(BytesIO(response.content), read_only=True).active.values)
-        self.assertEqual(len(rows[0]), 6)
+        self.assertEqual(len(rows[0]), 7)
         self.assertEqual(rows[1][0], '001')
         draft = prepare_profile(profile.pk)
         self.assertEqual(self.client.get(reverse('admin:inventory_publication_xlsx', args=[draft.pk])).status_code, 404)
@@ -258,16 +258,17 @@ class ImportSnapshotTests(TestCase):
         self.assertEqual(AuditEvent.objects.get(event='import.applied').details['excluded_rows'], [3])
 
     @patch('inventory.import_service.parse_xls')
-    def test_large_price_change_preserves_old_snapshot(self, parser):
+    def test_large_price_change_quarantines_only_offer(self, parser):
+        from .models import PriceQuarantine
         SourceMatch.objects.create(source=self.source, source_code='002', product=self.old)
         row = dict(self.row, sku='002', purchase_price=Decimal('151'))
         parser.return_value = ([row], [], 0)
         run, _ = stage_xls(self.source, b'large-price-change')
-        with self.assertRaisesRegex(ValueError, 'порога'):
-            apply_snapshot(run.pk)
-        old = Offer.objects.get(source_code='002')
-        self.assertTrue(old.available)
-        self.assertEqual(old.price, Decimal('100'))
+        apply_snapshot(run.pk)
+        offer = Offer.objects.get(source_code='002')
+        self.assertFalse(offer.available)
+        self.assertEqual(offer.price, Decimal('151'))
+        self.assertEqual(PriceQuarantine.objects.get(offer=offer).reference_price, Decimal('100'))
 
     @patch('inventory.import_service.parse_xls')
     def test_staff_can_confirm_threshold_override_without_changing_source_settings(self, parser):
@@ -285,7 +286,10 @@ class ImportSnapshotTests(TestCase):
         self.assertEqual(Offer.objects.get(source_code='002').price, Decimal('100'))
         data['confirm_threshold_override'] = '1'
         self.assertEqual(self.client.post(url, data).status_code, 302)
-        self.assertEqual(Offer.objects.get(source_code='002').price, Decimal('151'))
+        changed_offer = Offer.objects.get(source_code='002')
+        self.assertEqual(changed_offer.price, Decimal('151'))
+        self.assertFalse(changed_offer.available)
+        self.assertTrue(changed_offer.quarantine.pending)
         self.source.refresh_from_db()
         self.assertEqual(self.source.price_change_limit, Decimal('.5'))
         self.assertTrue(AuditEvent.objects.get(event='import.applied').details['threshold_override'])
@@ -839,6 +843,48 @@ class RegistrationTests(TestCase):
 
 
 class WorkerRecoveryTests(TestCase):
+    def test_source_interval_schedules_once_per_slot_and_keeps_daily_sources(self):
+        from datetime import datetime, timedelta, time as wall_time, timezone as utc
+        from inventory.management.commands.b2b_worker import tick
+        now = datetime(2026, 12, 3, 10, 5, tzinfo=utc.utc)
+        hourly = Source.objects.create(name='Часто', supplier='S', url='https://example.test/a.xlsx',
+                                       poll_interval_minutes=60, scheduled_time=wall_time(0, 0))
+        daily = Source.objects.create(name='Ежедневно', supplier='S', url='https://example.test/b.xlsx',
+                                      scheduled_time=wall_time(0, 0))
+        Source.objects.create(name='Без ссылки', supplier='S', poll_interval_minutes=60)
+        run = type('Run', (), {'status': 'applied'})()
+        with patch('inventory.management.commands.b2b_worker.check_url', return_value=(run, False)):
+            for moment in (now, now, now + timedelta(minutes=10), now + timedelta(minutes=60)):
+                tick(moment)
+        self.assertEqual(SourceJob.objects.filter(source=hourly).count(), 2)
+        self.assertEqual(SourceJob.objects.filter(source=daily).count(), 1)
+        self.assertEqual(SourceJob.objects.count(), 3)
+
+    def test_mail_interval_checks_current_slot_once_and_keeps_daily_schedule(self):
+        from datetime import datetime, timedelta, time as wall_time, timezone as utc
+        from inventory.management.commands.b2b_worker import tick
+        now = datetime(2026, 12, 3, 10, 5, tzinfo=utc.utc)
+        interval = Mailbox.objects.create(name='Часто', host='imap.example.test', username='u',
+                                          password_env='B2B_IMAP_TEST', poll_interval_minutes=60,
+                                          scheduled_time=wall_time(0, 0))
+        daily = Mailbox.objects.create(name='Ежедневно', host='imap.example.test', username='u',
+                                       password_env='B2B_IMAP_TEST', scheduled_time=wall_time(0, 0))
+        with patch('inventory.management.commands.b2b_worker.poll_mailbox', return_value=0):
+            for moment in (now, now, now + timedelta(minutes=10), now + timedelta(minutes=60)):
+                tick(moment)
+        self.assertEqual(MailJob.objects.filter(mailbox=interval).count(), 2)
+        self.assertEqual(MailJob.objects.filter(mailbox=daily).count(), 1)
+
+    def test_new_mailbox_form_suggests_hourly_polling_and_validates_interval(self):
+        self.client.force_login(get_user_model().objects.create_superuser('mail-admin', password='test-password'))
+        response = self.client.get(reverse('admin:inventory_mailbox_add'))
+        self.assertEqual(response.context['adminform'].form['poll_interval_minutes'].value(), 60)
+        response = self.client.post(reverse('admin:inventory_mailbox_add'), {
+            'name': 'Почта', 'host': 'imap.example.test', 'port': '993', 'username': 'u',
+            'password_env': 'B2B_IMAP_TEST', 'folder': 'INBOX', 'active': 'on', 'poll_interval_minutes': '1'})
+        self.assertContains(response, '5')
+        self.assertFalse(Mailbox.objects.filter(name='Почта').exists())
+
     def test_only_staff_with_change_permission_can_retry_failed_jobs(self):
         from django.contrib.auth.models import Permission
         from django.utils import timezone
@@ -919,6 +965,91 @@ class WorkerRecoveryTests(TestCase):
             tick(now)
         self.assertTrue(Delivery.objects.filter(recipient=recipient).exists())
 
+    def test_failed_or_interrupted_publication_blocks_old_scheduled_delivery_until_rebuilt(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from inventory.management.commands.b2b_worker import MINSK, tick
+        now = timezone.now()
+        scheduled = now.astimezone(MINSK).time().replace(tzinfo=None, microsecond=0)
+        source = Source.objects.create(name='S', supplier='S')
+        product = Product.objects.create(code='P', name='P')
+        Offer.objects.create(source=source, product=product, source_code='P', price=100, quantity=1)
+        profile = PriceProfile.objects.create(name='P', auto_publish=True)
+        old = publish_profile(profile.pk)
+        org = Organisation.objects.create(name='O', profile=profile)
+        recipient = MailRecipient.objects.create(organisation=org, email='buyer@example.test', mode='attachment', scheduled_time=scheduled)
+        job = PublicationJob.objects.create(profile=profile, scheduled_for=now-timedelta(seconds=1))
+        with patch('inventory.management.commands.b2b_worker.publish_profile', side_effect=ValueError('bad price')), \
+             patch('inventory.management.commands.b2b_worker.deliver') as send:
+            tick(now)
+            job.refresh_from_db()
+            self.assertEqual(job.status, 'failed')
+            self.assertFalse(Delivery.objects.filter(recipient=recipient).exists())
+            send.assert_not_called()
+            job.status = 'review'
+            job.save(update_fields=['status', 'updated_at'])
+            tick(now)
+            self.assertFalse(Delivery.objects.filter(recipient=recipient).exists())
+        new = publish_profile(profile.pk)
+        self.assertNotEqual(new.pk, old.pk)
+        with patch('inventory.management.commands.b2b_worker.deliver'):
+            tick(now)
+        self.assertEqual(Delivery.objects.get(recipient=recipient).publication_id, new.pk)
+
+    def test_queued_delivery_waits_for_failed_rebuild_without_blocking_other_profiles(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from inventory.management.commands.b2b_worker import tick
+        now = timezone.now()
+        source = Source.objects.create(name='S', supplier='S')
+        product = Product.objects.create(code='P', name='P')
+        Offer.objects.create(source=source, product=product, source_code='P', price=100, quantity=1)
+        profile = PriceProfile.objects.create(name='Blocked', auto_publish=True)
+        other = PriceProfile.objects.create(name='Other', auto_publish=True)
+        old = publish_profile(profile.pk)
+        other_release = publish_profile(other.pk)
+        org = Organisation.objects.create(name='Blocked buyer', profile=profile)
+        other_org = Organisation.objects.create(name='Other buyer', profile=other)
+        recipient = MailRecipient.objects.create(organisation=org, email='one@example.test', mode='attachment')
+        other_recipient = MailRecipient.objects.create(organisation=other_org, email='two@example.test', mode='attachment')
+        blocked = Delivery.objects.create(recipient=recipient, publication=old, scheduled_for=now-timedelta(seconds=2))
+        ready = Delivery.objects.create(recipient=other_recipient, publication=other_release, scheduled_for=now-timedelta(seconds=1))
+        PublicationJob.objects.create(profile=profile, scheduled_for=now-timedelta(seconds=3), status='failed')
+        with patch('inventory.management.commands.b2b_worker.deliver') as send:
+            tick(now)
+            send.assert_called_once_with(ready.pk)
+        blocked.refresh_from_db()
+        self.assertEqual(blocked.status, 'pending')
+        Delivery.objects.filter(pk=ready.pk).update(status='sent')
+        new = publish_profile(profile.pk)
+        with patch('inventory.management.commands.b2b_worker.deliver') as send:
+            tick(now)
+            send.assert_not_called()
+            blocked.refresh_from_db()
+            self.assertEqual(blocked.status, 'skipped')
+            replacement = Delivery.objects.get(recipient=recipient, publication=new)
+            self.assertEqual(replacement.scheduled_for, blocked.scheduled_for)
+            tick(now)
+            send.assert_called_once_with(replacement.pk)
+
+    def test_disabled_recipient_with_old_queued_release_does_not_block_queue(self):
+        from django.utils import timezone
+        from inventory.management.commands.b2b_worker import tick
+        now = timezone.now()
+        source = Source.objects.create(name='S', supplier='S')
+        product = Product.objects.create(code='P', name='P')
+        Offer.objects.create(source=source, product=product, source_code='P', price=100, quantity=1)
+        profile = PriceProfile.objects.create(name='P')
+        old = publish_profile(profile.pk)
+        org = Organisation.objects.create(name='O', profile=profile)
+        recipient = MailRecipient.objects.create(organisation=org, email='buyer@example.test', mode='attachment', active=False)
+        delivery = Delivery.objects.create(recipient=recipient, publication=old, scheduled_for=now)
+        publish_profile(profile.pk)
+        tick(now)
+        delivery.refresh_from_db()
+        self.assertEqual(delivery.status, 'failed')
+        self.assertIn('недоступен', delivery.error)
+
     def test_scheduled_delivery_uses_new_publication_once(self):
         from django.utils import timezone
         from inventory.management.commands.b2b_worker import MINSK, tick
@@ -935,6 +1066,7 @@ class WorkerRecoveryTests(TestCase):
             tick(now)
             first = Delivery.objects.get(recipient=recipient)
             self.assertNotEqual(first.publication_id, old.pk)
+            Delivery.objects.filter(pk=first.pk).update(status='sent')
             publish_profile(profile.pk)
             tick(now)
         self.assertEqual(Delivery.objects.filter(recipient=recipient).count(), 1)

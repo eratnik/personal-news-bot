@@ -117,6 +117,29 @@ class QuarantineFlowTests(TestCase):
         self.assertEqual(latest.lines.get(product=self.first).offer.source, self.other)
         self.assertFalse(PublicationJob.objects.filter(profile=self.profile, status='pending').exists())
 
+    def test_quarantine_change_is_not_skipped_as_identical_to_previously_sent_file(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from .delivery import queue_delivery
+        from .models import Delivery, MailRecipient, Organisation
+        Offer.objects.filter(source=self.other).update(available=False)
+        Offer.objects.filter(source=self.source, source_code='B').update(price=110)
+        old = publish_profile(self.profile.pk)
+        org = Organisation.objects.create(name='Покупатель', profile=self.profile)
+        recipient = MailRecipient.objects.create(organisation=org, email='buyer@example.test', mode='attachment')
+        now = timezone.now()
+        Delivery.objects.create(recipient=recipient, publication=old,
+                                scheduled_for=now - timedelta(days=1), status='sent')
+        self.stage('160', 'changed-after-delivery')
+        self.assertNotIn('A', self.workbook_codes(old))
+        same_release_job, created = queue_delivery(recipient, old, now)
+        self.assertTrue(created)
+        self.assertEqual(same_release_job.publication_id, old.pk)
+        new = publish_profile(self.profile.pk)
+        new_release_job, created = queue_delivery(recipient, new, now)
+        self.assertTrue(created)
+        self.assertEqual(new_release_job.publication_id, new.pk)
+
     def test_threshold_setting_is_percent_and_requires_permission(self):
         url = reverse('workspace_quarantine_settings')
         self.assertEqual(self.client.post(url, {'source_id': self.source.pk, 'percent': '15,25', 'old_percent': '50.00'}).status_code, 302)

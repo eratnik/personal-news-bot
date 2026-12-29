@@ -100,9 +100,16 @@ def queue_delivery(recipient, publication, scheduled_for):
     if recipient.skip_identical:
         previous = (Delivery.objects.filter(recipient=recipient, status='sent').select_related('publication')
                     .order_by('-updated_at', '-id').first())
-        if previous and (previous.publication_id == publication.pk or
-                         customer_content_hash(previous.publication) == customer_content_hash(publication)):
-            return None, False
+        if previous:
+            # A historical workbook can lose lines after it was sent when an
+            # offer enters quarantine. Its current filtered hash then no longer
+            # describes the file the recipient actually received. Send again
+            # conservatively rather than incorrectly declaring it identical.
+            prior_lines = previous.publication.lines
+            previous_changed_by_quarantine = (safe_publication_lines(previous.publication).count() != prior_lines.count())
+            if not previous_changed_by_quarantine and (previous.publication_id == publication.pk or
+                    customer_content_hash(previous.publication) == customer_content_hash(publication)):
+                return None, False
     return Delivery.objects.get_or_create(recipient=recipient, publication=publication, scheduled_for=scheduled_for)
 
 

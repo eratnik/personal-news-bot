@@ -832,6 +832,7 @@ class RegistrationTests(TestCase):
         self.assertEqual(self.client.get('/admin/').status_code, 404)
         self.assertEqual(self.client.get('/').status_code, 404)
         self.assertEqual(self.client.get('/backup/').status_code, 404)
+        self.assertEqual(self.client.post('/backup/upload/').status_code, 404)
         self.assertEqual(self.client.get('/buyer/login/').status_code, 200)
 
     def test_backup_page_restricted_to_superuser(self):

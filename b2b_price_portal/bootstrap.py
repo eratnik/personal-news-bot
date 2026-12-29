@@ -97,6 +97,9 @@ http {
   listen 8099;
   allow 172.30.32.2; deny all;
   location /static/ { alias /app/staticfiles/; }
+  location = /backup/upload/ { client_max_body_size 1025m; proxy_set_header Host localhost;
+    proxy_set_header X-Forwarded-Proto https; proxy_set_header X-Ingress-Path $http_x_ingress_path;
+    proxy_pass http://127.0.0.1:8000; }
   location / { proxy_set_header Host localhost; proxy_set_header X-Forwarded-Proto https;
     proxy_set_header X-Ingress-Path $http_x_ingress_path; proxy_pass http://127.0.0.1:8000; }
  }
@@ -106,6 +109,7 @@ http {
   access_log /dev/stdout proxy_denied if=$log_denied;
   allow NETWORK; deny all;
   if ($trusted_protocol != yes) { return 403; }
+  location = /backup/upload/ { return 404; }
   STAFF_LOCATIONS
   BUYER_LOCATIONS
  }

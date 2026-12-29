@@ -1,1 +1,14 @@
-{% extends "admin/base_site.html" %}{% block content %}<p>Копия содержит базу и секреты приложения; храните её в защищённом месте.</p><form method="post">{% csrf_token %}<button>Создать копию</button></form>{% for file in files %}<p><a href="{% url 'staff_backup_download' file %}">{{ file }}</a></p>{% empty %}<p>Резервных копий пока нет.</p>{% endfor %}<p>Для восстановления выберите имя файла в настройке приложения restore_backup_filename и перезапустите его.</p>{% endblock %}
+{% extends "admin/base_site.html" %}{% block content %}
+<p>Копия может содержать базу и секреты приложения; храните её в защищённом месте.</p>
+<form method="post">{% csrf_token %}<button>Создать копию</button></form>
+<h2>Сохранённые копии</h2>
+{% for file in files %}<p><a href="{% url 'staff_backup_download' file %}">{{ file }}</a></p>{% empty %}<p>Резервных копий пока нет.</p>{% endfor %}
+{% if allow_backup_upload %}
+<h2>Подготовить базу к восстановлению</h2>
+<p>Загрузите ZIP размером до 1 ГиБ, содержащий только файл <strong>portal.sqlite3</strong>. Приложение проверит базу и сохранит архив в закрытом каталоге. При загрузке работающая база не изменится.</p>
+<form method="post" action="{% url 'staff_backup_upload' %}" enctype="multipart/form-data">{% csrf_token %}
+<label for="id_backup">ZIP с базой:</label> <input id="id_backup" name="backup" type="file" accept=".zip,application/zip" required>
+<button type="submit">Проверить и сохранить</button></form>
+{% endif %}
+<p>Для восстановления выберите имя файла в настройке приложения <code>restore_backup_filename</code> и перезапустите его. Восстановление заменит текущую базу; сначала сохраните отдельную копию.</p>
+{% endblock %}

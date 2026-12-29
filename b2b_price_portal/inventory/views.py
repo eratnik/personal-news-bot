@@ -1027,7 +1027,32 @@ def staff_backups(request):
         return redirect('staff_backups')
     files = sorted((data / 'backups').glob('b2b-*.zip'), reverse=True) if (data / 'backups').is_dir() else []
     return render(request, 'admin/inventory/backups.html', {**admin.site.each_context(request),
-                  'title': 'Резервные копии', 'files': [file.name for file in files]})
+                  'title': 'Резервные копии', 'files': [file.name for file in files],
+                  'allow_backup_upload': request.META.get('b2b.trusted_ingress') is True})
+
+
+@never_cache
+@require_POST
+def staff_backup_upload(request):
+    import os
+    from django.contrib import messages
+    from .backup_upload import stage_database_archive
+    if not request.user.is_superuser or request.META.get('b2b.trusted_ingress') is not True:
+        raise PermissionDenied
+    upload = request.FILES.get('backup')
+    if upload is None:
+        messages.error(request, 'Выберите ZIP с базой портала.')
+        return redirect('staff_backups')
+    try:
+        name = stage_database_archive(upload, os.environ.get('B2B_DATA_DIR', '/data'))
+    except ValueError as exc:
+        messages.error(request, str(exc))
+    except OSError:
+        messages.error(request, 'Не удалось сохранить или проверить архив.')
+    else:
+        AuditEvent.objects.create(actor=request.user, event='backup.database_staged', reference=name)
+        messages.success(request, 'База проверена и подготовлена. Действующая база не изменена; восстановление запускается отдельно.')
+    return redirect('staff_backups')
 
 
 @never_cache

@@ -73,14 +73,17 @@ def parse(raw):
             for row_index, row in enumerate(sheet.iter_rows(min_row=header + 1, max_row=sheet.max_row or 50001,
                                                             max_col=max(cols.values()) + 1), header + 1):
                 cell = row[cols['article']]
+                name_cell = row[cols['name']]
                 if row_index > 50000:
                     raise ValueError('Лист Excel слишком большой.')
+                if (name_cell.data_type not in ('f', 'e') and isinstance(name_cell.value, str)
+                        and 'не использовать' in ' '.join(name_cell.value.casefold().split())):
+                    continue
                 if cell.value is None or str(cell.value).strip() == '':
                     continue
                 if cell.data_type in ('f', 'e') or isinstance(cell.value, bool):
                     raise ValueError(f'Строка {cell.row}: некорректный артикул.')
                 article = str(cell.value).strip()
-                name_cell = row[cols['name']]
                 if len(article) > 250 or name_cell.data_type in ('f', 'e') or not isinstance(name_cell.value, str) or not name_cell.value.strip():
                     raise ValueError(f'Строка {cell.row}: проверьте артикул и наименование.')
                 if article in products:

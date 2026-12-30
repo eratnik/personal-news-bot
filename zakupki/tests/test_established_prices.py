@@ -42,6 +42,17 @@ class EstablishedPricesTests(unittest.TestCase):
         monitor.DATA, monitor.OPTIONS = self.old_data, self.old_options
         self.tmp.cleanup()
 
+    def test_skip_do_not_use_before_checking_duplicates_and_prices(self):
+        products = ep.parse(workbook([
+            ['A', 'Уплотнение (НЕ   ИСПОЛЬЗОВАТЬ)', 0, None, 0],
+            ['A', 'Уплотнение', 7.77, None, 27],
+            ['B', 'Не использовать товар', 3, None, 4],
+        ]))
+        self.assertEqual(list(products), ['A'])
+        self.assertEqual(products['A']['wholesale'], 777)
+        with self.assertRaisesRegex(ValueError, 'повторяется'):
+            ep.parse(workbook([['A', 'Уплотнение', 1, None, 2], ['A', 'Другая позиция', 3, None, 4]]))
+
     def test_import_history_empty_price_missing_product_and_duplicates(self):
         first = ep.parse(workbook([['A', 'Холодильник', 90, 150, 100], ['B', 'Деталь', 20, None, 25]]))
         with monitor.database() as db:

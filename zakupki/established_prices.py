@@ -33,6 +33,17 @@ def initialize(db):
             filename TEXT NOT NULL, status TEXT NOT NULL, imported INTEGER NOT NULL DEFAULT 0,
             updated INTEGER NOT NULL, PRIMARY KEY(scope,validity,uid)
         );
+        CREATE TABLE IF NOT EXISTS manual_purchase_prices (
+            product_id INTEGER PRIMARY KEY, price INTEGER NOT NULL, updated INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS manual_purchase_history (
+            id INTEGER PRIMARY KEY, product_id INTEGER NOT NULL, changed INTEGER NOT NULL,
+            actor TEXT NOT NULL, old_price INTEGER, new_price INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS manual_purchase_history_product ON manual_purchase_history(product_id,id DESC);
+        CREATE TRIGGER IF NOT EXISTS manual_purchase_prices_cleanup AFTER DELETE ON inventory_products
+        BEGIN DELETE FROM manual_purchase_prices WHERE product_id=OLD.id;
+              DELETE FROM manual_purchase_history WHERE product_id=OLD.id; END;
     ''')
 
 

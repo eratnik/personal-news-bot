@@ -53,6 +53,48 @@ class EstablishedPricesTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'повторяется'):
             ep.parse(workbook([['A', 'Уплотнение', 1, None, 2], ['A', 'Другая позиция', 3, None, 4]]))
 
+    def test_manual_purchase_price_markup_date_and_history(self):
+        now = int(time.time())
+        with monitor.database() as db:
+            product = inventory.add_product(db, 'Деталь', 'parts', article='P')
+            ep.apply(db, ep.parse(workbook([['P', 'Деталь', 120, None, 150]])), now)
+            monitor.save_manual_purchase(db, str(product), 'parts', '100,00', 'Коллега', now)
+            monitor.save_manual_purchase(db, str(product), 'parts', '100', 'Коллега', now+10)
+            history = db.execute('SELECT * FROM manual_purchase_history').fetchall()
+            self.assertEqual(len(history), 1)
+            self.assertEqual(db.execute('SELECT updated FROM manual_purchase_prices').fetchone()[0], now+10)
+            html = monitor.established_monitor(db, {'set_prices':['1'], 'set_stock':['all']}, [], monitor.form)
+            self.assertIn('Наценка +20.0%', html)
+            self.assertIn('Наценка +50.0%', html)
+            self.assertIn('Вручную ·', html)
+            monitor.save_manual_purchase(db, str(product), 'parts', '110', 'Коллега', now+20)
+            self.assertEqual(db.execute('SELECT count(*) FROM manual_purchase_history').fetchone()[0], 2)
+            monitor.save_manual_purchase(db, str(product), 'parts', '', 'Коллега', now+30)
+            self.assertEqual(db.execute('SELECT count(*) FROM manual_purchase_history').fetchone()[0], 3)
+            self.assertIsNone(db.execute('SELECT * FROM manual_purchase_prices').fetchone())
+            with self.assertRaises(monitor.FormError):
+                monitor.save_manual_purchase(db, str(product), 'parts', 'not a price', 'Коллега')
+        page = monitor.page({'stock_view':['parts'], 'stock_item':[str(product)]})
+        self.assertIn('История ручной закупочной цены', page)
+        self.assertIn('Коллега', page)
+
+    def test_manual_purchase_card_saves_over_http(self):
+        with monitor.database() as db:
+            product = inventory.add_product(db, 'Деталь', 'parts', article='P')
+        with ThreadingHTTPServer(('127.0.0.1', 0), monitor.Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                payload = urllib.parse.urlencode({'token':monitor.TOKEN, 'action':'manual_purchase_save',
+                    'category':'parts', 'product_id':str(product), 'manual_price':'120.50'}).encode()
+                with urllib.request.urlopen(f'http://127.0.0.1:{server.server_port}/', payload) as response:
+                    self.assertIn('120.50', response.read().decode())
+                with monitor.database() as db:
+                    self.assertEqual(db.execute('SELECT price FROM manual_purchase_prices').fetchone()[0], 12050)
+            finally:
+                server.shutdown()
+                thread.join()
+
     def test_import_history_empty_price_missing_product_and_duplicates(self):
         first = ep.parse(workbook([['A', 'Холодильник', 90, 150, 100], ['B', 'Деталь', 20, None, 25]]))
         with monitor.database() as db:

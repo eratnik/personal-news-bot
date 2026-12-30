@@ -52,7 +52,7 @@ EDITOR_ACTIONS = frozenset({"add", "watch", "remove", "model_bind", "model_clear
                             "stock_bind", "stock_unbind", "stock_norms", "inventory_add", "inventory_bind",
                             "inventory_ignore", "inventory_restore", "inventory_unbind", "inventory_update",
                             "inventory_norm_save", "inventory_norm_save_all", "inventory_archive_products", "inventory_restore_products", "match_bind", "match_manual", "check_stock_mail", "stock_region_save",
-                            "stock_location_save", "stock_location_alias", "stock_structure_save_all", "inventory_update_all", "stock_aliases_save_all", "norm_import_apply", "watch_note_save", "stock_reports_save_all", "stock_report_retry", "price_mail_rule_save", "check_price_mail"})
+                            "stock_location_save", "stock_location_alias", "stock_structure_save_all", "inventory_update_all", "stock_aliases_save_all", "norm_import_apply", "watch_note_save", "stock_reports_save_all", "stock_report_retry", "price_mail_rule_save", "check_price_mail", "manual_purchase_save"})
 IMPORT_LIMIT = 5 * 1024 * 1024
 XLSX_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 LOCK = threading.Lock()
@@ -982,6 +982,29 @@ def decision(row):
 
 def amount(value):
     return "—" if value is None else f"{Decimal(value) / 100:.2f}"
+
+
+def save_manual_purchase(db, product, category, raw, actor, now=None):
+    if not product.isascii() or not product.isdigit() or len(product) > 10 or category not in {'appliances', 'parts'}:
+        raise FormError('Выберите товар.')
+    owner = db.execute('SELECT watch_item FROM inventory_products WHERE id=? AND category=?', (int(product), category)).fetchone()
+    if not owner or owner['watch_item']:
+        raise FormError('Ручная цена доступна только для товара без мониторинга цен.')
+    raw = raw.strip()
+    value = None
+    if raw:
+        if not re.fullmatch(r'\d{1,9}(?:[.,]\d{1,2})?', raw) or (value := money(raw)) is None:
+            raise FormError('Укажите положительную цену с точностью до двух знаков после запятой.')
+    old = db.execute('SELECT price FROM manual_purchase_prices WHERE product_id=?', (int(product),)).fetchone()
+    previous = old['price'] if old else None
+    now = int(time.time() if now is None else now)
+    if value != previous:
+        db.execute('INSERT INTO manual_purchase_history(product_id,changed,actor,old_price,new_price) VALUES(?,?,?,?,?)',
+                   (int(product), now, str(actor or 'Пользователь')[:200], previous, value))
+    if value is None:
+        db.execute('DELETE FROM manual_purchase_prices WHERE product_id=?', (int(product),))
+    else:
+        db.execute('INSERT OR REPLACE INTO manual_purchase_prices(product_id,price,updated) VALUES(?,?,?)', (int(product), value, now))
 
 
 def enrich_stock_prices(db, snapshot, watched=None, now=None):
@@ -2826,6 +2849,7 @@ def established_card(db, article):
 def established_monitor(db, query, watched, render_form):
     latest = db.execute('SELECT * FROM established_price_imports ORDER BY id DESC LIMIT 1').fetchone()
     imports = {r['article']: dict(r) for r in db.execute('SELECT * FROM established_prices')}
+    manual_prices = {r['product_id']: dict(r) for r in db.execute('SELECT * FROM manual_purchase_prices')}
     linked_articles = {r[0] for r in db.execute('SELECT article FROM inventory_links')}
     ignored = {r[0] for r in db.execute('SELECT article FROM inventory_ignored')}
     products = []
@@ -2888,6 +2912,7 @@ def established_monitor(db, query, watched, render_form):
         date = datetime.fromtimestamp(price['received'], stock_delivery.MINSK).strftime('%d.%m.%Y %H:%M') if price else '—'
         detail = ('?' + urllib.parse.urlencode({'item': product['watch_item']})) if product and product['watch_item'] else (
                  inventory_views.stock_url(product['category'], stock_item=product['id']) if product else '?manage_inventory=1&inventory_filter=unmatched')
+        manual = manual_prices.get(product['id']) if product and not product['watch_item'] else None
         buy = 'Нет актуальной цены'
         buy_note = ''
         if watch and watch.get('price_fresh'):
@@ -2898,13 +2923,17 @@ def established_monitor(db, query, watched, render_form):
                 buy_note = 'Остаток не подтверждён'
             else:
                 buy = 'Нет закупочной цены'
+        elif manual:
+            buy = amount(manual['price'])
+            buy_note = 'Вручную · ' + datetime.fromtimestamp(manual['updated'], stock_delivery.MINSK).strftime('%d.%m.%Y')
         low = amount(watch['low_90']) if watch else '—'
         supplier = watch.get('buy_supplier') if watch and watch.get('price_fresh') else None
         if supplier and (watch['buy'] is not None or watch['unavailable_buy'] is not None):
             buy_note = (buy_note + ' · ' if buy_note else '') + supplier
         def sub(value):
             return f'<span class="sub">{esc(value)}</span>' if value else ''
-        purchase = (watch['buy'] if watch['buy'] is not None else watch['unavailable_buy']) if watch and watch.get('price_fresh') else None
+        purchase = ((watch['buy'] if watch['buy'] is not None else watch['unavailable_buy'])
+                    if watch and watch.get('price_fresh') else manual['price'] if manual else None)
         def markup(key):
             if not purchase or not price or missing or price[key] is None:
                 return ''
@@ -2942,7 +2971,7 @@ def established_monitor(db, query, watched, render_form):
     events = ''.join(f'<tr><td>{datetime.fromtimestamp(r["received"], stock_delivery.MINSK):%d.%m.%Y %H:%M}</td>'
         f'<td>{esc(r["sender"])}</td><td>{esc(r["subject"])}</td><td>{esc(r["filename"] or "—")}</td><td>{esc(r["status"])}</td></tr>' for r in log)
     return (f'<section><h2>Мониторинг установленных цен · {len(html_rows)}</h2><p class="sub">Последний прайс: {esc(timestamp)}. '
-        'Сравнение: разница от минимальной цены конкурента; ±5% включительно — около рынка. Наценка рассчитана от текущей закупочной цены. '
+        'Сравнение: разница от минимальной цены конкурента; ±5% включительно — около рынка. Наценка рассчитана от закупочной цены. '
         'Цены, отсутствующие в последнем прайсе, считаются незаполненными.</p>'
         f'{filters}{filter_hint}<div class="table watch-scroll" role="region" aria-label="Установленные цены" tabindex="0"><table class="established-table">'
         '<colgroup><col style="width:19%"><col style="width:5%"><col style="width:10%"><col style="width:8%">'
@@ -3064,6 +3093,21 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         if stock_category and stock_product.isascii() and stock_product.isdigit() and len(stock_product) <= 10:
             article_row = db.execute('SELECT article FROM inventory_links WHERE product_id=?', (int(stock_product),)).fetchone()
             inventory_price_card = established_card(db, article_row['article']) if article_row else ''
+            manual_product = db.execute('SELECT watch_item FROM inventory_products WHERE id=? AND category=?', (int(stock_product), stock_category)).fetchone()
+            if manual_product and not manual_product['watch_item']:
+                manual = db.execute('SELECT price,updated FROM manual_purchase_prices WHERE product_id=?', (int(stock_product),)).fetchone()
+                manual_history = db.execute('SELECT * FROM manual_purchase_history WHERE product_id=? ORDER BY id DESC LIMIT 100', (int(stock_product),)).fetchall()
+                value = amount(manual['price']) if manual else ''
+                stamp = (datetime.fromtimestamp(manual['updated'], stock_delivery.MINSK).strftime('%d.%m.%Y %H:%M') if manual else 'не задана')
+                fields = (f'<input type="hidden" name="product_id" value="{esc(stock_product)}">'
+                          f'<input type="hidden" name="category" value="{esc(stock_category)}">'
+                          f'<label>Закупочная цена, BYN<input name="manual_price" inputmode="decimal" value="{esc(value)}" placeholder="Не задана"></label>'
+                          '<button>Сохранить цену</button>')
+                changes_html = ''.join(f'<li>{datetime.fromtimestamp(c["changed"], stock_delivery.MINSK):%d.%m.%Y %H:%M} · {esc(c["actor"])}: {amount(c["old_price"])} → {amount(c["new_price"])} BYN</li>' for c in manual_history)
+                inventory_price_card += ('<section><h3>Закупочная цена для расчёта наценки</h3>'
+                    f'<p class="sub">Вводится вручную. Обновлена: {esc(stamp)}. Чтобы удалить цену, очистите поле.</p>'
+                    + render_form('manual_purchase_save', fields, 'fields')
+                    + f'<details><summary>История ручной закупочной цены</summary><ul>{changes_html or "<li>Изменений нет</li>"}</ul></details></section>')
         changes = db.execute('SELECT * FROM watch_changes WHERE item=? ORDER BY id DESC LIMIT 100', (item,)).fetchall() if selected else []
         stock_changes = []
         if stock_category and stock_product.isascii() and stock_product.isdigit() and len(stock_product) <= 10:
@@ -4081,6 +4125,14 @@ class Handler(BaseHTTPRequestHandler):
             if self.editor and action not in EDITOR_ACTIONS:
                 self.send_error(403)
                 return
+            if action == 'manual_purchase_save':
+                product = data.get('product_id', '')
+                category = data.get('category', '')
+                with database() as db:
+                    db.execute('BEGIN IMMEDIATE')
+                    save_manual_purchase(db, product, category, data.get('manual_price', ''), AUDIT_CONTEXT.actor)
+                self.render({'stock_view': [category], 'stock_item': [product]})
+                return
             if action == 'price_mail_rule_save':
                 sender = data.get('price_mail_sender', '').strip()
                 subject = data.get('price_mail_subject', '').strip()
@@ -4558,6 +4610,9 @@ class Handler(BaseHTTPRequestHandler):
                 query['stock_item'] = [data.get('product_id', '')]
                 if data.get('action') == 'inventory_norm_save_all':
                     query['_norm_submitted'] = data
+            if data.get('action') == 'manual_purchase_save':
+                query['stock_view'] = [data.get('category', '')]
+                query['stock_item'] = [data.get('product_id', '')]
             if data.get('action') == 'norm_import_apply':
                 query['stock_view'] = [data.get('category', '')]
             if data.get("action") == "stock_bind":

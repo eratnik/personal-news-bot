@@ -2872,6 +2872,26 @@ def established_monitor(db, query, watched, render_form):
     presence_options = {'': 'Все', 'present': 'Есть цена', 'missing': 'Нет цены'}
     presence = {key: query.get('set_' + key, [''])[0] for key in ('market', 'wholesale', 'shop')}
     presence = {key: value if value in presence_options else '' for key, value in presence.items()}
+    limits_raw = {f'{kind}_{bound}': query.get(f'set_{kind}_{bound}', [''])[0].strip()[:30]
+                  for kind in ('wholesale', 'shop') for bound in ('min', 'max')}
+    limits = {}
+    filter_error = ''
+    for key, value in limits_raw.items():
+        if not value:
+            limits[key] = None
+            continue
+        try:
+            n = Decimal(value.replace(',', '.'))
+            if not n.is_finite() or abs(n) > 1000000:
+                raise ValueError()
+            limits[key] = n
+        except (InvalidOperation, ValueError):
+            limits[key] = None
+            filter_error = 'Укажите корректные границы наценки в процентах.'
+    for kind in ('wholesale', 'shop'):
+        lo, hi = limits[f'{kind}_min'], limits[f'{kind}_max']
+        if lo is not None and hi is not None and lo > hi:
+            filter_error = 'Нижняя граница наценки не может быть больше верхней.'
     candidates = []
     if mapping != 'unmatched':
         for product in products:
@@ -2892,6 +2912,19 @@ def established_monitor(db, query, watched, render_form):
         price = imports.get(article)
         missing = bool(price and latest and price['import_id'] != latest['id'])
         market = watch['market'] if watch else None
+        manual = manual_prices.get(product['id']) if product and not product['watch_item'] else None
+        purchase = ((watch['buy'] if watch['buy'] is not None else watch['unavailable_buy'])
+                    if watch and watch.get('price_fresh') else manual['price'] if manual else None)
+        markups = {kind: ((Decimal(price[kind]) - Decimal(purchase)) * 100 / Decimal(purchase)).quantize(Decimal('0.1'))
+                   if purchase and price and not missing and price[kind] is not None else None
+                   for kind in ('wholesale', 'shop')}
+        if filter_error or any(
+            (limits[f'{kind}_min'] is not None or limits[f'{kind}_max'] is not None) and
+            (markups[kind] is None or
+             (limits[f'{kind}_min'] is not None and markups[kind] < limits[f'{kind}_min']) or
+             (limits[f'{kind}_max'] is not None and markups[kind] > limits[f'{kind}_max']))
+            for kind in ('wholesale', 'shop')):
+            continue
         has_values = {'market': market is not None,
                       'wholesale': bool(price and not missing and price['wholesale'] is not None),
                       'shop': bool(price and not missing and price['shop'] is not None)}
@@ -2912,7 +2945,6 @@ def established_monitor(db, query, watched, render_form):
         date = datetime.fromtimestamp(price['received'], stock_delivery.MINSK).strftime('%d.%m.%Y %H:%M') if price else '—'
         detail = ('?' + urllib.parse.urlencode({'item': product['watch_item']})) if product and product['watch_item'] else (
                  inventory_views.stock_url(product['category'], stock_item=product['id']) if product else '?manage_inventory=1&inventory_filter=unmatched')
-        manual = manual_prices.get(product['id']) if product and not product['watch_item'] else None
         buy = 'Нет актуальной цены'
         buy_note = ''
         if watch and watch.get('price_fresh'):
@@ -2932,13 +2964,8 @@ def established_monitor(db, query, watched, render_form):
             buy_note = (buy_note + ' · ' if buy_note else '') + supplier
         def sub(value):
             return f'<span class="sub">{esc(value)}</span>' if value else ''
-        purchase = ((watch['buy'] if watch['buy'] is not None else watch['unavailable_buy'])
-                    if watch and watch.get('price_fresh') else manual['price'] if manual else None)
         def markup(key):
-            if not purchase or not price or missing or price[key] is None:
-                return ''
-            ratio = (Decimal(price[key]) - Decimal(purchase)) * 100 / Decimal(purchase)
-            return f'Наценка {ratio:+.1f}%'
+            return f'Наценка {markups[key]:+.1f}%' if markups[key] is not None else ''
         html_rows.append(f'<tr><td><a href="{esc(detail)}">{esc(name)}</a><span class="sub">{esc(article)}</span></td>'
             f'<td>{esc(stock if stock is not None else "Нет данных")}</td><td>{esc(buy)}{sub(buy_note)}</td><td>{esc(low)}</td>'
             f'<td>{esc(market_text)}{sub(shops)}</td><td>{esc(price_value("wholesale"))}{sub(markup("wholesale"))}</td><td>{esc(price_value("shop"))}{sub(markup("shop"))}</td>'
@@ -2946,6 +2973,10 @@ def established_monitor(db, query, watched, render_form):
             f'<td>{esc(date)}{sub("Нет в последнем прайсе" if missing else "")}</td></tr>')
     def options(choices, selected):
         return ''.join(f'<option value="{esc(k)}"{" selected" if k == selected else ""}>{esc(v)}</option>' for k,v in choices.items())
+    percent_fields = ''.join(f'<label>{label} {bound_label}, %<input name="set_{kind}_{bound}" '
+        f'inputmode="decimal" maxlength="30" value="{esc(limits_raw[f"{kind}_{bound}"])}" placeholder="Не задано"></label>'
+        for kind, label in (('wholesale', 'Опт'), ('shop', 'Магазины'))
+        for bound, bound_label in (('min', 'от (≥)'), ('max', 'до (≤)')))
     filters = (f'<form method="get" class="fields established-filters"><input type="hidden" name="set_prices" value="1">'
         f'<label>Поиск<input name="set_q" maxlength="120" value="{esc(search)}" placeholder="Название или артикул 1С"></label>'
         f'<label>Остаток<select name="set_stock">{options(availability_options, available)}</select></label>'
@@ -2954,7 +2985,10 @@ def established_monitor(db, query, watched, render_form):
         f'<label>Конкуренты<select name="set_market">{options(presence_options, presence["market"])}</select></label>'
         f'<label>Цена опт<select name="set_wholesale">{options(presence_options, presence["wholesale"])}</select></label>'
         f'<label>Цена магазины<select name="set_shop">{options(presence_options, presence["shop"])}</select></label>'
-        '<button>Показать</button> <a href="?set_prices=1">Сбросить</a></form>')
+        '<button>Показать</button> <a href="?set_prices=1">Сбросить</a>'
+        f'<details class="established-percent"{" open" if any(limits_raw.values()) else ""}><summary>Фильтр по наценке, %</summary>'
+        f'<div class="fields">{percent_fields}</div><p class="sub">От закупочной цены; сравнивается отображаемое значение. Без закупки наценку рассчитать нельзя.</p></details>'
+        f'{f"<p role=alert>{esc(filter_error)}</p>" if filter_error else ""}</form>')
     filter_hint = ('<p class="sub">Для несопоставленных товаров остаток неизвестен. Чтобы увидеть их, выберите «Все» или «Нет данных об остатке».</p>'
                    if mapping != 'linked' and available == 'available' else '')
     timestamp = datetime.fromtimestamp(latest['received'], stock_delivery.MINSK).strftime('%d.%m.%Y %H:%M') if latest else 'ещё не загружены'
@@ -3862,6 +3896,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     .fields,.source,.search{{display:flex;flex-wrap:wrap;align-items:end;gap:12px}} .source{{padding:12px 0;border-bottom:1px solid #edf1ef}}
     .source label{{flex:1 1 210px}} .fields label{{flex:1 1 155px}} label{{display:block;font-size:14px}}
     .fields.established-filters label{{flex:1 1 125px;min-width:0}}
+    .established-percent{{flex:1 0 100%;padding:8px 12px}} .established-percent .fields{{margin-top:8px}}
     input,select,button,textarea{{font:inherit;padding:9px 12px;border:1px solid #a9bcb5;border-radius:8px}}
     textarea{{display:block;width:100%;margin-top:5px;resize:vertical}}
     input{{display:block;width:100%;margin-top:5px}} button{{background:#124c3c;color:white;border-color:#124c3c;cursor:pointer}}

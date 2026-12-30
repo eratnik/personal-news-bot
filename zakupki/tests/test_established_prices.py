@@ -95,6 +95,25 @@ class EstablishedPricesTests(unittest.TestCase):
                 server.shutdown()
                 thread.join()
 
+    def test_markup_filters_include_boundaries_and_exclude_missing(self):
+        now = int(time.time())
+        with monitor.database() as db:
+            a = inventory.add_product(db, 'Деталь A', 'parts', article='A')
+            inventory.add_product(db, 'Деталь B', 'parts', article='B')
+            monitor.save_manual_purchase(db, str(a), 'parts', '100', 'Коллега', now)
+            ep.apply(db, ep.parse(workbook([['A', 'Деталь A', 120, None, 150],
+                                           ['B', 'Деталь B', 120, None, 150]])), now)
+            def view(**kw):
+                return monitor.established_monitor(db, {'set_prices':['1'], 'set_stock':['all'],
+                    **{k:[v] for k,v in kw.items()}}, [], monitor.form)
+            html = view(set_wholesale_min='20', set_wholesale_max='20', set_shop_min='50,0', set_shop_max='50')
+            self.assertIn('Деталь A', html)
+            self.assertNotIn('Деталь B', html)
+            self.assertNotIn('Деталь A', view(set_shop_min='50.1'))
+            self.assertNotIn('Деталь A', view(set_wholesale_max='19.9'))
+            self.assertIn('Нижняя граница', view(set_shop_min='51', set_shop_max='50'))
+            self.assertIn('Укажите корректные границы', view(set_shop_min='abc'))
+
     def test_import_history_empty_price_missing_product_and_duplicates(self):
         first = ep.parse(workbook([['A', 'Холодильник', 90, 150, 100], ['B', 'Деталь', 20, None, 25]]))
         with monitor.database() as db:

@@ -164,6 +164,34 @@ class EstablishedPricesTests(unittest.TestCase):
             self.assertIn('Нет актуальной цены конкурента', html)
             self.assertNotIn('Выше рынка ·', html)
 
+    def test_price_presence_filters_and_markup(self):
+        now = int(time.time())
+        with monitor.database() as db:
+            db.execute("INSERT INTO watch(item,name) VALUES('sku','Товар A')")
+            inventory.add_product(db, 'Товар A', 'appliances', watch_item='sku', article='A')
+            inventory.add_product(db, 'Товар B', 'parts', article='B')
+            ep.apply(db, ep.parse(workbook([['A', 'Товар A', 120, None, 150],
+                                           ['B', 'Товар B', None, None, 10]])), now)
+            watch = {'item':'sku', 'market':20000, 'market_shops':['shop.example'], 'buy':10000,
+                     'unavailable_buy':None, 'buy_supplier':'Поставщик', 'price_fresh':True, 'low_90':10000}
+            def view(**filters):
+                return monitor.established_monitor(db, {'set_prices':['1'], 'set_stock':['all'],
+                    **{k:[v] for k,v in filters.items()}}, [watch], monitor.form)
+            html = view()
+            self.assertIn('Наценка +20.0%', html)
+            self.assertIn('Наценка +50.0%', html)
+            self.assertNotIn('Товар A', view(set_market='missing'))
+            self.assertIn('Товар B', view(set_market='missing'))
+            self.assertNotIn('Товар A', view(set_wholesale='missing'))
+            self.assertIn('Товар B', view(set_wholesale='missing'))
+            self.assertIn('Товар A', view(set_shop='present'))
+            watch['price_fresh'] = False
+            self.assertNotIn('Наценка +50.0%', view())
+            watch['price_fresh'] = True
+            ep.apply(db, ep.parse(workbook([['B', 'Товар B', None, None, 10]])), now+1)
+            self.assertIn('Товар A', view(set_shop='missing'))
+            self.assertNotIn('Наценка +50.0%', view())
+
     def test_invalid_newer_price_does_not_replace_old_values(self):
         with monitor.database() as db:
             ep.apply(db, ep.parse(workbook([['A', 'Товар', 1, None, 2]])), 100)

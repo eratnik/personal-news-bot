@@ -2845,6 +2845,9 @@ def established_monitor(db, query, watched, render_form):
     mapping = query.get('set_mapping', ['linked'])[0]
     if mapping not in ('linked', 'unmatched', 'all'):
         mapping = 'linked'
+    presence_options = {'': 'Все', 'present': 'Есть цена', 'missing': 'Нет цены'}
+    presence = {key: query.get('set_' + key, [''])[0] for key in ('market', 'wholesale', 'shop')}
+    presence = {key: value if value in presence_options else '' for key, value in presence.items()}
     candidates = []
     if mapping != 'unmatched':
         for product in products:
@@ -2865,6 +2868,12 @@ def established_monitor(db, query, watched, render_form):
         price = imports.get(article)
         missing = bool(price and latest and price['import_id'] != latest['id'])
         market = watch['market'] if watch else None
+        has_values = {'market': market is not None,
+                      'wholesale': bool(price and not missing and price['wholesale'] is not None),
+                      'shop': bool(price and not missing and price['shop'] is not None)}
+        if any((value == 'present' and not has_values[key]) or (value == 'missing' and has_values[key])
+               for key, value in presence.items()):
+            continue
         status, diff, ratio = established_prices.market_comparison(price['shop'] if price else None, market, missing=missing)
         if not product:
             status = 'Нет сопоставления'
@@ -2895,18 +2904,27 @@ def established_monitor(db, query, watched, render_form):
             buy_note = (buy_note + ' · ' if buy_note else '') + supplier
         def sub(value):
             return f'<span class="sub">{esc(value)}</span>' if value else ''
+        purchase = (watch['buy'] if watch['buy'] is not None else watch['unavailable_buy']) if watch and watch.get('price_fresh') else None
+        def markup(key):
+            if not purchase or not price or missing or price[key] is None:
+                return ''
+            ratio = (Decimal(price[key]) - Decimal(purchase)) * 100 / Decimal(purchase)
+            return f'Наценка {ratio:+.1f}%'
         html_rows.append(f'<tr><td><a href="{esc(detail)}">{esc(name)}</a><span class="sub">{esc(article)}</span></td>'
             f'<td>{esc(stock if stock is not None else "Нет данных")}</td><td>{esc(buy)}{sub(buy_note)}</td><td>{esc(low)}</td>'
-            f'<td>{esc(market_text)}{sub(shops)}</td><td>{esc(price_value("wholesale"))}</td><td>{esc(price_value("shop"))}</td>'
+            f'<td>{esc(market_text)}{sub(shops)}</td><td>{esc(price_value("wholesale"))}{sub(markup("wholesale"))}</td><td>{esc(price_value("shop"))}{sub(markup("shop"))}</td>'
             f'<td>{esc(price_value("rrp"))}</td><td>{esc(status)}{sub(comparison_detail)}</td>'
             f'<td>{esc(date)}{sub("Нет в последнем прайсе" if missing else "")}</td></tr>')
     def options(choices, selected):
         return ''.join(f'<option value="{esc(k)}"{" selected" if k == selected else ""}>{esc(v)}</option>' for k,v in choices.items())
-    filters = (f'<form method="get" class="fields"><input type="hidden" name="set_prices" value="1">'
+    filters = (f'<form method="get" class="fields established-filters"><input type="hidden" name="set_prices" value="1">'
         f'<label>Поиск<input name="set_q" maxlength="120" value="{esc(search)}" placeholder="Название или артикул 1С"></label>'
         f'<label>Остаток<select name="set_stock">{options(availability_options, available)}</select></label>'
         f'<label>Оценка<select name="set_state">{options(status_options, status_filter)}</select></label>'
         f'<label>Сопоставление<select name="set_mapping">{options({"linked":"Сопоставленные", "unmatched":"Без сопоставления", "all":"Все"}, mapping)}</select></label>'
+        f'<label>Конкуренты<select name="set_market">{options(presence_options, presence["market"])}</select></label>'
+        f'<label>Цена опт<select name="set_wholesale">{options(presence_options, presence["wholesale"])}</select></label>'
+        f'<label>Цена магазины<select name="set_shop">{options(presence_options, presence["shop"])}</select></label>'
         '<button>Показать</button> <a href="?set_prices=1">Сбросить</a></form>')
     filter_hint = ('<p class="sub">Для несопоставленных товаров остаток неизвестен. Чтобы увидеть их, выберите «Все» или «Нет данных об остатке».</p>'
                    if mapping != 'linked' and available == 'available' else '')
@@ -2924,7 +2942,8 @@ def established_monitor(db, query, watched, render_form):
     events = ''.join(f'<tr><td>{datetime.fromtimestamp(r["received"], stock_delivery.MINSK):%d.%m.%Y %H:%M}</td>'
         f'<td>{esc(r["sender"])}</td><td>{esc(r["subject"])}</td><td>{esc(r["filename"] or "—")}</td><td>{esc(r["status"])}</td></tr>' for r in log)
     return (f'<section><h2>Мониторинг установленных цен · {len(html_rows)}</h2><p class="sub">Последний прайс: {esc(timestamp)}. '
-        'Сравнение: разница от минимальной цены конкурента; ±5% включительно — около рынка.</p>'
+        'Сравнение: разница от минимальной цены конкурента; ±5% включительно — около рынка. Наценка рассчитана от текущей закупочной цены. '
+        'Цены, отсутствующие в последнем прайсе, считаются незаполненными.</p>'
         f'{filters}{filter_hint}<div class="table watch-scroll" role="region" aria-label="Установленные цены" tabindex="0"><table class="established-table">'
         '<colgroup><col style="width:19%"><col style="width:5%"><col style="width:10%"><col style="width:8%">'
         '<col style="width:10%"><col style="width:7%"><col style="width:8%"><col style="width:6%"><col style="width:15%"><col style="width:12%"></colgroup>'
@@ -3798,6 +3817,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     section,details{{background:white;border:1px solid #dce6e3;border-radius:16px;margin-top:18px;padding:20px}}
     .fields,.source,.search{{display:flex;flex-wrap:wrap;align-items:end;gap:12px}} .source{{padding:12px 0;border-bottom:1px solid #edf1ef}}
     .source label{{flex:1 1 210px}} .fields label{{flex:1 1 155px}} label{{display:block;font-size:14px}}
+    .fields.established-filters label{{flex:1 1 125px;min-width:0}}
     input,select,button,textarea{{font:inherit;padding:9px 12px;border:1px solid #a9bcb5;border-radius:8px}}
     textarea{{display:block;width:100%;margin-top:5px;resize:vertical}}
     input{{display:block;width:100%;margin-top:5px}} button{{background:#124c3c;color:white;border-color:#124c3c;cursor:pointer}}

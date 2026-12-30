@@ -43,7 +43,7 @@ class PriceObservationsTests(unittest.TestCase):
             'origPriceWRate': 90, 'stock': 3, 'inStock': 0}]}).encode()
         with monitor.database() as db:
             db.execute("INSERT INTO watch VALUES('SKU','Товар',NULL,'buy')")
-            db.execute("INSERT INTO snapshots VALUES(1,?,?,'')", (hashlib.sha256(raw).hexdigest(), int(time.time())))
+            db.execute("INSERT INTO snapshots VALUES(1,?,?,'')", (hashlib.sha256(b'supplier-stock-v2\0' + raw).hexdigest(), int(time.time())))
             db.execute("INSERT INTO sources VALUES('a','a','supplier')")
             db.execute("INSERT INTO offers VALUES(1,'SKU','a',NULL,9000,0)")
         monitor.ingest(raw)
@@ -54,6 +54,25 @@ class PriceObservationsTests(unittest.TestCase):
         with monitor.database() as db:
             self.assertEqual(db.execute('SELECT count(*) FROM snapshots').fetchone()[0], 2)
 
+    def test_original_supplier_stock_is_used_and_label_is_preserved(self):
+        raw = json.dumps({'products': [{'id': 'SKU', 'priceId': 'a',
+            'origPriceWRate': 1359.59, 'stock': 0, 'origStock': '>10', 'inStock': 2,
+            'extraPrices': [{'priceId': 'b', 'origPriceWRate': 1465, 'stock': 5, 'inStock': 1}]}]}).encode()
+        with monitor.database() as db:
+            db.execute("INSERT INTO watch VALUES('SKU','Товар',140000,'buy')")
+        monitor.ingest(raw)
+        with monitor.database() as db:
+            row = monitor.results(db)[0]
+            self.assertEqual((row['buy'], row['buy_suppliers']), (135959, ['a']))
+            self.assertEqual(monitor.decision(row)[0], 'Цель достигнута')
+            history = monitor.purchase_history(db, 'SKU', time.time()-86400)
+            self.assertIn('&gt;10', monitor.purchase_history_view(history))
+            snapshot = {'products': [{'watch_item': 'SKU'}]}
+            monitor.enrich_stock_prices(db, snapshot, [row])
+            self.assertIn('a: >10 шт.', snapshot['products'][0]['price']['confirmed_supplier'])
+        self.assertEqual(monitor.supplier_stock(0, '0', 2)[0], 0)
+        self.assertEqual(monitor.supplier_stock(0, 'под заказ', 2)[0], 0)
+        self.assertEqual(monitor.supplier_stock(0, '1', 2)[0], 1)
     def test_unchanged_feed_observations_keep_minimum_and_actual_days(self):
         now = int(time.time())
         parsed = ('', {'src': ('Поставщик', False)}, [('SKU','src',20000,9000,1)], {'SKU':'Товар'})

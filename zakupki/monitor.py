@@ -305,6 +305,10 @@ def initialize():
                 PRIMARY KEY (snapshot, item, source)
             ) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS offers_item ON offers(item, snapshot);
+            CREATE TABLE IF NOT EXISTS offer_stock_labels (
+                snapshot INTEGER NOT NULL, item TEXT NOT NULL, source TEXT NOT NULL,
+                label TEXT NOT NULL, PRIMARY KEY (snapshot,item,source)
+            ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value INTEGER);
             CREATE TABLE IF NOT EXISTS stock_articles (
                 article TEXT PRIMARY KEY, name TEXT NOT NULL, minsk INTEGER NOT NULL,
@@ -480,6 +484,27 @@ def money(value):
         return None
 
 
+def supplier_stock(raw_stock, original_stock, available):
+    """Use explicit quantities, preserving bounded supplier labels such as >10."""
+    stock = int(raw_stock) if str(raw_stock).isdigit() else None
+    original = str(original_stock or '').strip()
+    match = re.fullmatch(r'(>\s*)?(\d+)', original)
+    label = None
+    if match:
+        value = int(match.group(2))
+        bounded = bool(match.group(1))
+        lower_bound = value + int(bounded)
+        if lower_bound <= 2147483647 and lower_bound > 0:
+            if stock is None or stock <= 0:
+                stock = lower_bound
+                label = f'>{value}' if bounded else str(value)
+            elif bounded:
+                label = f'>{value}'
+    if available is not None and str(available) != '1' and not (stock is not None and stock > 0):
+        stock = 0
+    return stock, label
+
+
 def parse(raw, feed_role, currency):
     stripped = raw.decode("utf-8-sig").lstrip()
     if stripped.startswith("<"):
@@ -522,14 +547,10 @@ def parse(raw, feed_role, currency):
             price_id = str(offer.get("priceId") or "feed")
             source, name, is_parser = catalog.get(price_id, (price_id, price_id, False))
             sources[source] = (name, is_parser)
-            stock = offer.get("stock")
-            stock = int(stock) if str(stock).isdigit() else None
-            available = offer.get("inStock")
-            if available is not None and str(available) != "1" and not (stock is not None and stock > 0):
-                stock = 0
+            stock, stock_label = supplier_stock(offer.get("stock"), offer.get("origStock"), offer.get("inStock"))
             retail = money(offer.get("price"))
             cost = money(offer.get("origPriceWRate"))
-            row = (item, source, retail, cost, stock)
+            row = (item, source, retail, cost, stock, stock_label)
             existing = offers.get((item, source))
             if existing is None or offer_priority(row) < offer_priority(existing):
                 offers[(item, source)] = row
@@ -544,7 +565,7 @@ def offer_priority(row):
 
 def ingest(raw):
     # A parser version prefix forces one fresh snapshot after availability rules change.
-    digest = hashlib.sha256(b"supplier-stock-v2\0" + raw).hexdigest()
+    digest = hashlib.sha256(b"supplier-stock-v3\0" + raw).hexdigest()
     generated, sources, offers, names = parse(raw, OPTIONS.get("feed_role", "unassigned"),
                                               OPTIONS.get("currency", "BYN"))
     now = int(time.time())
@@ -564,7 +585,10 @@ def ingest(raw):
                 (digest, now, generated),
             )
             db.executemany("INSERT INTO offers VALUES(?,?,?,?,?,?)",
-                           ((cursor.lastrowid, *row) for row in offers))
+                           ((cursor.lastrowid, *row[:5]) for row in offers))
+            db.executemany("INSERT INTO offer_stock_labels VALUES(?,?,?,?)",
+                           ((cursor.lastrowid, row[0], row[1], row[5]) for row in offers
+                            if len(row) > 5 and row[5]))
             snapshot_id = cursor.lastrowid
         else:
             snapshot_id = previous['id']
@@ -574,6 +598,7 @@ def ingest(raw):
         db.execute('DELETE FROM price_observations WHERE observed<?', (cutoff,))
         old = '''SELECT id FROM snapshots WHERE captured<? AND id<>?
                  AND id NOT IN (SELECT snapshot FROM price_observations)'''
+        db.execute(f'DELETE FROM offer_stock_labels WHERE snapshot IN ({old})', (cutoff, snapshot_id))
         db.execute(f'DELETE FROM offers WHERE snapshot IN ({old})', (cutoff, snapshot_id))
         db.execute(f'DELETE FROM snapshots WHERE id IN ({old})', (cutoff, snapshot_id))
         db.execute("REPLACE INTO state VALUES('checked',?)", (now,))
@@ -967,7 +992,8 @@ def enrich_stock_prices(db, snapshot, watched=None, now=None):
     fresh = bool(latest) and timestamp_fresh(checked, now, 2 * int(OPTIONS.get('poll_hours', 6)) * 3600)
     offers = {}
     if fresh:
-        for row in db.execute('''SELECT o.item,o.cost,o.stock,s.name FROM offers o JOIN sources s ON s.id=o.source
+        for row in db.execute('''SELECT o.item,o.cost,o.stock,s.name,sl.label AS stock_label FROM offers o JOIN sources s ON s.id=o.source
+            LEFT JOIN offer_stock_labels sl ON sl.snapshot=o.snapshot AND sl.item=o.item AND sl.source=o.source
             WHERE o.snapshot=? AND s.role IN ('supplier','unassigned') AND s.name NOT LIKE 'Парсер%'
               AND s.name NOT LIKE 'парсер%' AND o.cost IS NOT NULL AND o.cost>0
             ORDER BY o.cost,s.name,s.id''', (latest['id'],)):
@@ -983,7 +1009,7 @@ def enrich_stock_prices(db, snapshot, watched=None, now=None):
             if confirmed:
                 price['confirmed_price'] = amount(confirmed['cost'])
                 price['confirmed_price_num'] = confirmed['cost'] / 100
-                price['confirmed_supplier'] = '; '.join(f'{x["name"]}: {x["stock"]} шт.' for x in items
+                price['confirmed_supplier'] = '; '.join(f'{x["name"]}: {x["stock_label"] or x["stock"]} шт.' for x in items
                     if x['stock'] is not None and x['stock'] > 0 and x['cost'] == confirmed['cost'])
             if unknown:
                 price['unconfirmed_price'] = amount(unknown['cost'])
@@ -1036,10 +1062,11 @@ def purchase_history(db, item, cutoff, as_of=None):
             UNION SELECT snapshot,observed FROM price_observations WHERE observed BETWEEN ? AND ?
         )
         SELECT date(t.observed,'unixepoch','+3 hours') AS day,
-               time(t.observed,'unixepoch','+3 hours') AS stamp, s.name, o.retail, o.cost, o.stock,
+               time(t.observed,'unixepoch','+3 hours') AS stamp, s.name, o.retail, o.cost, o.stock, sl.label AS stock_label,
                (o.stock>0 AND o.cost IS NOT NULL AND s.role IN ('supplier','unassigned')
                 AND s.name NOT LIKE 'Парсер%' AND s.name NOT LIKE 'парсер%') AS eligible
         FROM offers o JOIN samples t ON t.snapshot=o.snapshot JOIN sources s ON s.id=o.source
+        LEFT JOIN offer_stock_labels sl ON sl.snapshot=o.snapshot AND sl.item=o.item AND sl.source=o.source
         WHERE o.item=?
         ORDER BY t.observed DESC, t.snapshot DESC, s.name, s.id
         """, (cutoff, as_of, cutoff, as_of, item))
@@ -1065,7 +1092,7 @@ def purchase_history_view(history):
                    else "Нет закупочной цены в наличии")
         entries = "".join(f'<tr><td>{esc(row["stamp"])}</td><td>{esc(row["name"])}</td>'
                           f'<td>{amount(row["retail"])}</td><td>{amount(row["cost"])}</td>'
-                          f'<td>{esc(row["stock"] if row["stock"] is not None else "—")}</td></tr>'
+                          f'<td>{esc(row["stock_label"] or (row["stock"] if row["stock"] is not None else "—"))}</td></tr>'
                           for row in day["entries"])
         groups.append((day["day"], f'<details class="supplier-day"><summary>{date} · {minimum}</summary>'
                       '<div class="table"><table><thead><tr><th>Время</th><th>Источник</th>'

@@ -2973,21 +2973,29 @@ def established_monitor(db, query, watched, render_form):
             f'<td>{esc(date)}{sub("Нет в последнем прайсе" if missing else "")}</td></tr>')
     def options(choices, selected):
         return ''.join(f'<option value="{esc(k)}"{" selected" if k == selected else ""}>{esc(v)}</option>' for k,v in choices.items())
-    percent_fields = ''.join(f'<label>{label} {bound_label}, %<input name="set_{kind}_{bound}" '
-        f'inputmode="decimal" maxlength="30" value="{esc(limits_raw[f"{kind}_{bound}"])}" placeholder="Не задано"></label>'
-        for kind, label in (('wholesale', 'Опт'), ('shop', 'Магазины'))
-        for bound, bound_label in (('min', 'от (≥)'), ('max', 'до (≤)')))
+    def price_filter(kind, title):
+        parts = [presence_options[presence[kind]]]
+        if limits_raw[f'{kind}_min']:
+            parts.append('≥ ' + limits_raw[f'{kind}_min'] + '%')
+        if limits_raw[f'{kind}_max']:
+            parts.append('≤ ' + limits_raw[f'{kind}_max'] + '%')
+        inputs = ''.join(f'<label>{bound_label}<input name="set_{kind}_{bound}" '
+            f'inputmode="decimal" maxlength="30" value="{esc(limits_raw[f"{kind}_{bound}"])}" placeholder="Не задано"></label>'
+            for bound, bound_label in (('min', 'От (≥), %'), ('max', 'До (≤), %')))
+        return (f'<div class="price-filter-group"><span class="price-filter-title">{esc(title)}</span>'
+            f'<details class="price-filter"><summary aria-label="{esc(title)}: фильтр">{esc(" · ".join(parts))}</summary>'
+            f'<div class="price-filter-panel"><label>Наличие цены<select name="set_{kind}">{options(presence_options, presence[kind])}</select></label>'
+            f'<p>Наценка от закупки, %</p><div class="price-filter-bounds">{inputs}</div>'
+            '<p class="sub">Сравнивается показанный процент; без закупочной цены наценка не рассчитывается.</p>'
+            '<button type="submit">Применить</button></div></details></div>')
     filters = (f'<form method="get" class="fields established-filters"><input type="hidden" name="set_prices" value="1">'
         f'<label>Поиск<input name="set_q" maxlength="120" value="{esc(search)}" placeholder="Название или артикул 1С"></label>'
         f'<label>Остаток<select name="set_stock">{options(availability_options, available)}</select></label>'
         f'<label>Оценка<select name="set_state">{options(status_options, status_filter)}</select></label>'
         f'<label>Сопоставление<select name="set_mapping">{options({"linked":"Сопоставленные", "unmatched":"Без сопоставления", "all":"Все"}, mapping)}</select></label>'
         f'<label>Конкуренты<select name="set_market">{options(presence_options, presence["market"])}</select></label>'
-        f'<label>Цена опт<select name="set_wholesale">{options(presence_options, presence["wholesale"])}</select></label>'
-        f'<label>Цена магазины<select name="set_shop">{options(presence_options, presence["shop"])}</select></label>'
+        f'{price_filter("wholesale", "Цена опт")}{price_filter("shop", "Цена магазины")}'
         '<button>Показать</button> <a href="?set_prices=1">Сбросить</a>'
-        f'<details class="established-percent"{" open" if any(limits_raw.values()) else ""}><summary>Фильтр по наценке, %</summary>'
-        f'<div class="fields">{percent_fields}</div><p class="sub">От закупочной цены; сравнивается отображаемое значение. Без закупки наценку рассчитать нельзя.</p></details>'
         f'{f"<p role=alert>{esc(filter_error)}</p>" if filter_error else ""}</form>')
     filter_hint = ('<p class="sub">Для несопоставленных товаров остаток неизвестен. Чтобы увидеть их, выберите «Все» или «Нет данных об остатке».</p>'
                    if mapping != 'linked' and available == 'available' else '')
@@ -3896,7 +3904,16 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     .fields,.source,.search{{display:flex;flex-wrap:wrap;align-items:end;gap:12px}} .source{{padding:12px 0;border-bottom:1px solid #edf1ef}}
     .source label{{flex:1 1 210px}} .fields label{{flex:1 1 155px}} label{{display:block;font-size:14px}}
     .fields.established-filters label{{flex:1 1 125px;min-width:0}}
-    .established-percent{{flex:1 0 100%;padding:8px 12px}} .established-percent .fields{{margin-top:8px}}
+    .price-filter-group{{flex:1 1 125px;min-width:0;font-size:14px}}
+    .price-filter-title{{display:block;margin-bottom:4px}}
+    .price-filter{{position:relative;margin:0;padding:0;border:0;background:transparent}}
+    .price-filter>summary{{display:block;cursor:pointer;font-weight:400;border:1px solid #a9bcb5;border-radius:8px;
+      padding:10px 28px 10px 10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;position:relative}}
+    .price-filter>summary::-webkit-details-marker{{display:none}}
+    .price-filter>summary::after{{content:'▾';position:absolute;right:10px}}
+    .price-filter-panel{{position:absolute;z-index:40;right:0;top:calc(100% + 4px);width:min(300px,calc(100vw - 32px));
+      max-height:70vh;max-height:70dvh;overflow:auto;padding:14px;background:white;border:1px solid #a9bcb5;border-radius:8px;box-shadow:0 6px 20px #0002}}
+    .price-filter-panel p{{margin:10px 0 6px}} .price-filter-bounds{{display:grid;grid-template-columns:1fr 1fr;gap:8px}}
     input,select,button,textarea{{font:inherit;padding:9px 12px;border:1px solid #a9bcb5;border-radius:8px}}
     textarea{{display:block;width:100%;margin-top:5px;resize:vertical}}
     input{{display:block;width:100%;margin-top:5px}} button{{background:#124c3c;color:white;border-color:#124c3c;cursor:pointer}}
@@ -3972,6 +3989,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     .watch-top:hover,.watch-top:focus-visible{{background:#124c3c}}
     @media(max-width:1000px){{.watch-bar{{grid-template-columns:repeat(3,minmax(0,1fr))}}}}
     @media(max-width:600px){{section,details{{padding:12px}}
+      .price-filter{{padding:0}} .price-filter-panel{{position:fixed;top:25%;left:12px;right:12px;width:auto}}
       .watch-js #watch-filters{{max-height:60dvh;overflow-y:auto}}
       .watch-search{{display:flex;flex-wrap:wrap}}
       .watch-search>label{{flex:1 1 155px}}

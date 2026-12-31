@@ -145,6 +145,13 @@ class ExportV2Test(unittest.TestCase):
         self.assertEqual(preview['status']['value'], 'unknown')
         self.assertEqual(preview['model_recognition']['mentions'][0]['raw'], 'ZZ-45*')
 
+    def test_wildcard_explanation_does_not_match_every_product(self):
+        line = 'Холодильник LG модель G*-B22****L, где вместо "*" может быть буква; где * — пробел.'
+        mentions = exp.mentions_for([('object.identifiers', [line])])
+        self.assertIn('G*-B22****L', [item['raw'] for item in mentions])
+        self.assertNotIn('*', [item['raw'] for item in mentions])
+        self.assertTrue(all(any(ch.isalnum() for ch in item['raw']) for item in mentions))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -17,7 +17,7 @@ from collector import BASE, TERMS
 from registry_sync import stamp_iso
 from search import KIND, NAME, STATUS, EXTRA, STATE, values
 
-VERSION = '0.5.3'
+VERSION = '0.5.4'
 ROOT = Path(os.environ.get('CERT_REGISTRY_SHARE', '/share/cert_registry'))
 COMPRESSED_LIMIT = 128 * 1024 * 1024
 RAW_LIMIT = 512 * 1024 * 1024
@@ -275,7 +275,10 @@ def mentions_for(groups):
             # Never export a partial literal taken from a wildcard expression.
             candidates = [x for x in candidates if not any(x[0] < end and x[1] > start for start, end, _ in patterns)]
             for start, end, code in patterns + candidates:
-                if not code:
+                # A standalone asterisk in explanatory text is a reference to
+                # a wildcard, not an identifier for every possible product.
+                # Keep the original text in the document fields.
+                if not code or not any(ch.isalnum() for ch in code):
                     continue
                 unclear = '?' in code or bool(re.search(r'[\[\]{}]', code))
                 kind = 'other_or_unclear' if unclear else 'asterisk_pattern' if '*' in code else 'literal'

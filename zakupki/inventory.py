@@ -117,7 +117,11 @@ def update_product(db, product_id, name, category):
         raise InventoryError('Товар не найден.')
     if category == 'parts' and product['watch_item']:
         raise InventoryError('Сначала уберите связь товара с мониторингом цен.')
+    if product['watch_item'] and len(name) > 120:
+        raise InventoryError('Для товара мониторинга название должно быть не длиннее 120 символов.')
     db.execute('UPDATE inventory_products SET name=?,category=? WHERE id=?', (name, category, product_id))
+    if product['watch_item']:
+        db.execute('UPDATE watch SET name=? WHERE item=?', (name, product['watch_item']))
 
 
 def attach_watch(db, product_id, watch_item):
@@ -138,6 +142,12 @@ def attach_watch(db, product_id, watch_item):
         old_article = db.execute('SELECT article FROM inventory_links WHERE product_id=?', (other_id,)).fetchone()
         if new_article and old_article and new_article['article'] != old_article['article']:
             raise InventoryError('У товаров разные артикулы 1С. Сначала снимите лишнюю связь.')
+        has_manual = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='manual_purchase_prices'").fetchone()
+        if has_manual:
+            own_manual = db.execute('SELECT price,updated FROM manual_purchase_prices WHERE product_id=?', (product_id,)).fetchone()
+            other_manual = db.execute('SELECT price,updated FROM manual_purchase_prices WHERE product_id=?', (other_id,)).fetchone()
+            if own_manual and other_manual and own_manual['price'] != other_manual['price']:
+                raise InventoryError('У товаров разные ручные закупочные цены. Сначала согласуйте их.')
         def region_is_empty(ident, region_id, value):
             if value and value > 0:
                 return False
@@ -171,6 +181,15 @@ def attach_watch(db, product_id, watch_item):
         db.execute('''INSERT OR IGNORE INTO stock_deficit_alerts(destination,product_id)
             SELECT destination,? FROM stock_deficit_alerts WHERE product_id=?''', (product_id, other_id))
         db.execute('DELETE FROM stock_deficit_alerts WHERE product_id=?', (other_id,))
+        if has_manual:
+            db.execute('UPDATE manual_purchase_history SET product_id=? WHERE product_id=?', (product_id, other_id))
+            if other_manual and not own_manual:
+                db.execute('UPDATE manual_purchase_prices SET product_id=? WHERE product_id=?', (product_id, other_id))
+            elif other_manual and own_manual:
+                db.execute('UPDATE manual_purchase_prices SET updated=max(updated,?) WHERE product_id=?', (other_manual['updated'], product_id))
+                db.execute('DELETE FROM manual_purchase_prices WHERE product_id=?', (other_id,))
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='watch_changes'").fetchone():
+            db.execute('UPDATE watch_changes SET item=? WHERE item=?', ('inventory:' + str(product_id), 'inventory:' + str(other_id)))
         if old_article:
             db.execute('UPDATE inventory_links SET product_id=? WHERE product_id=?', (product_id, other_id))
         db.execute('DELETE FROM inventory_region_norms WHERE product_id=?', (other_id,))

@@ -132,7 +132,11 @@ def stock_snapshot(db, category, max_age_hours=72, now=None, archived=False):
     location_norms = {(r['product_id'], r['location_id']): r['value'] for r in db.execute('SELECT * FROM inventory_location_norms')}
     quantities = {(r['article'], r['location_id']): r['quantity'] for r in db.execute('SELECT * FROM stock_location_values')}
     legacy = {r['article']: dict(r) for r in db.execute('SELECT * FROM stock_articles')} if fresh and not detailed else {}
-    products = db.execute('''SELECT p.id,p.name,p.category,p.watch_item,l.article FROM inventory_products p
+    products = db.execute('''SELECT p.id,coalesce(nullif(nullif(w.name,'ID ' || p.watch_item),''),
+            pn.name,ic.name,p.name) AS name,p.category,p.watch_item,l.article FROM inventory_products p
+        LEFT JOIN watch w ON w.item=p.watch_item
+        LEFT JOIN product_names pn ON pn.item=p.watch_item
+        LEFT JOIN imported_catalog_names ic ON ic.item=p.watch_item
         LEFT JOIN inventory_links l ON l.product_id=p.id
         LEFT JOIN inventory_ignored i ON i.article=l.article
         LEFT JOIN inventory_archived ar ON ar.product_id=p.id

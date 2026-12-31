@@ -11,6 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import monitor
+import inventory
 
 
 class WatchFilterTests(unittest.TestCase):
@@ -39,6 +40,26 @@ class WatchFilterTests(unittest.TestCase):
         self.assertIn('watch_q%3D%25D0%2590', body)
         export = urllib.parse.urlencode({'watch_q': 'Альфа'})
         self.assertIn(export, body)
+
+    def test_local_appliance_appears_in_prices_without_forging_shopmanager_id(self):
+        with monitor.database() as db:
+            product = inventory.add_product(db, 'Новая техника', 'appliances', article='MODEL-42')
+            inventory.add_product(db, 'Запчасть', 'parts', article='PART-42')
+            monitor.save_manual_purchase(db, str(product), 'appliances', '100', 'User')
+            rows = monitor.results(db, include_local=True)
+            local = next(r for r in rows if r.get('local_product'))
+            self.assertEqual(local['inventory_product_id'], product)
+            self.assertEqual(local['buy'], 10000)
+            self.assertEqual(monitor.watch_view(rows, {'watch_q':['MODEL-42']})[0][0]['name'], 'Новая техника')
+            self.assertNotIn(local, monitor.watch_view(rows, {'stock':['available']})[0])
+            self.assertEqual([r['name'] for r in monitor.watch_view(rows, {'link_filter':['unlinked']})[0]], ['Новая техника'])
+            self.assertNotIn(local, monitor.results(db))
+            self.assertNotIn('Запчасть', [r['name'] for r in rows])
+        page = monitor.page({'watch_q':['Новая техника']})
+        self.assertIn('Новая техника', page)
+        self.assertIn('Не связан с ShopManager', page)
+        self.assertIn('Вручную ·', page)
+        self.assertIn('stock_item=', page)
 
     def test_supplier_filter_uses_fresh_minimum_with_available_stock_and_ties(self):
         now = int(time.time())

@@ -137,7 +137,7 @@ def summary(snapshot, category, query, token=''):
             f'{"" if rows else "<p>По выбранным условиям товаров нет.</p>"}{pagination}</section>')
 
 
-def detail(product, category, render_form, submitted=None):
+def detail(product, category, render_form, submitted=None, embedded=False):
     submitted = submitted or {}
     def text(value):
         return '' if value is None else str(value)
@@ -156,7 +156,8 @@ def detail(product, category, render_form, submitted=None):
                      f'<div class="fields">{fields}</div></details>')
     form_content = (f'<input type="hidden" name="product_id" value="{product["id"]}">'
                     f'<input type="hidden" name="category" value="{category}">'
-                    f'<input type="hidden" name="revision" value="{esc(submitted.get("revision", stock_norms.norm_revision(product)))}">'
+                    + (f'<input type="hidden" name="return_item" value="{esc(product["watch_item"])}">' if embedded and product['watch_item'] else '')
+                    + f'<input type="hidden" name="revision" value="{esc(submitted.get("revision", stock_norms.norm_revision(product)))}">'
                     + ''.join(forms) + '<button>Сохранить все регионы</button>')
     recommendation = product['recommendation']
     has_calculation = recommendation['status'] not in ('Нет актуальных остатков', 'Нет расчёта', 'Норматив не задан')
@@ -164,7 +165,7 @@ def detail(product, category, render_form, submitted=None):
     price_text = (f'<p>Закупка с подтверждённым наличием: {esc(price.get("confirmed_price") or "нет")}; '
                   f'{esc(price.get("confirmed_supplier") or "")} · Без подтверждённого наличия: '
                   f'{esc(price.get("unconfirmed_price") or "нет")} {esc(price.get("unconfirmed_supplier") or "")}. '
-                  f'Цель: {esc(price.get("target") or "—")} · {esc(price.get("status") or "")}</p>') if category == 'appliances' else ''
+                  f'Цель: {esc(price.get("target") or "—")} · {esc(price.get("status") or "")}</p>') if category == 'appliances' and not embedded else ''
     needs = ''
     if has_calculation:
         for region in product['regions']:
@@ -181,8 +182,8 @@ def detail(product, category, render_form, submitted=None):
                     f'регион источника {t["source_region_before"]} → {t["source_region_after"]}, '
                     f'норматив региона {display(t["source_region_norm"])}</li>'
                     for t in recommendation['transfers'])
-    return (f'<section><p><a href="{esc(stock_url(category))}">← К сводному запасу</a></p>'
-            f'<h2>{esc(product["name"])}</h2><p>Артикул: {esc(product["article"] or "не указан")}</p>'
+    heading = ('' if embedded else f'<p><a href="{esc(stock_url(category))}">← К сводному запасу</a></p><h2>{esc(product["name"])}</h2>')
+    return (f'<section>{heading}<p>Артикул: {esc(product["article"] or "не указан")}</p>'
             f'<p>Остаток: {display(product["stock"])} · Норматив: {display(product["norm"])} · '
             f'Отклонение: {display(product["deviation"], True)}</p>'
             f'<h3>{esc(recommendation["status"])}</h3><p>{esc(recommendation["reason"])}</p>'

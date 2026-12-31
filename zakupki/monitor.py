@@ -52,7 +52,7 @@ EDITOR_ACTIONS = frozenset({"add", "watch", "remove", "model_bind", "model_clear
                             "stock_bind", "stock_unbind", "stock_norms", "inventory_add", "inventory_bind",
                             "inventory_ignore", "inventory_restore", "inventory_unbind", "inventory_update",
                             "inventory_norm_save", "inventory_norm_save_all", "inventory_archive_products", "inventory_restore_products", "match_bind", "match_manual", "check_stock_mail", "stock_region_save",
-                            "stock_location_save", "stock_location_alias", "stock_structure_save_all", "inventory_update_all", "stock_aliases_save_all", "norm_import_apply", "watch_note_save", "stock_reports_save_all", "stock_report_retry", "price_mail_rule_save", "check_price_mail", "manual_purchase_save"})
+                            "stock_location_save", "stock_location_alias", "stock_structure_save_all", "inventory_update_all", "stock_aliases_save_all", "norm_import_apply", "watch_note_save", "stock_reports_save_all", "stock_report_retry", "price_mail_rule_save", "check_price_mail", "manual_purchase_save", "inventory_watch_attach"})
 IMPORT_LIMIT = 5 * 1024 * 1024
 XLSX_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 LOCK = threading.Lock()
@@ -780,7 +780,7 @@ def elapsed_or_clock_reset(now, previous, interval):
     return not previous or now < previous or now - previous >= interval
 
 
-def results(db):
+def results(db, include_local=False):
     now = time.time()
     threshold = 2 * int(OPTIONS.get("poll_hours", 6)) * 3600
     market_checked = state(db, 'market_checked')
@@ -809,7 +809,7 @@ def results(db):
         SELECT w.item, w.target, w.target_type, w.name AS custom_name,
           CASE WHEN imported.name IS NOT NULL AND imported.imported > coalesce(updated.updated,0)
                THEN imported.name ELSE coalesce(p.name, imported.name, '') END AS catalog_name,
-          coalesce(nullif(nullif(w.name,'ID ' || w.item),''), p.name, l.title,
+          coalesce(nullif(nullif(w.name,'ID ' || w.item),''), p.name, imported.name, ip.name, l.title,
                    'Название не указано') AS name,
           min(CASE WHEN s.id IS NOT NULL AND o.stock>0 THEN o.cost END) AS buy,
           min(CASE WHEN s.id IS NOT NULL AND coalesce(o.stock,0)<=0 THEN o.cost END) AS unavailable_buy,
@@ -831,6 +831,7 @@ def results(db):
         LEFT JOIN market_links l ON l.item=w.item
         LEFT JOIN market_missing missing ON missing.item=w.item
         LEFT JOIN product_names p ON p.item=w.item
+        LEFT JOIN inventory_products ip ON ip.watch_item=w.item
         LEFT JOIN imported_catalog_names imported ON imported.item=w.item
         LEFT JOIN product_name_updated updated ON updated.item=w.item
         LEFT JOIN watch_notes n ON n.item=w.item
@@ -925,6 +926,7 @@ def results(db):
         entry["stock_stale"] = inventory_snapshot['stale']
         summary = inventory_stock.get(row["item"])
         entry["inventory_product_id"] = summary["id"] if summary else None
+        entry['inventory_product'] = summary
         if summary:
             entry['stock_summary_regions'] = summary['regions']
             entry["stock_total"] = summary["stock"]
@@ -939,6 +941,29 @@ def results(db):
                                        (("minsk", "Минск"), ("gomel", "Гомель"), ("mogilev", "Могилёв"))]
         entry["stock_extra_regions"] = location_stock.get(row["item"], {}).get("extra", []) if not location_stale else []
         results.append(entry)
+    if include_local:
+        manual_prices = {r['product_id']: dict(r) for r in db.execute('SELECT * FROM manual_purchase_prices')}
+        for product in inventory_snapshot['products']:
+            if product['watch_item']:
+                continue
+            manual = manual_prices.get(product['id'])
+            results.append({
+                'item': 'inventory:' + str(product['id']), 'local_product': True,
+                'name': product['name'], 'custom_name': product['name'], 'catalog_name': '',
+                'brand': '', 'category': '', 'target': None, 'target_type': 'buy', 'note': '',
+                'buy': manual['price'] if manual else None, 'manual_purchase': manual,
+                'unavailable_buy': None, 'buy_supplier': None, 'buy_suppliers': [],
+                'price_fresh': True, 'price_checked': manual['updated'] if manual else None,
+                'low_90': None, 'low_captured': None, 'low_supplier': None, 'previous_buy': None,
+                'manual_market_title': None, 'market_title': None, 'market': None,
+                'market_shops': [], 'market_marked_missing': False,
+                'stock_article': product['article'], 'stock_checked': stock_checked,
+                'stock_stale': inventory_snapshot['stale'], 'inventory_product_id': product['id'],
+                'stock_total': product['stock'], 'stock_norm_total': product['norm'],
+                'stock_deviation': product['deviation'], 'stock_summary_regions': product['regions'],
+                'stock_regions': [None, None, None], 'stock_norms': [None, None, None],
+                'stock_region_names': [], 'stock_extra_regions': [],
+            })
     return results
 
 
@@ -2116,9 +2141,75 @@ def stock_structure_revision(regions, locations):
     return hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode()).hexdigest()
 
 
+def watch_attachment_revision(db, product_id, item):
+    """Detect changes to either product before a user confirms a merge."""
+    products = [tuple(row) for row in db.execute('''SELECT p.id,p.name,p.category,p.watch_item,l.article,
+        m.price,m.updated,ar.product_id IS NOT NULL FROM inventory_products p
+        LEFT JOIN inventory_links l ON l.product_id=p.id
+        LEFT JOIN manual_purchase_prices m ON m.product_id=p.id
+        LEFT JOIN inventory_archived ar ON ar.product_id=p.id
+        WHERE p.id=? OR p.watch_item=? ORDER BY p.id''', (product_id, item))]
+    ids = [row[0] for row in products]
+    regions, locations = [], []
+    if ids:
+        placeholders = ','.join('?' for _ in ids)
+        regions = [tuple(row) for row in db.execute(f'SELECT product_id,region_id,mode,value FROM inventory_region_norms WHERE product_id IN ({placeholders}) ORDER BY product_id,region_id', ids)]
+        locations = [tuple(row) for row in db.execute(f'SELECT product_id,location_id,value FROM inventory_location_norms WHERE product_id IN ({placeholders}) ORDER BY product_id,location_id', ids)]
+    watched = [tuple(row) for row in db.execute('''SELECT w.item,w.name,w.target,w.target_type,coalesce(n.note,'')
+        FROM watch w LEFT JOIN watch_notes n ON n.item=w.item WHERE w.item=?''', (item,))]
+    catalog = [tuple(row) for row in db.execute('''SELECT (SELECT name FROM product_names WHERE item=?),
+        (SELECT name FROM imported_catalog_names WHERE item=?)''', (item, item))]
+    payload = [product_id, item, products, regions, locations, watched, catalog]
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+
+
+def attach_product_watch(db, product_id, item, revision, actor):
+    if not product_id.isascii() or not product_id.isdigit() or len(product_id) > 10:
+        raise FormError('Выберите товар.')
+    if not item.isascii() or not item.isdigit() or len(item) > 120:
+        raise FormError('Укажите числовой ID ShopManager.')
+    owner = db.execute('''SELECT p.name,p.watch_item,ar.product_id AS archived FROM inventory_products p
+        LEFT JOIN inventory_archived ar ON ar.product_id=p.id WHERE p.id=? AND p.category='appliances' ''', (int(product_id),)).fetchone()
+    if not owner or owner['archived'] is not None or owner['watch_item']:
+        raise FormError('Товар уже связан или недоступен. Обновите карточку.')
+    other_archived = db.execute('''SELECT 1 FROM inventory_products p JOIN inventory_archived ar ON ar.product_id=p.id
+        WHERE p.watch_item=? AND p.id<>?''', (item, int(product_id))).fetchone()
+    if other_archived:
+        raise FormError('Карточка мониторинга находится в архиве. Сначала восстановите её.')
+    actual = watch_attachment_revision(db, int(product_id), item)
+    if not re.fullmatch(r'[0-9a-f]{64}', revision) or not hmac.compare_digest(revision, actual):
+        raise FormError('Данные товаров изменились. Проверьте сопоставление заново.')
+    if not db.execute('SELECT 1 FROM watch WHERE item=?', (item,)).fetchone():
+        name = owner['name'] if len(owner['name']) <= 120 else ''
+        db.execute('INSERT INTO watch(item,name,target,target_type) VALUES(?,?,NULL,?)', (item, name, 'buy'))
+    try:
+        inventory.attach_watch(db, int(product_id), item)
+        inventory_norms.sync_legacy(db, int(product_id))
+    except inventory.InventoryError as exc:
+        raise FormError(str(exc)) from None
+    log_watch_changes(db, item, actor, {'Связь с ShopManager': ''}, {'Связь с ShopManager': item})
+
+
 def rows_revision(rows, keys):
     payload = [[row[key] for key in keys] for row in rows]
     return hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode()).hexdigest()
+
+
+def inventory_product_rows(db):
+    return db.execute('''SELECT p.id,coalesce(nullif(nullif(w.name,'ID ' || p.watch_item),''),
+        pn.name,ic.name,p.name) AS name,p.category,p.watch_item,l.article
+        FROM inventory_products p LEFT JOIN inventory_links l ON l.product_id=p.id
+        LEFT JOIN watch w ON w.item=p.watch_item LEFT JOIN product_names pn ON pn.item=p.watch_item
+        LEFT JOIN imported_catalog_names ic ON ic.item=p.watch_item
+        ORDER BY name COLLATE NOCASE,p.id''').fetchall()
+
+
+def update_inventory_product(db, product_id, name, category, actor):
+    current = db.execute('''SELECT p.watch_item,w.name FROM inventory_products p
+        LEFT JOIN watch w ON w.item=p.watch_item WHERE p.id=?''', (product_id,)).fetchone()
+    inventory.update_product(db, product_id, name, category)
+    if current and current['watch_item'] and current['name'] != name.strip():
+        log_watch_changes(db, current['watch_item'], actor, {'name': current['name']}, {'name': name.strip()})
 
 
 def norm_preview_view(preview_id, owner, category, token):
@@ -2486,7 +2577,7 @@ def stock_table(row, form):
     if row.get("stock_stale"):
         stamp += " · данные неактуальны, загрузите полный отчёт заново"
     article = f'Артикул 1С · {esc(row["stock_article"])}' if row["stock_article"] else "Артикул 1С не сопоставлен"
-    all_norms = (f'<p><a href="{esc(inventory_views.stock_url("appliances", stock_item=row["inventory_product_id"]))}">'
+    all_norms = (f'<p><a href="{esc("?" + urllib.parse.urlencode({"item": row["item"], "norm_edit": "1"}) + "#inventory-norms")}">'
                  'Нормативы по всем регионам и местам хранения</a></p>' if row.get('inventory_product_id') else '')
     return (f'<h3>Остатки и нормативы</h3><p class="sub">Загрузка 1С · {stamp}</p>'
             f'<p class="sub">{article}. Незаполненный норматив не участвует в общем отклонении.</p>'
@@ -2548,7 +2639,7 @@ WATCH_ORDERS = {
 }
 
 WATCH_FILTER_KEYS = ('watch_q', 'order', 'brand', 'category', 'stock', 'market_filter',
-                     'signal_filter', 'name_filter', 'supplier', 'price_from', 'price_to')
+                     'signal_filter', 'name_filter', 'link_filter', 'supplier', 'price_from', 'price_to')
 
 
 def watch_row_id(item):
@@ -2579,7 +2670,7 @@ def watch_return_url(raw, item):
 
 def watch_view(rows, query):
     keys = {"watch_q": "", "order": "signal", "brand": "", "category": "",
-            "stock": "", "market_filter": "", "signal_filter": "", "name_filter": "", "supplier": "", "price_from": "", "price_to": ""}
+            "stock": "", "market_filter": "", "signal_filter": "", "name_filter": "", "link_filter": "", "supplier": "", "price_from": "", "price_to": ""}
     filters = {key: query.get(key, [value])[0].strip()[:120] for key, value in keys.items()}
     legacy = query.get("filter", [""])[0]
     if legacy in WATCH_STOCK and not filters["stock"]:
@@ -2593,6 +2684,8 @@ def watch_view(rows, query):
             filters[key] = ""
     if filters['name_filter'] not in ('', 'different'):
         filters['name_filter'] = ''
+    if filters['link_filter'] not in ('', 'linked', 'unlinked'):
+        filters['link_filter'] = ''
     if filters["order"] not in WATCH_ORDERS:
         filters["order"] = "signal"
     term = filters["watch_q"].casefold()
@@ -2600,6 +2693,8 @@ def watch_view(rows, query):
     price_from, price_to = (money(filters[key]) for key in ("price_from", "price_to"))
     visible = []
     for row in rows:
+        if filters['link_filter'] and (filters['link_filter'] == 'unlinked') != bool(row.get('local_product')):
+            continue
         if filters['supplier'] and filters['supplier'] not in row.get('buy_suppliers', []):
             continue
         if filters['name_filter'] == 'different' and not different_name(row['name'], row.get('catalog_name')):
@@ -2611,7 +2706,7 @@ def watch_view(rows, query):
             continue
         if stock == 'stale' and (row.get('price_fresh', True) or (row['buy'] is None and row['unavailable_buy'] is None)):
             continue
-        if stock == "available" and row["buy"] is None:
+        if stock == "available" and (row["buy"] is None or row.get('local_product')):
             continue
         if stock == "unconfirmed" and (row["buy"] is not None or row["unavailable_buy"] is None):
             continue
@@ -2634,6 +2729,7 @@ def watch_view(rows, query):
         if any(filters[key] and row[key] != filters[key] for key in ("brand", "category")):
             continue
         if (term and term not in row["item"].casefold() and term not in row["name"].casefold()
+                and term not in (row.get('stock_article') or '').casefold()
                 and (not model_term or model_term not in model_key(row["name"]))):
             continue
         visible.append(row)
@@ -2666,10 +2762,11 @@ def watch_workbook(rows):
 
     def values(row):
         buy = row["buy"] if row["buy"] is not None else row["unavailable_buy"]
-        stock = ("Цена неактуальна" if not row.get('price_fresh', True) and buy is not None else
+        stock = ("Ручная цена" if row.get('manual_purchase') else
+                 "Цена неактуальна" if not row.get('price_fresh', True) and buy is not None else
                  "В наличии" if row["buy"] is not None else
                  "Остаток не подтверждён" if buy is not None else "Нет закупочной цены")
-        return (row["item"], row["name"], row["brand"], row["category"], price(buy),
+        return ('' if row.get('local_product') else row["item"], row["name"], row["brand"], row["category"], price(buy),
                 row["buy_supplier"], stock, price(row["low_90"]), price(row["market"]),
                 ", ".join(row["market_shops"]), competitor_gap(row), target_label(row),
                 decision(row)[0], row["note"], row["stock_total"], row["stock_norm_total"],
@@ -2736,8 +2833,9 @@ def watch_controls(rows, filters):
         f'<label>Закупка до<input name="price_to" type="number" step="0.01" min="0" value="{esc(filters["price_to"])}"></label>',
         select("order", "Сортировка", WATCH_ORDERS.items()),
         select('name_filter', 'Название ShopManager', [('', 'Любое'), ('different', 'Есть расхождение')]),
+        select('link_filter', 'Связь с ShopManager', [('', 'Все'), ('linked', 'Связаны'), ('unlinked', 'Не связаны')]),
     ]
-    opened = " open" if filters["price_from"] or filters["price_to"] or filters["order"] != "signal" or filters['name_filter'] else ""
+    opened = " open" if filters["price_from"] or filters["price_to"] or filters["order"] != "signal" or filters['name_filter'] or filters['link_filter'] else ""
     export_url = esc("?" + urllib.parse.urlencode({**filters, "export": "xlsx"}))
     return (f'<form id="watch-filters" method="get" action="?#watchlist">'
             f'<div class="watch-sticky"><div class="watch-search"><label>Поиск в списке<input name="watch_q" maxlength="120" '
@@ -2762,6 +2860,9 @@ def watch_metrics(row):
     elif row["buy"] is None:
         buy = '<span class="sub">Нет закупочной цены</span>'
     suppliers = row.get('buy_suppliers') or ([row['buy_supplier']] if row['buy_supplier'] else [])
+    if row.get('manual_purchase'):
+        stamp = datetime.fromtimestamp(row['manual_purchase']['updated'], stock_delivery.MINSK).strftime('%d.%m.%Y')
+        buy += f'<span class="sub">Вручную · {stamp}</span>'
     if suppliers:
         buy += f'<span class="sub">{esc(", ".join(suppliers))}</span>'
     if not fresh and (row['buy'] is not None or row['unavailable_buy'] is not None):
@@ -2799,6 +2900,64 @@ def product_summary(row):
     return ('<dl class="product-summary">' + "".join(
         f'<div><dt>{label}</dt><dd>{value}</dd></div>' for label, value in metrics
     ) + '</dl>')
+
+
+def watch_link_view(db, product_id, product_name, query, render_form):
+    term = query.get('watch_match_q', [''])[0].strip()[:120]
+    choice = query.get('watch_choice', [''])[0].strip()
+    base = {'stock_view': 'appliances', 'stock_item': str(product_id)}
+    search_form = (f'<form method="get" class="fields"><input type="hidden" name="stock_view" value="appliances">'
+                   f'<input type="hidden" name="stock_item" value="{product_id}">'
+                   f'<label>Название, модель или ID ShopManager<input name="watch_match_q" value="{esc(term)}" maxlength="120"></label>'
+                   '<button>Найти</button></form>')
+    candidates = []
+    if term:
+        rows = db.execute('''SELECT item,name FROM (
+            SELECT w.item,coalesce(nullif(w.name,''),p.name,'') AS name FROM watch w
+              LEFT JOIN product_names p ON p.item=w.item
+            UNION ALL SELECT item,name FROM product_names
+            UNION ALL SELECT item,name FROM imported_catalog_names)
+            WHERE instr(casefold_text(item),?)>0 OR instr(casefold_text(name),?)>0
+            ORDER BY item LIMIT 80''', (term.casefold(), term.casefold())).fetchall()
+        seen = set()
+        for row in rows:
+            ident = row['item']
+            if ident in seen or not ident.isascii() or not ident.isdigit() or len(ident) > 120:
+                continue
+            seen.add(ident)
+            url = '?' + urllib.parse.urlencode({**base, 'watch_match_q': term, 'watch_choice': ident}) + '#watch-link'
+            candidates.append(f'<li>{esc(row["name"] or "Название не найдено")} · ID {esc(ident)} '
+                              f'<a href="{esc(url)}">Проверить сопоставление</a></li>')
+            if len(candidates) == 20:
+                break
+        if term.isascii() and term.isdigit() and len(term) <= 120 and term not in seen:
+            url = '?' + urllib.parse.urlencode({**base, 'watch_match_q': term, 'watch_choice': term}) + '#watch-link'
+            candidates.append(f'<li>ID {esc(term)} не найден в каталоге. <a href="{esc(url)}">Проверить ID вручную</a></li>')
+    preview = ''
+    if choice and choice.isascii() and choice.isdigit() and len(choice) <= 120:
+        watch = db.execute('''SELECT w.name AS watch_name,coalesce(p.name,imp.name) AS catalog_name,other.id AS other_id,
+            other.name AS other_name,l.article AS other_article FROM (SELECT ? AS item) x
+            LEFT JOIN watch w ON w.item=x.item LEFT JOIN product_names p ON p.item=x.item
+            LEFT JOIN imported_catalog_names imp ON imp.item=x.item
+            LEFT JOIN inventory_products other ON other.watch_item=x.item AND other.id<>?
+            LEFT JOIN inventory_links l ON l.product_id=other.id''', (choice, product_id)).fetchone()
+        label = watch['watch_name'] or watch['catalog_name'] or 'Название в каталоге не найдено'
+        existing_url = '?' + urllib.parse.urlencode({'item': choice}) + '#product-details'
+        other = (f'<p>Уже есть <a href="{esc(existing_url)}" target="_blank" rel="noopener">карточка мониторинга</a>: {esc(watch["other_name"])} · ID 1С {esc(watch["other_article"] or "не указан")}. '
+                 'После подтверждения связанные данные будут объединены; конфликты потребуется разрешить.</p>' if watch['other_id'] else '')
+        revision = watch_attachment_revision(db, product_id, choice)
+        fields = (f'<input type="hidden" name="product_id" value="{product_id}">'
+                  f'<input type="hidden" name="watch_item" value="{esc(choice)}">'
+                  f'<input type="hidden" name="revision" value="{revision}">'
+                  '<button>Подтвердить сопоставление</button>')
+        preview = (f'<div class="add-feedback"><strong>Проверьте перед объединением</strong>'
+                   f'<p>Товар запаса: {esc(product_name)}<br>ShopManager: {esc(label)} · ID {esc(choice)}</p>'
+                   f'{other}<p class="sub">Нормативы, остатки и ручная цена сохраняются. После связи в мониторинге используются цены ShopManager.</p>'
+                   + render_form('inventory_watch_attach', fields) + '</div>')
+    return (f'<section id="watch-link"><h3>Связь с ShopManager</h3>'
+            '<p class="sub">Этот товар уже виден в мониторинге цен. Найдите его в каталоге или введите ID; связь применяется после подтверждения.</p>'
+            + search_form + ('<ul>' + ''.join(candidates) + '</ul>' if candidates else
+                             '<p class="sub">Совпадений не найдено.</p>' if term else '') + preview + '</section>')
 
 
 def registry_matches_view(name):
@@ -3029,6 +3188,16 @@ def established_monitor(db, query, watched, render_form):
 
 def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     render_form = partial(form, token=csrf_token)
+    source_stock = False
+    requested_stock = query.get('stock_item', [''])[0]
+    if (not query.get('item') and query.get('stock_view') == ['appliances'] and
+            requested_stock.isascii() and requested_stock.isdigit() and len(requested_stock) <= 10):
+        with database() as db:
+            connected = db.execute('''SELECT p.watch_item FROM inventory_products p JOIN watch w ON w.item=p.watch_item
+                WHERE p.id=? AND p.category='appliances' ''', (int(requested_stock),)).fetchone()
+        if connected:
+            query = {**query, 'item': [connected['watch_item']]}
+            source_stock = True
     search = query.get("q", [""])[0].strip()[:120]
     item = query.get("item", [""])[0][:120]
     choosing = query.get("choose") == ["1"]
@@ -3050,6 +3219,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         or "import_result" in query or "add_error" in query
     )
     model_term = query.get("model_q", [""])[0].strip()[:120]
+    on_dashboard = not (item or managing_shops or adding_product or managing_stock or managing_locations or managing_inventory or managing_settings or managing_prices or stock_category or matching)
     as_of = int(time.time())
     cutoff = as_of - 90 * 86400
     with database() as db:
@@ -3064,7 +3234,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         latest = db.execute("SELECT max(id) FROM snapshots").fetchone()[0]
         # Parts have no link to price monitoring; avoid scanning price history
         # when rendering their stock page. Other views retain the full data.
-        rows = [] if stock_category == 'parts' and addition is None else results(db)
+        rows = [] if stock_category == 'parts' and addition is None else results(db, include_local=on_dashboard)
         unmatched = db.execute("""SELECT a.article,a.name FROM stock_articles a
             LEFT JOIN stock_bindings b ON b.article=a.article
             LEFT JOIN inventory_links l ON l.article=a.article
@@ -3095,9 +3265,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
             FROM alert_delivery_log a LEFT JOIN watch w ON a.kind='goal' AND w.item=a.item
             LEFT JOIN inventory_products p ON a.kind='stock' AND p.id=CAST(a.item AS INTEGER)
             ORDER BY a.id DESC LIMIT 50''')] if managing_settings and not editor else []
-        inventory_products = db.execute("""SELECT p.id,p.name,p.category,p.watch_item,l.article
-            FROM inventory_products p LEFT JOIN inventory_links l ON l.product_id=p.id
-            ORDER BY p.name COLLATE NOCASE,p.id""").fetchall() if managing_inventory else []
+        inventory_products = inventory_product_rows(db) if managing_inventory else []
         match_product = db.execute('''SELECT p.id,p.name,p.watch_item,l.article FROM inventory_products p
             LEFT JOIN inventory_links l ON l.product_id=p.id
             LEFT JOIN inventory_archived ar ON ar.product_id=p.id
@@ -3131,11 +3299,21 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         price_section = established_monitor(db, query, rows, render_form) if managing_prices else ''
         card_article = selected.get('stock_article') if selected else None
         price_card = established_card(db, card_article) if item else ''
+        if selected and selected.get('inventory_product_id'):
+            ident = selected['inventory_product_id']
+            saved_manual = db.execute('SELECT price,updated FROM manual_purchase_prices WHERE product_id=?', (ident,)).fetchone()
+            saved_history = db.execute('SELECT * FROM manual_purchase_history WHERE product_id=? ORDER BY id DESC LIMIT 100', (ident,)).fetchall()
+            if saved_manual or saved_history:
+                manual_text = (f'{amount(saved_manual["price"])} BYN · {datetime.fromtimestamp(saved_manual["updated"], stock_delivery.MINSK):%d.%m.%Y %H:%M}' if saved_manual else 'нет')
+                manual_events = ''.join(f'<li>{datetime.fromtimestamp(c["changed"], stock_delivery.MINSK):%d.%m.%Y %H:%M} · {esc(c["actor"])}: {amount(c["old_price"])} → {amount(c["new_price"])} BYN</li>' for c in saved_history)
+                price_card += (f'<details><summary>Ранее введённая закупочная цена</summary><p class="sub">{esc(manual_text)}. '
+                               'Для мониторинга используются цены ShopManager.</p>'
+                               f'<ul>{manual_events or "<li>Изменений нет</li>"}</ul></details>')
         inventory_price_card = ''
         if stock_category and stock_product.isascii() and stock_product.isdigit() and len(stock_product) <= 10:
             article_row = db.execute('SELECT article FROM inventory_links WHERE product_id=?', (int(stock_product),)).fetchone()
             inventory_price_card = established_card(db, article_row['article']) if article_row else ''
-            manual_product = db.execute('SELECT watch_item FROM inventory_products WHERE id=? AND category=?', (int(stock_product), stock_category)).fetchone()
+            manual_product = db.execute('SELECT name,watch_item FROM inventory_products WHERE id=? AND category=?', (int(stock_product), stock_category)).fetchone()
             if manual_product and not manual_product['watch_item']:
                 manual = db.execute('SELECT price,updated FROM manual_purchase_prices WHERE product_id=?', (int(stock_product),)).fetchone()
                 manual_history = db.execute('SELECT * FROM manual_purchase_history WHERE product_id=? ORDER BY id DESC LIMIT 100', (int(stock_product),)).fetchall()
@@ -3150,7 +3328,10 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                     f'<p class="sub">Вводится вручную. Обновлена: {esc(stamp)}. Чтобы удалить цену, очистите поле.</p>'
                     + render_form('manual_purchase_save', fields, 'fields')
                     + f'<details><summary>История ручной закупочной цены</summary><ul>{changes_html or "<li>Изменений нет</li>"}</ul></details></section>')
-        changes = db.execute('SELECT * FROM watch_changes WHERE item=? ORDER BY id DESC LIMIT 100', (item,)).fetchall() if selected else []
+                if stock_category == 'appliances':
+                    inventory_price_card += watch_link_view(db, int(stock_product), manual_product['name'], query, render_form)
+        changes = db.execute('SELECT * FROM watch_changes WHERE item IN (?,?) ORDER BY id DESC LIMIT 100',
+            (item, 'inventory:' + str(selected.get('inventory_product_id') or ''))) .fetchall() if selected else []
         stock_changes = []
         if stock_category and stock_product.isascii() and stock_product.isdigit() and len(stock_product) <= 10:
             stock_owner = db.execute('SELECT id,watch_item FROM inventory_products WHERE id=? AND category=?', (int(stock_product), stock_category)).fetchone()
@@ -3207,11 +3388,26 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                             f'<a href="{esc(link)}">{esc(added["name"])} · ID {esc(added_item)}</a></p>')
     cards = []
     comment_modals = []
-    on_dashboard = not (item or managing_shops or adding_product or managing_stock or managing_locations or managing_inventory or managing_settings or managing_prices or stock_category or matching)
     visible_rows, watch_filters = watch_view(rows, query) if on_dashboard else ([], {})
     controls = watch_controls(rows, watch_filters) if rows and watch_filters else ""
     comment_posted = query.get('_comment_data', {})
     for row in visible_rows:
+        if row.get('local_product'):
+            detail = inventory_views.stock_url('appliances', stock_item=row['inventory_product_id'])
+            match_url = '?' + urllib.parse.urlencode({'match_item': row['inventory_product_id']})
+            stock_link = match_url if row['stock_checked'] and not row['stock_article'] else detail
+            stock_label = (row['stock_total'] if row['stock_total'] is not None else
+                           'Нет сопоставления' if row['stock_checked'] and not row['stock_article'] else 'Нет данных')
+            deviation = f'{row["stock_deviation"]:+d}' if row['stock_deviation'] is not None else '—'
+            buy, low, market, target, status = watch_metrics(row)
+            cards.append(f'<tr id="{watch_row_id(row["item"])}"><td><a href="{esc(detail)}">{esc(row["name"])}</a>'
+                '<span class="sub">Не связан с ShopManager</span></td>'
+                f'<td>{buy}</td><td>{low}</td><td>{market}</td>'
+                f'<td><a href="{esc(stock_link)}">{esc(stock_label)}</a></td>'
+                f'<td>{esc(row["stock_norm_total"] if row["stock_norm_total"] is not None else "Не заполнен")}</td>'
+                f'<td><a href="{esc(detail)}">{deviation}</a></td><td>{target}</td><td>{status}</td>'
+                f'<td>—</td><td></td></tr>')
+            continue
         action = render_form("remove", f'<input type="hidden" name="item" value="{esc(row["item"])}">'
                       f'<button class="remove-icon" title="Убрать из списка наблюдения" aria-label="Убрать из списка: {esc(row["name"])}">⊘</button>')
         return_filters = urllib.parse.urlencode(watch_filters)
@@ -3334,9 +3530,14 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         labels = {'name': 'Название', 'target': 'Значение цели', 'target_type': 'Тип цели', 'note': 'Комментарий'}
         change_rows = ''.join(f'<li>{esc(datetime.fromtimestamp(c["changed"], stock_delivery.MINSK).strftime("%d.%m.%Y %H:%M"))} · {esc(c["actor"])} · {esc(labels.get(c["field"], c["field"]))}: {esc(c["old_value"] or "—")} → {esc(c["new_value"] or "—")}' + (f' <button type="button" class="quiet" data-restore-name="{esc(c["old_value"] or "")}">Вернуть прежнее название</button>' if c['field'] == 'name' else '') + '</li>' for c in changes)
         changes_view = f'<details><summary>История изменений</summary><p class="sub">История ведётся с момента установки обновления. Показаны последние 100 изменений.</p><ul>{change_rows or "<li>Изменений пока нет</li>"}</ul></details>' if selected else ''
+        inventory_detail = ''
+        if selected and selected.get('inventory_product'):
+            inventory_detail = (f'<details id="inventory-norms"{" open" if query.get("norm_edit") == ["1"] or query.get("_norm_submitted") else ""}>'
+                '<summary>Нормативы и рекомендации по складам</summary>'
+                + inventory_views.detail(selected['inventory_product'], 'appliances', render_form, query.get('_norm_submitted'), embedded=True)
+                + '</details>')
         history = (f'<section id="product-details"><h2>{esc(heading)}</h2><p class="sub">ID {esc(item)}</p>'
-                   f'{summary}{edit}{price_card}{changes_view}{stock_table(selected, render_form) if selected else ""}{chart}{purchase_history_view(details)}</section>')
-        history += registry_matches_view(heading)
+                   f'{summary}{edit}{price_card}{changes_view}{stock_table(selected, render_form) if selected else ""}{inventory_detail}{chart}{purchase_history_view(details)}</section>')
         history += '<section>' + market_history_view(market_rows) + '</section>'
     sync_context = (f'<input type="hidden" name="item" value="{esc(item)}">' if item else "")
     if choosing and item:
@@ -3856,7 +4057,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                       '<p>Загрузите полный отчёт. Для сопоставленных товаров, отсутствующих в нём, остаток считается нулевым.</p>'
                       f'{upload_stock}{mail_panel}</section>')
     back_url = watch_return_url(query.get('return', [''])[0], item) if item and 'return' in query else '?#watchlist'
-    navigation = "" if on_dashboard else f'<p><a href="{esc(back_url)}">← К списку наблюдения</a></p>'
+    navigation = "" if on_dashboard else (f'<p><a href="{esc(inventory_views.stock_url("appliances"))}">← К сводному запасу</a></p>' if source_stock else f'<p><a href="{esc(back_url)}">← К списку наблюдения</a></p>')
     if choosing and selected:
         card_url = esc("?" + urllib.parse.urlencode({"item": item}) + "#product-details")
         navigation = f'<p><a href="{card_url}">← К карточке товара</a></p>'
@@ -3888,7 +4089,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         elif selected_product:
             stock_change_rows = ''.join(f'<li>{esc(datetime.fromtimestamp(c["changed"], stock_delivery.MINSK).strftime("%d.%m.%Y %H:%M"))} · {esc(c["actor"])} · {esc(c["field"])}: {esc(c["old_value"] or "—")} → {esc(c["new_value"] or "—")}</li>' for c in stock_changes)
             stock_change_view = f'<details><summary>История изменений</summary><p class="sub">История ведётся с момента установки обновления. Показаны последние 100 изменений.</p><ul>{stock_change_rows or "<li>Изменений пока нет</li>"}</ul></details>'
-            content = inventory_views.detail(selected_product, stock_category, render_form, query.get('_norm_submitted')) + inventory_price_card + stock_change_view + registry_matches_view(selected_product['name'])
+            content = inventory_views.detail(selected_product, stock_category, render_form, query.get('_norm_submitted')) + inventory_price_card + stock_change_view
         else:
             content = inventory_views.summary(stock_snapshot, stock_category, query, csrf_token)
     return f"""<!doctype html><html lang="ru"><meta charset="utf-8">
@@ -4138,7 +4339,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if query.get("export") == ["xlsx"]:
                 with database() as db:
-                    rows, _ = watch_view(results(db), query)
+                    rows, _ = watch_view(results(db, include_local=True), query)
                 content = watch_workbook(rows)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
@@ -4177,6 +4378,14 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.editor and action not in EDITOR_ACTIONS:
                 self.send_error(403)
+                return
+            if action == 'inventory_watch_attach':
+                product = data.get('product_id', '')
+                item = data.get('watch_item', '').strip()
+                with database() as db:
+                    db.execute('BEGIN IMMEDIATE')
+                    attach_product_watch(db, product, item, data.get('revision', ''), AUDIT_CONTEXT.actor)
+                self.render({'item': [item]})
                 return
             if action == 'manual_purchase_save':
                 product = data.get('product_id', '')
@@ -4452,9 +4661,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     with database() as db:
                         db.execute('BEGIN IMMEDIATE')
-                        all_products = db.execute('''SELECT p.id,p.name,p.category,p.watch_item,l.article
-                            FROM inventory_products p LEFT JOIN inventory_links l ON l.product_id=p.id
-                            ORDER BY p.name COLLATE NOCASE,p.id''').fetchall()
+                        all_products = inventory_product_rows(db)
                         products = [p for p in all_products if term.casefold() in (p['name'] + ' ' + (p['article'] or '')).casefold()]
                         revision = data.get('revision', '')
                         keys = ('id', 'name', 'category', 'watch_item', 'article')
@@ -4477,7 +4684,7 @@ class Handler(BaseHTTPRequestHandler):
                                     raise FormError(f'ID 1С {article} уже связан с другим товаром.')
                                 inventory.bind_article(db, article, ident, replace=True)
                             if name.strip() != p['name'] or category != p['category']:
-                                inventory.update_product(db, ident, name, category)
+                                update_inventory_product(db, ident, name, category, AUDIT_CONTEXT.actor)
                             if requested and requested != (p['watch_item'] or ''):
                                 inventory.attach_watch(db, ident, requested)
                                 inventory_norms.sync_legacy(db, ident)
@@ -4499,8 +4706,12 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     with database() as db:
                         db.execute('BEGIN IMMEDIATE')
-                        if not db.execute('SELECT 1 FROM inventory_products WHERE id=? AND category=?', (int(product), category)).fetchone():
+                        current_owner = db.execute('SELECT watch_item FROM inventory_products WHERE id=? AND category=?', (int(product), category)).fetchone()
+                        if not current_owner:
                             raise ValueError('Товар не найден.')
+                        return_item = data.get('return_item', '')
+                        if return_item and current_owner['watch_item'] != return_item:
+                            raise ValueError('Связь с мониторингом изменилась. Обновите карточку.')
                         current = next((p for p in inventory_norms.stock_snapshot(db, category, int(OPTIONS.get('stock_max_age_hours') or 72))['products']
                                         if p['id'] == int(product)), None)
                         revision = data.get('revision', '')
@@ -4521,7 +4732,7 @@ class Handler(BaseHTTPRequestHandler):
                         inventory_norms.save_all_regions(db, int(product), regions)
                 except ValueError as exc:
                     raise FormError(str(exc)) from None
-                self.render({'stock_view': [category], 'stock_item': [product]})
+                self.render({'item': [return_item], 'norm_edit': ['1']} if return_item else {'stock_view': [category], 'stock_item': [product]})
                 return
             if action == "inventory_norm_save":
                 product = data.get('product_id', '')
@@ -4566,7 +4777,7 @@ class Handler(BaseHTTPRequestHandler):
                             product = data.get("product_id", "")
                             if not product.isascii() or not product.isdigit() or len(product) > 10:
                                 raise inventory.InventoryError("Выберите товар из списка.")
-                            inventory.update_product(db, int(product), data.get("name"), data.get("category"))
+                            update_inventory_product(db, int(product), data.get("name"), data.get("category"), AUDIT_CONTEXT.actor)
                             requested = data.get('watch_item', '').strip()
                             current = db.execute('SELECT watch_item FROM inventory_products WHERE id=?', (int(product),)).fetchone()
                             if requested and requested != (current['watch_item'] or ''):
@@ -4666,6 +4877,11 @@ class Handler(BaseHTTPRequestHandler):
             if data.get('action') == 'manual_purchase_save':
                 query['stock_view'] = [data.get('category', '')]
                 query['stock_item'] = [data.get('product_id', '')]
+            if data.get('action') == 'inventory_watch_attach':
+                query['stock_view'] = ['appliances']
+                query['stock_item'] = [data.get('product_id', '')]
+                query['watch_match_q'] = [data.get('watch_item', '')]
+                query['watch_choice'] = [data.get('watch_item', '')]
             if data.get('action') == 'norm_import_apply':
                 query['stock_view'] = [data.get('category', '')]
             if data.get("action") == "stock_bind":
@@ -4883,6 +5099,8 @@ class Handler(BaseHTTPRequestHandler):
                 log_watch_changes(db, item, getattr(self, 'actor', 'Home Assistant'), old_values, new_values)
                 db.execute("REPLACE INTO watch(item,name,target,target_type) VALUES(?,?,?,?)",
                            (item, name, value, target_type))
+                if name:
+                    db.execute('UPDATE inventory_products SET name=? WHERE watch_item=?', (name, item))
                 if note is not None:
                     db.execute("REPLACE INTO watch_notes VALUES(?,?)", (item, note.strip()))
             else:

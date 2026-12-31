@@ -3,6 +3,7 @@ import quality
 import alerts
 import models
 import procurement_export
+import export_v2
 import json
 import os
 import sqlite3
@@ -298,10 +299,26 @@ def scheduler():
             start_collection()
 
 
+def export_scheduler():
+    last = 0
+    while True:
+        try:
+            if not last or time.monotonic() - last >= export_v2.INTERVAL:
+                export_v2.publish(db)
+                last = time.monotonic()
+        except Exception as exc:
+            print('Обмен v2:', type(exc).__name__, getattr(exc, 'code', ''), flush=True)
+            # Retry a failed export after five minutes without affecting collection.
+            time.sleep(300)
+            continue
+        time.sleep(60)
+
+
 if __name__ == '__main__':
     with db() as cursor:
         initialize(cursor)
     threading.Thread(target=alerts.monitor,args=(db,),daemon=True).start()
+    threading.Thread(target=export_scheduler,daemon=True).start()
     threading.Thread(target=scheduler, daemon=True).start()
     start_collection()
     ThreadingHTTPServer(('0.0.0.0', int(os.environ.get('PORT', '8099'))), Handler).serve_forever()

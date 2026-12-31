@@ -18,3 +18,21 @@ Bot credentials are included in app backups: protect your Home Assistant backups
 Requests run sequentially. A container restart during processing can cause the current message to be processed again.
 If Telegram delivery fails, forward the recording again after connectivity recovers.
 Models and Whisper are managed independently of this app.
+
+## Оформление текста (1.1.0)
+
+После Whisper приложение может обращаться к локальной Ollama для расстановки
+пунктуации, прямой речи и абзацев. format_text включает эту обработку.
+По умолчанию используются http://76e18fb5-ollama:11434 и qwen3.5:9b.
+Для другого хоста измените ollama_url. formatting_timeout ограничивает ожидание
+для всех частей одной расшифровки. Рассуждение выключено, контекст 4096,
+загруженная модель удерживается 10 минут. Это дополнительно занимает память Ollama.
+Исходные слова, их порядок и числовые записи проверяются программно.
+При изменении слов, неполном ответе или ошибке сохраняется исходный фрагмент.
+Такой режим улучшает оформление, но не исправляет ошибки распознавания Whisper.
+Принятая пунктуация всё равно может неточно передать интонацию или прямую речь.
+В журнале выводится количество фрагментов, для которых оставлен исходный текст.
+Длинные сообщения разделяются с предпочтением границ абзацев и предложений.
+Качество ASR можно отдельно сравнить на одной записи с моделями medium-int8 и turbo.
+Whisper использует CPU в текущей конфигурации; ускорение Ollama через Vulkan
+не переносится автоматически на Whisper.

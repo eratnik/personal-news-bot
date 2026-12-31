@@ -1,5 +1,5 @@
 name: Telegram Transcriber
-version: "1.0.3"
+version: "1.1.0"
 slug: telegram_transcriber
 description: "Локальная расшифровка голосовых Telegram через Whisper"
 url: https://github.com/eratnik/personal-news-bot
@@ -17,6 +17,10 @@ options:
   language: ru
   max_duration_seconds: 300
   transcription_timeout: 300
+  format_text: true
+  ollama_url: http://76e18fb5-ollama:11434
+  ollama_model: qwen3.5:9b
+  formatting_timeout: 180
 schema:
   bot_token: password
   allowed_user_ids:
@@ -26,3 +30,7 @@ schema:
   language: str
   max_duration_seconds: int(1,600)
   transcription_timeout: int(30,900)
+  format_text: bool
+  ollama_url: url
+  ollama_model: str
+  formatting_timeout: int(30,900)

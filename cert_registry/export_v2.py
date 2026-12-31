@@ -254,7 +254,7 @@ def recover(root=ROOT, budget=None):
         recovered = dict(actual, published_at=None)
         write_json(state_path, make_status(attempt(reason='unknown'), recovered))
         return recovered
-    if not actual and not success.get('snapshot_id') and not journal:
+    if not actual and not success.get('snapshot_id') and (not journal or not journal.get('previous')):
         return empty_success()
     raise ExportError('validation_error')
 

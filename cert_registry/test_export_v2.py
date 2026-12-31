@@ -96,6 +96,15 @@ class ExportV2Test(unittest.TestCase):
         self.assertIn('line_size_limit', state['last_attempt']['reason_codes'])
         self.assertTrue(exp.same(state['last_success'], old))
 
+    def test_first_export_failure_reports_failure_without_claiming_success(self):
+        with patch.object(exp, 'build', side_effect=exp.ExportError('line_size_limit')):
+            with self.assertRaises(exp.ExportError):
+                exp.publish(app.db, self.root)
+        state = json.loads((self.root/'export-status-v2.json').read_text(encoding='utf-8'))
+        self.assertEqual(state['last_attempt']['state'], 'failed')
+        self.assertIn('line_size_limit', state['last_attempt']['reason_codes'])
+        self.assertIsNone(state['last_success']['snapshot_id'])
+
     def test_extra_gzip_member_rejected(self):
         exp.publish(app.db, self.root)
         path = self.root/'snapshot-v2.jsonl.gz'

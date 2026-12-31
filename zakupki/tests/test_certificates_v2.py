@@ -83,6 +83,28 @@ class CertificatesV2Test(unittest.TestCase):
         doc['status']['value'] = 'inactive'
         self.assertEqual(v2.status_info(v2.project(doc), now=before)[0], 'inactive')
 
+    def test_unknown_dates_conflicts_and_stale_list_never_confirm_active(self):
+        header, doc = fixture()
+        stamp = '2027-01-03T18:00:00Z'
+        now = datetime.fromisoformat('2027-01-03T23:59:59+03:00')
+        doc['status']['observed_at'] = stamp
+        doc['record'].update(detail_checked_at=stamp, listing_seen_at=stamp)
+        end = dict(state='known', value='2028-01-01', source='detail', observed_at=stamp,
+                   raw_value='2028-01-01', reasons=[])
+        doc['status']['end_date'] = end
+        self.assertEqual(v2.status_info(v2.project(doc), now=now)[0], 'active')
+        for field, value in [('state', 'unknown'), ('state', 'absent'), ('state', 'future_state'),
+                             ('source', 'unknown'), ('observed_at', None), ('reasons', ['conflicting_sources'])]:
+            previous = end[field]
+            end[field] = value
+            self.assertEqual(v2.status_info(v2.project(doc), now=now)[0], 'unknown', field)
+            end[field] = previous
+        doc['record']['listing_seen_at'] = '2026-12-01T00:00:00Z'
+        self.assertEqual(v2.status_info(v2.project(doc), now=now)[0], 'unknown')
+        doc['record']['listing_seen_at'] = stamp
+        doc['dates']['valid_until'] = None
+        self.assertEqual(v2.status_info(v2.project(doc), now=now)[0], 'unknown')
+
     def test_new_end_date_validation_and_same_snapshot_preserves_links(self):
         header, doc = fixture()
         doc['status']['end_date'] = dict(state='known', value='2030-01-01', source='detail',
@@ -135,6 +157,31 @@ class CertificatesV2Test(unittest.TestCase):
         with monitor.database() as db:
             self.assertEqual(tuple(db.execute('SELECT * FROM inventory_certificates').fetchone()), before)
             self.assertEqual(json.loads(db.execute("SELECT value FROM cert_v2_meta WHERE key='validation_version'").fetchone()[0]), v2.INDEX_VALIDATION_VERSION)
+
+    def test_worker_recovers_deleted_index_without_changing_confirmation(self):
+        header, doc = fixture()
+        publish(self.root, header, [doc])
+        with monitor.database() as db:
+            product = inventory.add_product(db, 'AB-1234', 'appliances')
+            db.execute('INSERT INTO inventory_certificates(product_id,url,number,confirmed,actor,document_id,migration_state) VALUES(?,?,?,?,?,?,?)',
+                       (product, doc['url'], 'CERT-123', 123, 'User', doc['document_id'], 'linked'))
+            before = tuple(db.execute('SELECT * FROM inventory_certificates').fetchone())
+        calls = []
+        def sleep(_):
+            calls.append(1)
+            if len(calls) == 1:
+                with monitor.database() as db:
+                    v2._index_path(db).unlink()
+            else:
+                raise StopIteration()
+        with patch.object(v2, 'ROOT', self.root), patch.object(v2, 'import_snapshot', wraps=v2.import_snapshot) as importer, \
+             patch.object(monitor.time, 'sleep', side_effect=sleep):
+            with self.assertRaises(StopIteration):
+                monitor.certificate_import_worker()
+            self.assertEqual(importer.call_count, 2)
+        with monitor.database() as db, closing(v2._open_index(db)) as index:
+            self.assertEqual(tuple(db.execute('SELECT * FROM inventory_certificates').fetchone()), before)
+            self.assertEqual(index.execute('SELECT count(*) FROM documents').fetchone()[0], 1)
 
     def test_import_migrates_exact_legacy_url_and_preserves_audit(self):
         old = 'https://example.test/old'

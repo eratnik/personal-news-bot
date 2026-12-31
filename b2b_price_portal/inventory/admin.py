@@ -237,7 +237,8 @@ class SourceAdminForm(forms.ModelForm):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.fields['price_change_percent'].initial = ((self.instance.price_change_limit or Decimal('0')) * 100).quantize(Decimal('0.01'))
+        limit = self.instance.price_change_limit
+        self.fields['price_change_percent'].initial = (Decimal(str(limit if limit is not None else 0)) * 100).quantize(Decimal('0.01'))
 
     def save(self, commit=True):
         instance = super().save(commit=False)

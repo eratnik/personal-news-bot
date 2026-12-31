@@ -183,6 +183,22 @@ class CertificatesV2Test(unittest.TestCase):
             snapshot, _ = v2.load_view(db, self.root, {'cert_snapshot_stale_hours':8760})
             self.assertTrue(any('disk_full' in msg for msg in snapshot['notices']))
 
+    def test_unknown_reason_is_visible_and_not_treated_as_full(self):
+        header, doc = fixture()
+        header['collection']['state'] = 'future_state'
+        header['collection']['reasons'] = ['future_reason']
+        header['models']['state'] = 'complete'
+        header['models']['reasons'] = ['future_model_reason']
+        publish(self.root, header, [doc])
+        v2.import_snapshot(self.root/'prices.sqlite3', self.root)
+        with monitor.database() as db:
+            snapshot, _ = v2.load_view(db, self.root, {'cert_snapshot_stale_hours':8760})
+            joined = ' '.join(snapshot['notices'])
+            self.assertIn('future_state', joined)
+            self.assertIn('future_reason', joined)
+            self.assertIn('future_model_reason', joined)
+            self.assertIn('не доказывает отсутствие', joined)
+
     def test_unknown_mask_is_retained_without_automatic_interpretation(self):
         header, doc = fixture()
         mention = doc['model_recognition']['mentions'][0]

@@ -587,8 +587,12 @@ def load_view(db, root=None, options=None):
         elif attempt['state'] == 'running':
             age = _age(attempt['started_at'], timedelta(minutes=5))
             notices.append('Выгрузка выполняется' + (' · ' + age if age else ''))
+            if attempt['reason_codes']:
+                notices.append('Причины состояния выгрузки: ' + ', '.join(attempt['reason_codes']))
         elif attempt['state'] not in ('succeeded',):
             notices.append('Состояние последней выгрузки неизвестно: ' + attempt['state'])
+            if attempt['reason_codes']:
+                notices.append('Причины состояния выгрузки: ' + ', '.join(attempt['reason_codes']))
         info['export_state'] = state
     except (OSError, ImportErrorV2, TypeError, ValueError):
         current = False
@@ -611,6 +615,10 @@ def load_view(db, root=None, options=None):
         reasons = list(dict.fromkeys(header['scan']['reasons'] + header['models']['reasons']))
         if reasons:
             notices.append('Причины состояния реестра: ' + ', '.join(reasons))
+    if header['collection']['state'] not in ('idle',):
+        notices.append('Состояние сбора: ' + header['collection']['state'])
+    if header['collection']['reasons']:
+        notices.append('Причины состояния сбора: ' + ', '.join(header['collection']['reasons']))
     try:
         with closing(_open_index(db)) as index:
             for row in db.execute('SELECT url,document_id FROM inventory_certificates WHERE document_id IS NOT NULL'):

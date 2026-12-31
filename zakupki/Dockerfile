@@ -5,6 +5,7 @@ COPY monitor.py .
 COPY icon.png .
 COPY stock_import.py .
 COPY inventory.py .
+COPY certificates.py .
 COPY established_prices.py .
 COPY stock_norms.py .
 COPY allocation.py .

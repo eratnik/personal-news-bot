@@ -28,6 +28,12 @@ def initialize(db):
         CREATE TABLE IF NOT EXISTS inventory_archived (
             product_id INTEGER PRIMARY KEY
         );
+        CREATE TABLE IF NOT EXISTS inventory_certificates (
+            product_id INTEGER NOT NULL, url TEXT NOT NULL, number TEXT NOT NULL,
+            confirmed INTEGER NOT NULL, actor TEXT NOT NULL,
+            PRIMARY KEY(product_id,url),
+            FOREIGN KEY(product_id) REFERENCES inventory_products(id)
+        );
     ''')
     synchronize_legacy(db)
 
@@ -181,6 +187,9 @@ def attach_watch(db, product_id, watch_item):
         db.execute('''INSERT OR IGNORE INTO stock_deficit_alerts(destination,product_id)
             SELECT destination,? FROM stock_deficit_alerts WHERE product_id=?''', (product_id, other_id))
         db.execute('DELETE FROM stock_deficit_alerts WHERE product_id=?', (other_id,))
+        db.execute('''INSERT OR IGNORE INTO inventory_certificates(product_id,url,number,confirmed,actor)
+            SELECT ?,url,number,confirmed,actor FROM inventory_certificates WHERE product_id=?''', (product_id, other_id))
+        db.execute('DELETE FROM inventory_certificates WHERE product_id=?', (other_id,))
         if has_manual:
             db.execute('UPDATE manual_purchase_history SET product_id=? WHERE product_id=?', (product_id, other_id))
             if other_manual and not own_manual:

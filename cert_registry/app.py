@@ -2,6 +2,7 @@ import html
 import quality
 import alerts
 import models
+import procurement_export
 import json
 import os
 import sqlite3
@@ -82,6 +83,11 @@ def run_collection(manual=False):
             limit, hours = 10000, 24
         due, message = tick(db, persist, get_xml, hours, limit, manual)
         state.update(due=due, message=message)
+        try:
+            with db() as c:
+                procurement_export.publish(c, time.time())
+        except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
+            print('Обмен с закупками:', type(exc).__name__, flush=True)
     except Exception as exc:
         state.update(due=time.time()+300, message='Ошибка синхронизации: '+type(exc).__name__)
         print('Ошибка синхронизации:', exc, flush=True)

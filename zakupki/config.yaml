@@ -1,5 +1,5 @@
 name: Монитор закупок
-version: "0.1.103"
+version: "0.1.104"
 slug: zakupki
 description: История цен и сводки по закупкам
 arch:
@@ -11,6 +11,8 @@ ports:
 ports_description:
   8100/tcp: Вход для коллег через HTTPS-прокси
 panel_icon: mdi:clipboard-list-outline
+map:
+  - share:ro
 startup: application
 boot: auto
 init: false

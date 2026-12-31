@@ -1,6 +1,6 @@
 name: "Реестр сертификатов"
 description: "Поиск документов НСПС на бытовую технику"
-version: "0.5.1"
+version: "0.5.2"
 slug: cert_registry
 arch:
   - amd64
@@ -12,6 +12,8 @@ ingress: true
 ingress_port: 8099
 panel_admin: true
 panel_icon: mdi:certificate-outline
+map:
+  - share:rw
 options:
   refresh_hours: 24
   max_records_per_query: 10000

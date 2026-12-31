@@ -3081,6 +3081,8 @@ def change_certificate(db, product, url, action, actor, snapshot, current, looku
     if action == 'certificate_confirm':
         if not snapshot or not snapshot.get('integrity_ok', current):
             raise FormError('Актуальная выгрузка реестра недоступна. Повторите после её обновления.')
+        if old:
+            raise FormError('Связь с этой ссылкой уже есть. Для прежнего подтверждения выберите его сопоставление.')
         hits = certificates_v2.candidates(db, product_row['name'], product_row['article']) + certificates_v2.find_document(db, lookup)
         record = next((record for record, _ in hits if record['url'] == url), None)
         if not record or not certificates.safe_url(url):

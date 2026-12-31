@@ -49,6 +49,8 @@ class CertificateTests(unittest.TestCase):
             with self.assertRaises(monitor.FormError):
                 monitor.change_certificate(db, str(old), self.doc['url'], 'certificate_confirm', 'User', {'integrity_ok':False}, False)
             monitor.change_certificate(db, str(old), self.doc['url'], 'certificate_confirm', 'User', snapshot, current)
+            with self.assertRaisesRegex(monitor.FormError, 'уже есть'):
+                monitor.change_certificate(db, str(old), self.doc['url'], 'certificate_confirm', 'User', snapshot, current)
             revision = monitor.watch_attachment_revision(db, local, '123')
             monitor.attach_product_watch(db, str(local), '123', revision, 'User')
             row = db.execute('SELECT * FROM inventory_certificates WHERE product_id=?', (local,)).fetchone()

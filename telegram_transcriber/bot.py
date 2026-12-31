@@ -1,5 +1,6 @@
 """Private Telegram transcription bridge. No third-party Python dependencies."""
 import json
+from difflib import SequenceMatcher
 import logging
 import os
 import re
@@ -68,6 +69,63 @@ def words(text):
     return re.findall(r"\w+", text.casefold().replace("ё", "е"))
 
 
+def basic_layout(text):
+    text = re.sub(r"[ \t]+", " ", text).strip()
+    paragraphs, current = [], []
+    for sentence in re.split(r"(?<=[.!?])\s+", text):
+        current.append(sentence)
+        if len(current) >= 3 or len(" ".join(current)) >= 380:
+            paragraphs.append(" ".join(current))
+            current = []
+    if current:
+        paragraphs.append(" ".join(current))
+    return "\n\n".join(paragraphs)
+
+
+def preserve_source_words(source, candidate):
+    """Use aligned punctuation while retaining every original word and number."""
+    original = list(re.finditer(r"\w+", source))
+    proposed = list(re.finditer(r"\w+", candidate))
+    matcher = SequenceMatcher(None, words(source), words(candidate), autojunk=False)
+    if not original or matcher.ratio() < 0.90:
+        raise ValueError("Formatting differs too much from source")
+    aligned = {}
+    for block in matcher.get_matching_blocks():
+        for offset in range(block.size):
+            aligned[block.a + offset] = block.b + offset
+    result = []
+    for index, token in enumerate(original):
+        proposed_index = aligned.get(index)
+        surface = token.group()
+        if proposed_index is not None:
+            proposed_surface = proposed[proposed_index].group()
+            if surface.casefold() == proposed_surface.casefold():
+                surface = proposed_surface
+        if index == 0:
+            prefix = source[:token.start()]
+            if proposed_index == 0:
+                prefix = candidate[:proposed[0].start()]
+            result.append(prefix)
+        result.append(surface)
+        if index + 1 < len(original):
+            separator = source[token.end():original[index + 1].start()]
+            next_index = aligned.get(index + 1)
+            if proposed_index is not None and next_index == proposed_index + 1:
+                separator = candidate[proposed[proposed_index].end():proposed[next_index].start()]
+            result.append(separator)
+        else:
+            suffix = source[token.end():]
+            if proposed_index == len(proposed) - 1:
+                suffix = candidate[proposed[proposed_index].end():]
+            result.append(suffix)
+    formatted = "".join(result).strip()
+    numbers = r"\d+(?:[.,:/-]\d+)*"
+    if (words(source) != words(formatted)
+            or re.findall(numbers, source) != re.findall(numbers, formatted)):
+        raise ValueError("Source preservation check failed")
+    return formatted
+
+
 def format_transcript(text):
     """Accept punctuation/case/paragraph edits only; fall back per chunk."""
     if not CONFIG.get("format_text", False):
@@ -115,16 +173,13 @@ def format_transcript(text):
             formatted = str(data.get("message", {}).get("content", "")).strip()
             if not data.get("done") or data.get("done_reason") == "length":
                 raise ValueError("Incomplete formatting response")
-            original_numbers = re.findall(r"\d+(?:[.,:/-]\d+)*", part)
-            formatted_numbers = re.findall(r"\d+(?:[.,:/-]\d+)*", formatted)
-            if (not formatted or words(formatted) != words(part)
-                    or original_numbers != formatted_numbers):
-                raise ValueError("Formatter changed words")
+            formatted = preserve_source_words(part, formatted)
             results.append(formatted)
         except Exception as error:
             rejected += 1
-            LOG.warning("Formatting fallback: %s", type(error).__name__)
-            results.append(part.strip())
+            LOG.warning("Formatting fallback: %s: %s", type(error).__name__,
+                        str(error) if isinstance(error, ValueError) else "request failed")
+            results.append(basic_layout(part))
     LOG.info("Formatting complete: %s parts, %s kept original", len(results), rejected)
     return "\n\n".join(results)
 

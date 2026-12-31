@@ -13,6 +13,7 @@ from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
 
 ROOT = Path('/share/cert_registry')
 COMPRESSED_LIMIT = 128 * 1024 * 1024
@@ -22,6 +23,7 @@ DOCUMENT_LIMIT = 250000
 TIME_LIMIT = 300
 STATUS_LIMIT = 1024 * 1024
 REMOVED = frozenset('-‐‑‒–—−./_')
+INDEX_VALIDATION_VERSION = 2
 
 
 class ImportErrorV2(ValueError):
@@ -179,6 +181,17 @@ def _document(obj):
         _field(status, key, str, True)
     _time(status, 'observed_at', True)
     _strings(status, 'reasons')
+    if 'end_date' in status:
+        end = _field(status, 'end_date', dict)
+        end_state = _field(end, 'state', str)
+        _date(end, 'value')
+        _field(end, 'source', str)
+        _time(end, 'observed_at', True)
+        _field(end, 'raw_value', str, True)
+        _strings(end, 'reasons')
+        if ((end_state == 'known' and end['value'] is None)
+                or (end_state in ('unknown', 'absent') and end['value'] is not None)):
+            raise ImportErrorV2('Противоречивая дата окончания статуса')
     dates = _field(obj, 'dates', dict)
     for key in ('registered', 'valid_from', 'valid_until'):
         _date(dates, key)
@@ -438,17 +451,20 @@ def import_snapshot(database_path, root=ROOT):
                 raise ImportErrorV2('Идентификатор снимка повторён с другим содержимым')
             previous = db.execute("SELECT value FROM cert_v2_meta WHERE key='index_file'").fetchone()
             previous_index = json.loads(previous[0]) if previous else None
-            db.execute('''UPDATE inventory_certificates SET
+            previous_header = db.execute("SELECT value FROM cert_v2_meta WHERE key='header'").fetchone()
+            same_snapshot = bool(previous_header and json.loads(previous_header[0]).get('snapshot_id') == header['snapshot_id'] and seen)
+            if not same_snapshot:
+                db.execute('''UPDATE inventory_certificates SET
                 document_id=(SELECT MIN(document_id) FROM certstage.aliases a WHERE a.url=inventory_certificates.url),
                 migration_state=CASE WHEN (SELECT count(*) FROM certstage.aliases a WHERE a.url=inventory_certificates.url)=1
                   THEN 'linked' WHEN (SELECT count(*) FROM certstage.aliases a WHERE a.url=inventory_certificates.url)>1
                   THEN 'ambiguous' ELSE 'unmatched' END
                 WHERE document_id IS NULL''')
-            # Do not keep a key if the same URL maps to several documents.
-            db.execute("UPDATE inventory_certificates SET document_id=NULL WHERE migration_state<>'linked'")
+                # Do not keep a key if the same URL maps to several documents.
+                db.execute("UPDATE inventory_certificates SET document_id=NULL WHERE migration_state<>'linked'")
             db.execute('INSERT OR IGNORE INTO cert_v2_seen VALUES(?,?,?)', (canonical_id, footer['document_count'], footer['content_sha256']))
             for key, value in (('header', header), ('status', status), ('footer', footer), ('imported_at', time.time()),
-                               ('index_file', index_name)):
+                               ('index_file', index_name), ('validation_version', INDEX_VALIDATION_VERSION)):
                 db.execute('INSERT OR REPLACE INTO cert_v2_meta VALUES(?,?)', (key, json.dumps(value, ensure_ascii=False)))
             _budget(started, warned)
             final_raw, _ = _read_status(status_path)
@@ -506,7 +522,7 @@ def _open_index(db):
 
 
 def _age(value, limit, now=None):
-    if not value:
+    if not isinstance(value, str) or not value:
         return 'Дата проверки неизвестна'
     try:
         stamp = datetime.fromisoformat(value.replace('Z', '+00:00'))
@@ -551,10 +567,19 @@ def status_info(record, options=None, now=None):
     observed_warning = _age(record.get('observed_at'), timedelta(days=detail_days) if record.get('source') == 'detail'
                             else timedelta(hours=list_hours), now)
     state = record.get('status') if record.get('status') in ('active', 'inactive') else 'unknown'
-    if state == 'active' and record.get('valid_to'):
+    end = record.get('raw', {}).get('status', {}).get('end_date')
+    end_valid = (isinstance(end, dict) and end.get('state') == 'known'
+                 and end.get('source') in ('detail', 'listing') and end.get('observed_at')
+                 and not end.get('reasons') and end.get('value'))
+    end_warning = _age(end.get('observed_at') if isinstance(end, dict) else None,
+                       timedelta(days=detail_days) if isinstance(end, dict) and end.get('source') == 'detail'
+                       else timedelta(hours=list_hours), now)
+    if state == 'active' and (not end_valid or end_warning or not record.get('valid_to') or list_warning):
+        state = 'unknown'
+    if state == 'active':
         try:
-            today = (now or datetime.now(timezone.utc)).astimezone(timezone(timedelta(hours=3))).date()
-            if date.fromisoformat(record['valid_to']) < today:
+            today = (now or datetime.now(timezone.utc)).astimezone(ZoneInfo('Europe/Minsk')).date()
+            if min(date.fromisoformat(record['valid_to']), date.fromisoformat(end['value'])) < today:
                 state = 'unknown'
         except (ValueError, TypeError):
             state = 'unknown'
@@ -577,6 +602,10 @@ def load_view(db, root=None, options=None):
             'index_available': True}
     notices = []
     current = True
+    if values.get('validation_version') != INDEX_VALIDATION_VERSION:
+        current = False
+        info['integrity_ok'] = False
+        notices.append('Индекс ожидает проверки по обновлённым правилам.')
     try:
         _, state = _read_status(Path(root) / 'export-status-v2.json')
         success = state['last_success']

@@ -25,6 +25,8 @@ class CertificateTests(unittest.TestCase):
         stamp = datetime.now(timezone.utc).isoformat()
         header['generated_at'] = stamp
         self.doc['status']['observed_at'] = stamp
+        self.doc['status']['end_date'] = dict(state='known', value='2035-01-01', source='detail',
+                                             observed_at=stamp, raw_value='2035-01-01', reasons=[])
         self.doc['record']['detail_checked_at'] = stamp
         self.doc['record']['listing_seen_at'] = stamp
         publish(self.root, header, [self.doc])

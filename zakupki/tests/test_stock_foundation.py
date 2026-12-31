@@ -646,6 +646,73 @@ class StockFoundationTests(unittest.TestCase):
         self.assertEqual(importer.call_args.args, (b'1',))
         self.assertEqual(importer.call_args.kwargs['received'], 200)
 
+    def test_bad_latest_report_does_not_import_older_and_scans_beyond_100(self):
+        class FakeMailbox:
+            newest_good = False
+            def login(self, *args): pass
+            def select(self, *args, **kwargs): return 'OK', []
+            def uid(self, operation, uid, query=None):
+                if operation == 'search':
+                    return 'OK', [b' '.join(str(i).encode() for i in range(1, 106))]
+                if 'HEADER.FIELDS' in query:
+                    subject = 'report' if uid in (b'1', b'105') else 'other'
+                    return 'OK', [(uid + b' RFC822.SIZE 500', f'From: sender@example.test\r\nSubject: {subject}\r\n\r\n'.encode())]
+                msg = EmailMessage()
+                msg.set_content('report')
+                if uid == b'1' or self.newest_good:
+                    msg.add_attachment(uid, maintype='application', subtype='octet-stream', filename='stock.xlsx')
+                return 'OK', [(b'body', msg.as_bytes())]
+            def logout(self): pass
+        mailbox = FakeMailbox()
+        options = {'stock_imap_host':'example.test', 'stock_imap_user':'user', 'stock_imap_password':'test',
+                   'stock_mail_sender':'sender@example.test', 'stock_mail_subject':'report'}
+        with patch.dict(monitor.OPTIONS, options, clear=True), \
+             patch.object(monitor.imaplib, 'IMAP4_SSL', return_value=mailbox), \
+             patch.object(monitor.imaplib, 'Internaldate2tuple', side_effect=lambda record: time.localtime(int(record.split()[0]))), \
+             patch.object(monitor.time, 'time', return_value=1000), \
+             patch.object(monitor, 'import_stock', return_value=1) as importer:
+            monitor.poll_stock_mail()
+            importer.assert_not_called()
+            self.assertIn('не обработан', monitor.MAIL_CHECK['status'])
+            with monitor.database() as db:
+                self.assertIn('более новый', db.execute("SELECT last_status FROM stock_mail_events WHERE uid='1'").fetchone()[0])
+            mailbox.newest_good = True
+            monitor.poll_stock_mail()
+            self.assertEqual(importer.call_args.args[0], b'105')
+
+    def test_large_mailbox_is_scanned_in_bounded_batches_before_import(self):
+        class FakeMailbox:
+            headers = 0
+            def login(self, *args): pass
+            def select(self, *args, **kwargs): return 'OK', []
+            def response(self, key): return 'UIDVALIDITY', [b'42']
+            def uid(self, operation, uid, query=None):
+                if operation == 'search':
+                    return 'OK', [b' '.join(str(i).encode() for i in range(1, 206))]
+                if 'HEADER.FIELDS' in query:
+                    self.headers += 1
+                    return 'OK', [(uid + b' RFC822.SIZE 500', b'From: sender@example.test\r\nSubject: report\r\n\r\n')]
+                msg = EmailMessage()
+                msg.set_content('report')
+                msg.add_attachment(uid, maintype='application', subtype='octet-stream', filename='stock.xlsx')
+                return 'OK', [(b'body', msg.as_bytes())]
+            def logout(self): pass
+        mailbox = FakeMailbox()
+        options = {'stock_imap_host':'example.test', 'stock_imap_user':'user', 'stock_imap_password':'test',
+                   'stock_mail_sender':'sender@example.test', 'stock_mail_subject':'report'}
+        monitor.MAIL_SCAN.clear()
+        with patch.dict(monitor.OPTIONS, options, clear=True), \
+             patch.object(monitor.imaplib, 'IMAP4_SSL', return_value=mailbox), \
+             patch.object(monitor.imaplib, 'Internaldate2tuple', side_effect=lambda record: time.localtime(int(record.split()[0]))), \
+             patch.object(monitor.time, 'time', return_value=1000), \
+             patch.object(monitor, 'import_stock', return_value=1) as importer:
+            monitor.poll_stock_mail()
+            self.assertEqual(mailbox.headers, 200)
+            importer.assert_not_called()
+            monitor.poll_stock_mail()
+            self.assertEqual(mailbox.headers, 205)
+            self.assertEqual(importer.call_args.args[0], b'205')
+
     def test_mail_source_time_is_separate_from_import_time(self):
         rows = []
         for location in LOCATIONS:
@@ -1441,7 +1508,7 @@ class StockFoundationTests(unittest.TestCase):
             self.assertTrue(snapshot['location_expired'])
             self.assertTrue(all(place['stock'] is None for region in snapshot['products'][0]['regions'] for place in region['places']))
 
-    def test_goal_alert_requires_fresh_stock_and_full_norm(self):
+    def test_goal_alert_does_not_require_stock_or_full_norm(self):
         rows = []
         for name in LOCATIONS:
             rows.extend([{'A': name}, {'A': 'ABC123', 'D': 'Модель ABC123', 'R': '1'}])
@@ -1468,13 +1535,16 @@ class StockFoundationTests(unittest.TestCase):
                 inventory.unbind_article(db, 'ABC123')
             send.reset_mock()
             monitor.send_goal_alerts()
-            send.assert_not_called()
+            self.assertEqual(send.call_count, 1)
+            self.assertNotIn('Отклонение от нормы', send.call_args.args[2])
             with monitor.database() as db:
                 inventory.bind_article(db, 'ABC123', product_id)
                 db.execute("UPDATE state SET value=? WHERE key='stock_checked'", (int(time.time()) - 73 * 3600,))
+                db.execute('DELETE FROM stock_goal_alerts')
             send.reset_mock()
             monitor.send_goal_alerts()
-            send.assert_not_called()
+            self.assertEqual(send.call_count, 1)
+            self.assertNotIn('Отклонение от нормы', send.call_args.args[2])
 
     def test_goal_signals_describe_deficit_and_critical_stock(self):
         row = {'buy': 5000, 'target': 6000, 'target_type': 'buy', 'low_90': 5000,

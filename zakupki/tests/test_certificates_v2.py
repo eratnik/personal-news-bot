@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from contextlib import closing
 from unittest.mock import patch
@@ -60,6 +61,80 @@ class CertificatesV2Test(unittest.TestCase):
     def tearDown(self):
         monitor.DATA, monitor.OPTIONS = self.old_data, self.old_options
         self.tmp.cleanup()
+
+    def test_end_date_status_and_minsk_midnight(self):
+        header, doc = fixture()
+        stamp = '2027-01-03T18:00:00Z'
+        doc['status']['observed_at'] = stamp
+        doc['record']['detail_checked_at'] = stamp
+        doc['record']['listing_seen_at'] = stamp
+        doc['status']['end_date'] = dict(state='known', value='2027-01-03', source='detail',
+                                         observed_at=stamp, raw_value='2027-01-03', reasons=[])
+        rec = v2.project(doc)
+        before = datetime.fromisoformat('2027-01-03T23:59:59+03:00')
+        after = datetime.fromisoformat('2027-01-04T00:00:00+03:00')
+        self.assertEqual(v2.status_info(rec, now=before)[0], 'active')
+        self.assertEqual(v2.status_info(rec, now=after)[0], 'unknown')
+        del doc['status']['end_date']
+        self.assertEqual(v2.status_info(v2.project(doc), now=before)[0], 'unknown')
+        doc['status']['end_date'] = dict(state='known', value='2027-01-03', source='unknown',
+                                         observed_at=stamp, raw_value='2027-01-03', reasons=[])
+        self.assertEqual(v2.status_info(v2.project(doc), now=before)[0], 'unknown')
+        doc['status']['value'] = 'inactive'
+        self.assertEqual(v2.status_info(v2.project(doc), now=before)[0], 'inactive')
+
+    def test_new_end_date_validation_and_same_snapshot_preserves_links(self):
+        header, doc = fixture()
+        doc['status']['end_date'] = dict(state='known', value='2030-01-01', source='detail',
+                                         observed_at=header['generated_at'], raw_value='2030-01-01', reasons=[])
+        publish(self.root, header, [doc])
+        v2.import_snapshot(self.root/'prices.sqlite3', self.root)
+        with monitor.database() as db:
+            product = inventory.add_product(db, 'AB-1234', 'appliances')
+            db.execute('INSERT INTO inventory_certificates(product_id,url,number,confirmed,actor) VALUES(?,?,?,?,?)',
+                       (product, doc['url'], 'CERT-123', 123, 'User'))
+            db.execute("INSERT INTO watch_changes(item,changed,actor,field,old_value,new_value) VALUES(?,123,'User','Сертификат','','CERT-123')", ('inventory:'+str(product),))
+            before = tuple(db.execute('SELECT * FROM inventory_certificates').fetchone())
+            history = [tuple(row) for row in db.execute('SELECT * FROM watch_changes')]
+        v2.import_snapshot(self.root/'prices.sqlite3', self.root)
+        with monitor.database() as db:
+            self.assertEqual(tuple(db.execute('SELECT * FROM inventory_certificates').fetchone()), before)
+            self.assertEqual([tuple(row) for row in db.execute('SELECT * FROM watch_changes')], history)
+        for state, value in [('known', None), ('unknown', '2030-01-01'), ('new_state', 'bad-date')]:
+            new_header, new_doc = fixture()
+            new_doc['status']['end_date'] = dict(state=state, value=value, source='detail',
+                                                observed_at=header['generated_at'], raw_value=None, reasons=[])
+            publish(self.root, new_header, [new_doc])
+            with self.assertRaises(v2.ImportErrorV2):
+                v2.import_snapshot(self.root/'prices.sqlite3', self.root)
+            with monitor.database() as db:
+                self.assertEqual(tuple(db.execute('SELECT * FROM inventory_certificates').fetchone()), before)
+                self.assertEqual([tuple(row) for row in db.execute('SELECT * FROM watch_changes')], history)
+                self.assertEqual(json.loads(db.execute("SELECT value FROM cert_v2_meta WHERE key='header'").fetchone()[0])['snapshot_id'], header['snapshot_id'])
+
+    def test_old_index_requires_revalidation_and_missing_pair_preserves_confirmation(self):
+        header, doc = fixture()
+        publish(self.root, header, [doc])
+        v2.import_snapshot(self.root/'prices.sqlite3', self.root)
+        with monitor.database() as db:
+            product = inventory.add_product(db, 'AB-1234', 'appliances')
+            db.execute('INSERT INTO inventory_certificates(product_id,url,number,confirmed,actor,document_id,migration_state) VALUES(?,?,?,?,?,?,?)',
+                       (product, doc['url'], 'CERT-123', 123, 'User', doc['document_id'], 'linked'))
+            db.execute("DELETE FROM cert_v2_meta WHERE key='validation_version'")
+            before = tuple(db.execute('SELECT * FROM inventory_certificates').fetchone())
+            view, current = v2.load_view(db, self.root)
+            self.assertFalse(current)
+            self.assertFalse(view['integrity_ok'])
+        (self.root/'snapshot-v2.jsonl.gz').unlink()
+        with self.assertRaises(OSError):
+            v2.import_snapshot(self.root/'prices.sqlite3', self.root)
+        with monitor.database() as db:
+            self.assertEqual(tuple(db.execute('SELECT * FROM inventory_certificates').fetchone()), before)
+        publish(self.root, header, [doc])
+        v2.import_snapshot(self.root/'prices.sqlite3', self.root)
+        with monitor.database() as db:
+            self.assertEqual(tuple(db.execute('SELECT * FROM inventory_certificates').fetchone()), before)
+            self.assertEqual(json.loads(db.execute("SELECT value FROM cert_v2_meta WHERE key='validation_version'").fetchone()[0]), v2.INDEX_VALIDATION_VERSION)
 
     def test_import_migrates_exact_legacy_url_and_preserves_audit(self):
         old = 'https://example.test/old'

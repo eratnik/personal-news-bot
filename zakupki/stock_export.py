@@ -18,7 +18,8 @@ def orderable_workbook(snapshot):
     regions = snapshot['products'][0]['regions'] if snapshot['products'] else []
     locations = [(region['id'], place['id'], region['name'], place['name'])
                  for region in regions for place in region['places']]
-    ws.append(['Артикул 1С', 'Наименование товара'] + [f'{region} · {place}' for _, _, region, place in locations])
+    ws.append(['Артикул 1С', 'Наименование товара'] + [f'{region} · {place}' for _, _, region, place in locations]
+              + [f'{region["name"]} · не покрыто' for region in regions] + ['Всего не покрыто'])
     for cell in ws[1]:
         cell.font = Font(bold=True, color='FFFFFF')
         cell.fill = PatternFill('solid', fgColor='305F72')
@@ -26,21 +27,27 @@ def orderable_workbook(snapshot):
     ws.row_dimensions[1].height = 32
     ws.column_dimensions['A'].width = 22
     ws.column_dimensions['B'].width = 42
-    for i in range(3, len(locations) + 3):
+    for i in range(3, len(locations) + len(regions) + 4):
         ws.column_dimensions[get_column_letter(i)].width = 22
     for product in snapshot['products']:
         rec = product['recommendation']
         if rec['status'] in ('Нет актуальных остатков', 'Нет расчёта', 'Норматив не задан') or rec['uncovered'] <= 0:
             continue
         places = {(r['id'], p['id']): p for r in product['regions'] for p in r['places']}
-        values = [product['article'] or '', product['name']] + [places[(rid, lid)]['deviation'] for rid, lid, _, _ in locations]
+        product_regions = {r['id']: r for r in product['regions']}
+        deficits = rec.get('deficits', [])
+        values = ([product['article'] or '', product['name']]
+                  + [places[(rid, lid)]['deviation'] for rid, lid, _, _ in locations]
+                  + [sum(d['uncovered'] for d in deficits if d['region_id'] == region['id'])
+                     if product_regions[region['id']].get('norm') is not None else None for region in regions]
+                  + [rec['uncovered']])
         for i, value in enumerate(values, 1):
             if isinstance(value, str):
                 value = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', '', value)[:32767]
             cell = ws.cell(ws.max_row + 1 if i == 1 else ws.max_row, i, value)
             if isinstance(value, str):
                 cell.data_type = 's'
-    ws.auto_filter.ref = f'A1:{get_column_letter(len(locations) + 2)}{max(1, ws.max_row)}'
+    ws.auto_filter.ref = f'A1:{get_column_letter(len(locations) + len(regions) + 3)}{max(1, ws.max_row)}'
     out = BytesIO()
     wb.save(out)
     return out.getvalue()

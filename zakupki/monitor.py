@@ -19,7 +19,7 @@ import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-from contextlib import contextmanager
+from contextlib import contextmanager, closing
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from email.message import EmailMessage
@@ -64,6 +64,7 @@ TARGET_TYPES = {"buy": "Лимит закупки", "gap_amount": "Разниц�
                 "gap_percent": "Разница с конкурентом, %"}
 LAST_ERROR = ""
 MAIL_CHECK = {"checked": 0, "status": "Проверка ещё не проводилась.", "messages": []}
+MAIL_SCAN = {}  # In-memory cursor; an interrupted scan restarts safely after a process restart.
 CERT_IMPORT = {'message': 'Проверка выгрузки ещё не проводилась.', 'last_checked': 0}
 PRICE_MAIL_CHECK = {"checked": 0, "status": "Проверка ещё не проводилась."}
 URL_KEYS = ("competitor_url", "catalog_url")
@@ -1436,21 +1437,17 @@ def send_goal_alerts():
     for row in rows:
         item = row["item"]
         target_type, target = row["target_type"], row["target"]
-        if not row['stock_article']:
-            continue
         if target is not None and (row["buy"] is None or (target_type != "buy" and row["market"] is None)
-                                   or row["stock_deviation"] is None):
+                                   or not row.get('price_fresh', True)):
             continue
         reason, priority = decision(row)
-        if priority == 1 and (row["stock_deviation"] is None or row["stock_deviation"] >= 0):
-            priority = 0
         link = urllib.parse.urlunsplit(app._replace(query=urllib.parse.urlencode({"item": item})))
         currency = OPTIONS.get("currency", "BYN")
         lines = [reason, f'{row["name"]} · ID {item}', f'Цель · {target_label(row)}',
                  f'Закупка {amount(row["buy"])} {currency} · {row["buy_supplier"]}']
         if row["note"]:
             lines.append(f'Комментарий · {row["note"]}')
-        if row["stock_deviation"] is not None:
+        if not row.get('stock_stale') and row["stock_deviation"] is not None:
             lines.append(f'Отклонение от нормы: {row["stock_deviation"]:+d} шт.')
         lines.append(link)
         for chat, topic in destinations:
@@ -1708,18 +1705,40 @@ def maintain_database(now=None):
 
 def certificate_import_worker():
     last_signature = None
+    last_integrity_check = 0
+    next_attempt = 0
+    retry_delay = 60
     while True:
         try:
             root = certificates_v2.ROOT
             s = (root / 'snapshot-v2.jsonl.gz').stat()
             signature = (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns)
-            if signature != last_signature:
+            needs_import = signature != last_signature
+            with database() as db:
+                version = db.execute("SELECT value FROM cert_v2_meta WHERE key='validation_version'").fetchone()
+                needs_import |= not version or json.loads(version[0]) != certificates_v2.INDEX_VALIDATION_VERSION
+                if not needs_import:
+                    try:
+                        with closing(certificates_v2._open_index(db)) as index:
+                            index.execute('SELECT id FROM documents LIMIT 1').fetchone()
+                            if time.monotonic() - last_integrity_check >= 900:
+                                if index.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
+                                    raise sqlite3.DatabaseError('Повреждён индекс реестра')
+                                last_integrity_check = time.monotonic()
+                    except (OSError, sqlite3.Error, certificates_v2.ImportErrorV2, ValueError):
+                        needs_import = True
+            if needs_import and time.monotonic() >= next_attempt:
                 certificates_v2.import_snapshot(DATA / 'prices.sqlite3', root)
                 last_signature = signature
-            CERT_IMPORT.update(message='', last_checked=time.time())
+                retry_delay = 60
+                next_attempt = 0
+            if not needs_import or (next_attempt == 0 and last_signature == signature):
+                CERT_IMPORT.update(message='', last_checked=time.time())
         except (OSError, sqlite3.Error, certificates_v2.ImportErrorV2, ValueError) as exc:
             CERT_IMPORT.update(message='Импорт реестра: ' + (str(exc) if isinstance(exc, certificates_v2.ImportErrorV2) else type(exc).__name__),
                                last_checked=time.time())
+            next_attempt = time.monotonic() + retry_delay
+            retry_delay = min(retry_delay * 2, 900)
         time.sleep(60)
 
 
@@ -1744,7 +1763,7 @@ def worker():
                     try:
                         maintain_database(now)
                     except (sqlite3.Error, OSError) as exc:
-                        print(f"Обслуживание базы: {type(exc).__name__}", flush=True)
+                        print(f"{datetime.now(stock_delivery.MINSK):%d.%m.%Y %H:%M:%S} · Обслуживание базы: {type(exc).__name__}", flush=True)
                         try:
                             with database() as db:
                                 db.execute("REPLACE INTO state VALUES('maintenance_error',1)")
@@ -1759,25 +1778,24 @@ def worker():
                     try:
                         poll_stock_mail()
                     except Exception as exc:
-                        detail = str(exc) if isinstance(exc, FormError) else type(exc).__name__
-                        print(f"Остатки 1С · ошибка почты: {detail}", flush=True)
+                        print(f"{datetime.now(stock_delivery.MINSK):%d.%m.%Y %H:%M:%S} · Остатки 1С · ошибка почты: {MAIL_CHECK['status']}", flush=True)
                     try:
                         poll_price_mail()
                     except Exception as exc:
-                        print(f"Установленные цены · ошибка почты: {type(exc).__name__}", flush=True)
+                        print(f"{datetime.now(stock_delivery.MINSK):%d.%m.%Y %H:%M:%S} · Установленные цены · ошибка почты: {PRICE_MAIL_CHECK['status']}", flush=True)
                 if elapsed_or_clock_reset(time.time(), last_alert_failure, 300):
                     try:
                         send_goal_alerts()
                     except Exception as exc:
                         detail = str(exc) if isinstance(exc, TelegramDeliveryError) else type(exc).__name__
-                        print(f"Telegram alerts: {detail}", flush=True)
+                        print(f"{datetime.now(stock_delivery.MINSK):%d.%m.%Y %H:%M:%S} · Telegram alerts: {detail}", flush=True)
                         last_alert_failure = time.time()
                 if elapsed_or_clock_reset(time.time(), last_stock_alert_failure, 300):
                     try:
                         send_stock_alerts()
                     except Exception as exc:
                         detail = str(exc) if isinstance(exc, TelegramDeliveryError) else type(exc).__name__
-                        print(f"Stock alerts: {detail}", flush=True)
+                        print(f"{datetime.now(stock_delivery.MINSK):%d.%m.%Y %H:%M:%S} · Stock alerts: {detail}", flush=True)
                         last_stock_alert_failure = time.time()
                 process_stock_reports()
                 send_due()
@@ -2447,10 +2465,13 @@ def poll_stock_mail():
     messages = []
     observed = []
     candidates = []
+    mail_phase = 'подключение'
     try:
         client = imaplib.IMAP4_SSL(host, int(OPTIONS.get("stock_imap_port") or 993),
                                    ssl_context=ssl.create_default_context(), timeout=20)
+        mail_phase = 'авторизация'
         client.login(username, password)
+        mail_phase = 'открытие папки'
         status, _ = client.select("INBOX", readonly=True)
         if status != "OK":
             raise ValueError("Не удалось открыть входящие письма")
@@ -2461,13 +2482,36 @@ def poll_stock_mail():
                 validity = ''
         except (AttributeError, TypeError, UnicodeError, IndexError):
             validity = ''
-        with database() as db:
-            known = {(r['validity'], r['uid']): dict(r) for r in db.execute(
-                'SELECT * FROM stock_mail_events WHERE scope=?', (scope,))}
-        status, data = client.uid("search", None, "ALL")
+        if not re.fullmatch(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+", sender):
+            raise ValueError('Некорректный адрес отправителя')
+        search_terms = ['FROM', '"' + sender + '"']
+        if latest:
+            since = datetime.fromtimestamp(max(0, latest - 86400), timezone.utc)
+            months = ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec')
+            search_terms += ['SINCE', f'{since.day:02d}-{months[since.month - 1]}-{since.year}']
+        mail_phase = 'поиск писем'
+        status, data = client.uid("search", None, ' '.join(search_terms))
         if status != "OK":
             raise ValueError("Не удалось получить список писем")
-        for uid in reversed(data[0].split()[-100:]):
+        uid_list = data[0].split()
+        if any(not uid.isdigit() for uid in uid_list):
+            raise ValueError('Некорректный UID письма')
+        uid_list.sort(key=int)
+        scan_key = (scope, validity, latest, sender, int(OPTIONS.get("stock_imap_port") or 993), tuple(subjects), review_only)
+        if MAIL_SCAN.get('key') != scan_key:
+            MAIL_SCAN.clear()
+        cursor = MAIL_SCAN.get('cursor', 0)
+        remaining = [uid for uid in uid_list if int(uid) > cursor]
+        paged = bool(MAIL_SCAN) or len(remaining) > 200
+        if paged and not validity:
+            raise FormError('Сервер не сообщил UIDVALIDITY для безопасного просмотра большого ящика')
+        batch = remaining[:200] if paged else remaining
+        more = paged and len(remaining) > len(batch)
+        with database() as db:
+            known = ({(r['validity'], r['uid']): dict(r) for r in db.execute(
+                'SELECT * FROM stock_mail_events WHERE scope=? AND uid IN (' + ','.join('?' for _ in batch) + ')',
+                (scope, *(uid.decode('ascii') for uid in batch)))} if batch else {})
+        for uid in reversed(batch):
             status, details = client.uid("fetch", uid, "(INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)])")
             if status != "OK":
                 raise ValueError("Не удалось получить заголовок письма")
@@ -2504,13 +2548,44 @@ def poll_stock_mail():
             if not matched or (prior and prior['imported']) or received <= latest or received > int(time.time()) or review_only:
                 continue
             candidates.append((uid, record, received, entry))
+        if paged:
+            previous_candidate = MAIL_SCAN.get('candidate')
+            if previous_candidate:
+                candidates.append(previous_candidate)
+            winner = max(candidates, key=lambda item: (item[2], int(item[0]))) if candidates else None
+            if more:
+                for entry in observed:
+                    if entry['status'] == 'Подходит по правилам':
+                        entry['status'] = 'Ожидает завершения поиска писем'
+                with database() as db:
+                    for entry in observed:
+                        record_mail_event(db, entry)
+                MAIL_SCAN.update(key=scan_key, cursor=int(batch[-1]), candidate=winner)
+                MAIL_CHECK.update(checked=int(time.time()), status='Поиск писем продолжается; остатки пока не изменены.', messages=messages)
+                return
+            for candidate in candidates:
+                if candidate is not winner:
+                    candidate[3]['status'] = 'Пропущено: найден более новый отчёт'
+            with database() as db:
+                db.execute("""UPDATE stock_mail_events SET status='Пропущено: найден более новый отчёт',
+                    last_status='Пропущено: найден более новый отчёт' WHERE scope=? AND validity=? AND imported=0
+                    AND last_status='Ожидает завершения поиска писем'""", (scope, validity))
+            candidates = [winner] if winner else []
+            if winner and all(entry is not winner[3] for entry in observed):
+                observed.append(winner[3])
+            MAIL_SCAN.clear()
         imported = None
         # UID order reflects insertion into the mailbox, not necessarily receipt time.
-        for uid, record, received, entry in sorted(candidates, key=lambda item: item[2], reverse=True):
+        blocked_newer = False
+        for uid, record, received, entry in sorted(candidates, key=lambda item: (item[2], int(item[0])), reverse=True):
             if imported is not None:
                 entry["status"] = "Пропущено: есть более новый отчёт"
                 continue
+            if blocked_newer:
+                entry["status"] = "Пропущено: более новый отчёт требует проверки"
+                continue
             try:
+                mail_phase = 'обработка вложения'
                 size_match = re.search(rb"RFC822\.SIZE\s+(\d+)", record[0])
                 if not size_match or int(size_match.group(1)) > 12 * 1024 * 1024:
                     raise FormError("Письмо слишком большое")
@@ -2535,6 +2610,7 @@ def poll_stock_mail():
                     imported = entry
             except FormError as exc:
                 entry["status"] = f"Не распознано: {exc}"
+                blocked_newer = True
             except Exception:
                 entry["status"] = "Ошибка получения или обработки письма"
                 raise
@@ -2542,7 +2618,9 @@ def poll_stock_mail():
             for entry in observed:
                 record_mail_event(db, entry)
             db.execute('DELETE FROM stock_mail_events WHERE updated<?', (int(time.time()) - 90 * 86400,))
-        summary = "Подключение успешно. Проверены последние 100 писем."
+        summary = "Подключение успешно. Проверены письма отправителя за доступный период."
+        if blocked_newer:
+            summary += " Последний подходящий отчёт не обработан; прежние остатки сохранены."
         if review_only:
             summary += ' Включена ручная проверка: остатки из писем не загружаются автоматически.'
         if imported:
@@ -2562,11 +2640,13 @@ def poll_stock_mail():
         if isinstance(exc, FormError):
             detail = str(exc)
         elif isinstance(exc, imaplib.IMAP4.error):
-            detail = "Ошибка IMAP: проверьте логин, пароль и доступ к ящику."
+            detail = f"Ошибка IMAP ({mail_phase}): проверьте доступ к ящику."
+        elif isinstance(exc, TimeoutError):
+            detail = f"Превышено время ожидания почтового сервера ({mail_phase})."
         elif isinstance(exc, (OSError, ssl.SSLError)):
-            detail = "Не удалось подключиться к почтовому серверу. Проверьте адрес, порт и SSL/TLS."
+            detail = f"Ошибка соединения с почтовым сервером ({mail_phase}). Проверьте адрес, порт и SSL/TLS."
         else:
-            detail = f"Не удалось проверить почту ({type(exc).__name__})."
+            detail = f"Не удалось проверить почту ({mail_phase}, {type(exc).__name__})."
         MAIL_CHECK.update(checked=int(time.time()), status=detail, messages=messages)
         raise
     finally:
@@ -2950,7 +3030,7 @@ def certificate_view(db, product_id, name, article, snapshot, current, render_fo
             state, detail_warning, list_warning, observed_warning = certificates_v2.status_info(doc, OPTIONS)
             def stamp(value):
                 try:
-                    return datetime.fromisoformat(value.replace('Z','+00:00')).astimezone(stock_delivery.MINSK).strftime('%d.%m.%Y %H:%M') if value else 'неизвестна'
+                    return datetime.fromisoformat(value.replace('Z','+00:00')).astimezone(stock_delivery.MINSK).strftime('%d.%m.%Y %H:%M') if isinstance(value, str) and value else 'неизвестна'
                 except (ValueError, TypeError):
                     return 'неизвестна'
             source_label = {'active':'Действует', 'inactive':'Не действует', 'unknown':'Неизвестен'}.get(doc.get('status'), 'Неизвестен (' + str(doc.get('status')) + ')')
@@ -2959,7 +3039,16 @@ def certificate_view(db, product_id, name, article, snapshot, current, render_fo
                       f'{" · " + esc(detail_warning) if detail_warning else ""} · '
                       f'список: {esc(stamp(doc.get("listing_seen_at")))}'
                       f'{" · " + esc(list_warning) if list_warning else ""} · '
-                      f'действует до: {esc(doc.get("valid_to") or "не указано")}</span>')
+                      f'общая дата окончания: {esc(doc.get("valid_to") or "неизвестна")}</span>')
+            end_date = doc.get('raw', {}).get('status', {}).get('end_date')
+            end_label = (end_date.get('value') if isinstance(end_date, dict) and end_date.get('state') == 'known' else None)
+            end_observed = end_date.get('observed_at') if isinstance(end_date, dict) else None
+            end_source = end_date.get('source') if isinstance(end_date, dict) else None
+            end_reasons = end_date.get('reasons', []) if isinstance(end_date, dict) else []
+            end_reasons = [str(reason) for reason in end_reasons] if isinstance(end_reasons, list) else []
+            checks += (f'<span class="sub">Окончание статуса: {esc(end_label or "неизвестно")}'
+                       f' · источник: {esc(end_source or "неизвестен")} · проверено: {esc(stamp(end_observed))}'
+                       f'{" · " + esc(", ".join(end_reasons)) if end_reasons else ""}</span>')
             reasons = list(dict.fromkeys(doc['raw']['status']['reasons'] + doc['raw']['record']['reasons'] + doc['raw']['model_recognition']['reasons']))
             if reasons:
                 checks += f'<span class="sub">Причины ограничений: {esc(", ".join(reasons))}</span>'

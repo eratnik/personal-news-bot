@@ -1,5 +1,5 @@
 name: Монитор закупок
-version: "0.1.109"
+version: "0.1.110"
 slug: zakupki
 description: История цен и сводки по закупкам
 arch:

@@ -1,6 +1,7 @@
 """Compact, transactional search projection for complete certificates."""
 import json
 import re
+import unicodedata
 from registry_sync import valid_date
 
 SIZE = 20
@@ -22,13 +23,18 @@ def norm(s):
     return re.sub(r'[^\w]+', '', s.casefold())
 
 
+def model_norm(s):
+    value = unicodedata.normalize('NFKC', s).casefold()
+    return ''.join(ch for ch in value if not ch.isspace() and ch not in '-‐‑‒–—−./_')
+
+
 def fold(s):
     return ' '.join(s.casefold().split()).replace('ё','е')
 
 
 def model_in_names(names):
     # Keep separate product names apart even when punctuation is ignored.
-    return '\n'.join(norm(part) for part in re.split(r'[\n,;]+', names or ''))
+    return '\n'.join(model_norm(part) for part in re.split(r'[\n,;]+', names or ''))
 
 
 def project(data):
@@ -38,14 +44,14 @@ def project(data):
            + values(data,'Иные сведения о единице объекта оценки соответствия, обеспечивающие ее идентификацию'))
     makers = values(data,'Наименование хозяйствующего субъекта','Изготовитель')
     products = values(data,NAME) + values(data,'Наименование единицы объекта оценки соответствия') + values(data,EXTRA)
-    return dict(model='\n'.join(map(norm,ids)), manufacturer='\n'.join(map(norm,makers)),
+    return dict(model='\n'.join(map(model_norm,ids)), manufacturer='\n'.join(map(norm,makers)),
                 category=' '.join(k for k,v in STEMS.items() if any(v in fold(p) for p in products)),
                 kind=fold(' '.join(values(data,KIND))), name='\n'.join(map(fold,values(data,NAME))))
 
 
 def matches(data, model='', category='', manufacturer=''):
     p = project(data)
-    needle = norm(model)
+    needle = model_norm(model)
     return ((not model or (bool(needle) and (needle in p['model'] or needle in model_in_names(p['name']))))
             and norm(manufacturer) in p['manufacturer']
             and (not category or category in p['category'].split()))
@@ -123,7 +129,7 @@ def query(c, filters, page, today):
     for key in ('model','manufacturer','kind','name','category','number'):
         value = filters.get(key,'')
         if value:
-            args[key] = norm(value) if key in ('model','manufacturer','number') else fold(value)
+            args[key] = model_norm(value) if key=='model' else norm(value) if key in ('manufacturer','number') else fold(value)
             if not args[key] or (key=='category' and value not in STEMS):
                 clauses.append('0')
             elif key=='model':

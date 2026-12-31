@@ -2,11 +2,12 @@
 import html
 import json
 import re
+from bisect import bisect_left
 from urllib.parse import urlencode
 from xml.etree import ElementTree as ET
 
 from collector import text
-from search import KIND, NAME, STATE, values, norm, fold
+from search import KIND, NAME, STATE, values, norm, model_norm, fold
 from registry_sync import stamp_iso, stamp
 
 TYPES = {'series':'Серийное производство','batch':'Партия продукции',
@@ -18,6 +19,8 @@ IDENTIFIER = 'Идентификатор объекта оценки соотв�
 SERIAL = re.compile(r'(?:серийн\w*|заводск\w*)\s*(?:номер\w*|№|N)|\bS/N\b',re.I)
 TOKEN = re.compile(r'(?<![\w/-])[\w]+(?:[./‐‑–-][\w]+)*(?![\w/-])')
 MARKER = re.compile(r'\b(?:модел\w*|model|тип)\s*[:№]?\s*$',re.I)
+MODEL_MARKER = re.compile(r'(?i)\b(?:модел(?:ь|и|ей|ях|я|ям|ями)?|models?)\s*[:№]?\s*')
+MODEL_WORDS = re.compile(r'^[\w*?\[\]{}./_+‐‑‒–—−-]+(?:\s+[\w*?\[\]{}./_+‐‑‒–—−-]+){0,3}$', re.UNICODE)
 
 
 def scope(data):
@@ -92,8 +95,42 @@ def serials(line):
     return found
 
 
+def explicit_mentions(line):
+    found = []
+    for marker in MODEL_MARKER.finditer(line):
+        tail = re.split(r'(?i)\s+(?:где|класс|серийн\w*|артикул\w*|тип|вместо)\b|[;\n]', line[marker.end():], maxsplit=1)[0]
+        parts = []
+        begin = 0
+        for separator in re.finditer(r',|\s+и\s+', tail, re.I):
+            parts.append((begin, tail[begin:separator.start()]))
+            begin = separator.end()
+        parts.append((begin, tail[begin:]))
+        for start, part in parts:
+            raw = part.strip(' \t:«»"\'')
+            if (len(raw) <= 70 and MODEL_WORDS.fullmatch(raw) and any(ch.isdigit() for ch in raw)
+                    and any(ch.isalpha() for ch in raw)):
+                offset = marker.end() + start + len(part) - len(part.lstrip(' \t:«»"\''))
+                found.append((offset, raw))
+    return found
+
+
+def overlap_test(spans):
+    ordered = sorted((start,end) for start,end,*_ in spans)
+    starts = [start for start,_ in ordered]
+    maximums = []
+    current = -1
+    for _,end in ordered:
+        current = max(current,end)
+        maximums.append(current)
+    def overlaps(start,end):
+        index = bisect_left(starts,end)-1
+        return index >= 0 and maximums[index] > start
+    return overlaps
+
+
 def mentions(line):
-    found=[]
+    found=explicit_mentions(line)
+    overlaps_explicit=overlap_test((pos,pos+len(value)) for pos,value in found)
     for match in TOKEN.finditer(line):
         code=match[0]
         if not (3<=len(code)<=70 and any(ch.isdigit() for ch in code)):
@@ -109,7 +146,8 @@ def mentions(line):
             continue
         if re.search(r'(?:XXX|ХХХ)',code,re.I) or re.match(r'\d{1,2}\.\d{1,2}\.\d{4}$',code):
             continue
-        found.append((match.start(),code))
+        if not overlaps_explicit(match.start(),match.end()):
+            found.append((match.start(),code))
     return found
 
 
@@ -170,7 +208,7 @@ def index_document(c,url,data,raw=None):
               (url,kind,reason,'\n'.join(tests),only(set(values(data,'Регистрационный номер')))))
     c.execute('DELETE FROM model_links WHERE url=?',(url,))
     c.executemany('INSERT OR IGNORE INTO model_links VALUES(?,?,?,?,?,?,?)',
-                  ((url,norm(code),code,brand,maker,serial,evidence)
+                  ((url,model_norm(code),code,brand,maker,serial,evidence)
                    for code,brand,maker,serial,evidence in extract(data,raw)))
 
 
@@ -204,7 +242,7 @@ def prepare(c):
 def directory(c,params,now):
     f={k:params.get(k,[''])[0].strip() for k in ('model','brand','manufacturer','serial','subject','type','exact')}
     c.connection.create_function('fold',1,fold)
-    args=dict(today=stamp_iso(now),model=norm(f['model']),brand=fold(f['brand']),kind=f['type'])
+    args=dict(today=stamp_iso(now),model=model_norm(f['model']),brand=fold(f['brand']),kind=f['type'])
     conditions=[]
     if f['model']:
         conditions.append(('m.token=:model' if f['exact']=='1' else 'instr(m.token,:model)>0') if args['model'] else '0')
@@ -241,7 +279,7 @@ def directory(c,params,now):
             elif k=='serial':
                 checks[k]='match' if actual.casefold()==f[k].casefold() else 'different'
             elif k=='model':
-                checks[k]='match' if norm(actual)==args['model'] else 'partial'
+                checks[k]='match' if model_norm(actual)==args['model'] else 'partial'
             else:
                 checks[k]='found' if fold(f[k]) in fold(actual) else 'not_found'
         rec['checks']=checks

@@ -2,8 +2,10 @@
 import json
 import quality
 import time
+import uuid
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from urllib.parse import urlencode
 
 from collector import API, BASE, TERMS, text, parse_detail, RateLimited
@@ -12,7 +14,7 @@ from preview import migrate, index_preview
 from throttle import record, counters, estimate, maintenance
 
 DAY = 86400
-MINSK = timezone(timedelta(hours=3))
+MINSK = ZoneInfo('Europe/Minsk')
 
 
 def stamp(ts):
@@ -118,6 +120,7 @@ def scan(c, s, root, now, limit, hours, quick=False):
         raise ValueError('Некорректная страница списка')
     if not quick and s['term'] == 0 and s['page'] == 1:
         s.update(skipped=0,suspect=False,force_all=s.pop('force_next',False) or now-s.get('last_complete',0)>=30*DAY)
+        s.update(scan_in_progress=True,scan_result='partial',scan_terms=list(TERMS),scan_revision=1)
         s['warning'] = ''
         s['scan_start'] = now
         s['scan_errors'] = 0
@@ -192,6 +195,7 @@ def scan(c, s, root, now, limit, hours, quick=False):
     s.update(page=1, term=s['term']+1, count=0)
     if s['term'] == len(TERMS):
         s.update(term=0, scan_due=now+hours*3600, last_scan=now, quick_due=now+6*3600,quick=None)
+        s['scan_in_progress'] = False
         if s['scan_errors']:
             s['warning'] += f" Пропущено строк без корректного идентификатора НСПС: {s['scan_errors']}."
         if s.get('suspect'):
@@ -199,6 +203,9 @@ def scan(c, s, root, now, limit, hours, quick=False):
             s['force_next']=True
         if not s['warning'] and not s.get('skipped'):
             s['last_complete'] = now
+            s.update(scan_result='complete',last_complete_id=str(uuid.uuid4()),
+                     last_complete_scope=list(TERMS),last_complete_revision=1,
+                     last_complete_start=s['scan_start'])
             # A missing row is not proof of revocation. Verify it directly.
             c.execute("""UPDATE registry_queue SET pending=1 WHERE (seen IS NULL OR seen<?)
                          AND checked<?""", (s['scan_start'], now-7*DAY))
@@ -365,8 +372,10 @@ def tick(db, save, fetch, hours, limit, manual=False, clock=time.time):
             s['message'] = f'Ошибка {type(exc).__name__}: {str(exc)[:180]}'
             quality.event(c,clock(),(url or op)+' · '+s['message'])
             if url:
+                is_missing = 'HTTP Error 404' in str(exc)
+                delay = 7*DAY if is_missing else 3600
                 c.execute('UPDATE registry_queue SET retry=?+min(82800,3600*failures*failures),failures=failures+1,error=? WHERE url=?',
-                          (clock()+3600, s['message'],url))
+                          (clock()+delay, ('Источник вернул HTTP 404. Документ недоступен; отмена не установлена.' if is_missing else s['message']),url))
             else:
                 errors = min(5,s.get('list_errors',0)+1)
                 s.update(list_errors=errors,list_retry=clock()+min(3600,300*2**(errors-1)),

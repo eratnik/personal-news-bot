@@ -58,6 +58,9 @@ def counters(c,now):
 def estimate(c,now,due,missing,s,stamp):
     if s['warning']:
         return 'неполный список'
+    errors = c.execute("SELECT count(*) FROM registry_queue WHERE pending=1 AND error<>''").fetchone()[0]
+    if errors:
+        return f'есть {errors} недоступных или ошибочных карточек; срок завершения неизвестен'
     if not s['last_scan']:
         return 'идёт сбор списка'
     if not missing:

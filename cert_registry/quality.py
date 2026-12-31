@@ -3,6 +3,7 @@ import hashlib
 import html
 import json
 from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 from xml.etree import ElementTree as ET
 
 DAY = 86400
@@ -32,7 +33,7 @@ def fields(data):
     out = {}
     for item in data.get('fields',[]):
         out.setdefault(item['label'],set()).add(item['value'])
-    for k,v in zip(('Дата регистрации','Срок действия'),data.get('headings',[])):
+    for k,v in zip(('Начало действия','Срок действия'),data.get('headings',[])):
         if v:
             out[k]={v}
     return out
@@ -114,7 +115,7 @@ def validate_list(c,s,now,root,entries,term,page):
 def page_due(info,now):
     if not info:
         return now
-    today=datetime.fromtimestamp(now,timezone(timedelta(hours=3))).date()
+    today=datetime.fromtimestamp(now,ZoneInfo('Europe/Minsk')).date()
     cutoff=(today-timedelta(days=365)).isoformat()
     recent=False
     for code,start,end in info:
@@ -151,6 +152,8 @@ def metrics(c,s,now,stamp):
     current=size(c)
     first=c.execute('SELECT day,size FROM registry_sizes ORDER BY day LIMIT 1').fetchone()
     out=[('Размер SQLite без WAL',f'{current/1048576:.2f} МБ'),
+         ('История · сохранено изменений',c.execute('SELECT count(*) FROM registry_history').fetchone()[0]),
+         ('Ошибки перестроения поиска',c.execute('SELECT count(*) FROM registry_model_reindex_errors').fetchone()[0]),
          ('Пропущено архивных страниц в проходе',s.get('skipped',0))]
     if first:
         out.append(('Рост за '+str(int(now//DAY)-first[0])+' дн.',f'{(current-first[1])/1048576:+.2f} МБ'))

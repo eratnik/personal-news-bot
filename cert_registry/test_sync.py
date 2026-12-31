@@ -49,6 +49,64 @@ class QueueTest(unittest.TestCase):
         with app.db() as c:
             return dict(sync.stats(c,self.now-1)[0])
 
+    def test_completed_scan_gets_scope_bound_id(self):
+        for _ in range(3):
+            self.step()
+        with app.db() as c:
+            state = sync.load(c)
+            self.assertEqual(state['scan_result'],'complete')
+            self.assertTrue(state['last_complete_id'])
+            self.assertEqual(state['last_complete_scope'],list(sync.TERMS))
+            self.assertFalse(state['scan_in_progress'])
+
+    def test_404_is_not_revocation_and_can_recover(self):
+        for _ in range(5):
+            self.step()
+        url=sync.BASE+'2/view'
+        with app.db() as c:
+            before=c.execute('SELECT data FROM cert_registry_documents WHERE url=?',(url,)).fetchone()[0]
+            c.execute('UPDATE registry_queue SET pending=1,retry=0 WHERE url=?',(url,))
+            state=sync.load(c)
+            state.update(scan_due=self.now+sync.DAY,quick_due=self.now+sync.DAY,next_request=0)
+            sync.store(c,state)
+        start=self.now
+        def not_found(_):
+            raise OSError('HTTPError HTTP Error 404: Not Found')
+        self.step(not_found)
+        with app.db() as c:
+            retry,error=c.execute('SELECT retry,error FROM registry_queue WHERE url=?',(url,)).fetchone()
+            self.assertGreaterEqual(retry,start+7*sync.DAY)
+            self.assertIn('404',error)
+            self.assertEqual(c.execute('SELECT data FROM cert_registry_documents WHERE url=?',(url,)).fetchone()[0],before)
+            self.assertIn('срок завершения неизвестен',dict(sync.stats(c,start)[0])['Прогноз первичной загрузки'])
+        self.now=retry+1
+        with app.db() as c:
+            state=sync.load(c)
+            state.update(scan_due=self.now+sync.DAY,quick_due=self.now+sync.DAY,next_request=0)
+            sync.store(c,state)
+        self.step()
+        with app.db() as c:
+            self.assertEqual(c.execute('SELECT error FROM registry_queue WHERE url=?',(url,)).fetchone()[0],'')
+
+    def test_404_keeps_preliminary_record_and_retries(self):
+        for _ in range(3):
+            self.step()
+        with app.db() as c:
+            state=sync.load(c)
+            state.update(scan_due=self.now+sync.DAY,quick_due=self.now+sync.DAY,next_request=0)
+            sync.store(c,state)
+        start=self.now
+        def not_found(_):
+            raise OSError('HTTPError HTTP Error 404: Not Found')
+        self.step(not_found)
+        url=sync.BASE+'2/view'
+        with app.db() as c:
+            retry,checked,error=c.execute('SELECT retry,checked,error FROM registry_queue WHERE url=?',(url,)).fetchone()
+            self.assertGreaterEqual(retry,start+7*sync.DAY)
+            self.assertEqual(checked,0)
+            self.assertIn('404',error)
+            self.assertIsNotNone(c.execute('SELECT preview FROM registry_catalog WHERE url=?',(url,)).fetchone()[0])
+
     def test_priority_dedup_incremental_change_and_background(self):
         for _ in range(3):
             self.step()

@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse, urlencode
 from throttle import bounded_fetch as get_xml
 from preview import promote
-from search import prepare, index_card, matches, values, query, KIND
+from search import prepare, index_card, matches, values, query, KIND, project, model_in_names
 from registry_sync import stamp_iso
 from api_bridge import blocked_until, registry_tls_context
 from registry_sync import initialize, stats, tick, stamp
@@ -25,6 +25,7 @@ DB = os.environ.get('CERT_REGISTRY_DB', '/data/certificates.sqlite3')
 lock = threading.Lock()
 schedule_changed = threading.Event()
 state = {'running': False, 'message': 'Обновление ещё не запускалось'}
+v1_export = {'last_attempt': 0, 'last_success': 0, 'error': ''}
 
 
 def options():
@@ -45,10 +46,41 @@ def db():
             cur = conn.cursor()
             prepare(cur)
             models.prepare(cur)
+            migrate_model_search(cur)
             conn.commit()
             yield cur
     finally:
         conn.close()
+
+
+def migrate_model_search(c):
+    c.execute('CREATE TABLE IF NOT EXISTS registry_migrations(name TEXT PRIMARY KEY)')
+    c.execute('CREATE TABLE IF NOT EXISTS registry_model_reindex_errors(url TEXT PRIMARY KEY, error TEXT NOT NULL)')
+    if c.execute("SELECT 1 FROM registry_migrations WHERE name='model_norm_v1'").fetchone():
+        return
+    if not c.connection.in_transaction:
+        c.execute('BEGIN IMMEDIATE')
+    if c.execute("SELECT 1 FROM registry_migrations WHERE name='model_norm_v1'").fetchone():
+        return
+    rows = c.connection.execute('''SELECT s.url,coalesce(s.preview,d.data),x.raw_xml FROM registry_catalog s
+                                   LEFT JOIN cert_registry_documents d USING(url)
+                                   LEFT JOIN cert_registry_raw_xml x USING(url)''')
+    for url, raw, raw_xml in rows:
+        c.execute('SAVEPOINT model_migration_item')
+        try:
+            data = json.loads(raw)
+            projected = project(data)
+            c.execute('UPDATE registry_catalog SET model=?,name_model=? WHERE url=?',
+                      (projected['model'],model_in_names(projected['name']),url))
+            models.index_document(c,url,data,raw_xml)
+            c.execute('DELETE FROM registry_model_reindex_errors WHERE url=?',(url,))
+            c.execute('RELEASE model_migration_item')
+        except (ValueError,TypeError,KeyError,AttributeError) as exc:
+            c.execute('ROLLBACK TO model_migration_item')
+            c.execute('RELEASE model_migration_item')
+            c.execute('INSERT OR REPLACE INTO registry_model_reindex_errors VALUES(?,?)',(url,type(exc).__name__))
+            print('Не удалось обновить индекс модели:',type(exc).__name__,flush=True)
+    c.execute("INSERT INTO registry_migrations VALUES('model_norm_v1')")
 
 
 def persist(c, url, data, now):
@@ -58,6 +90,7 @@ def persist(c, url, data, now):
               (url, datetime.fromtimestamp(now, timezone.utc).isoformat(), json.dumps(compact, ensure_ascii=False)))
     index_card(c, url, datetime.fromtimestamp(now, timezone.utc).isoformat(), compact)
     models.index_document(c,url,compact,raw_xml)
+    c.execute('DELETE FROM registry_model_reindex_errors WHERE url=?',(url,))
     if raw_xml is not None:
         c.execute('INSERT INTO cert_registry_raw_xml (url, raw_xml) VALUES (?, ?) ON CONFLICT(url) DO UPDATE SET raw_xml=excluded.raw_xml', (url, raw_xml))
 
@@ -84,11 +117,15 @@ def run_collection(manual=False):
             limit, hours = 10000, 24
         due, message = tick(db, persist, get_xml, hours, limit, manual)
         state.update(due=due, message=message)
-        try:
-            with db() as c:
-                procurement_export.publish(c, time.time())
-        except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
-            print('Обмен с закупками:', type(exc).__name__, flush=True)
+        if time.monotonic() - v1_export['last_attempt'] >= (300 if v1_export['error'] else 6*3600) or not v1_export['last_attempt']:
+            v1_export['last_attempt'] = time.monotonic()
+            try:
+                with db() as c:
+                    procurement_export.publish(c, time.time())
+                v1_export.update(last_success=time.time(),error='')
+            except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
+                v1_export['error'] = type(exc).__name__
+                print('Обмен с закупками:', type(exc).__name__, flush=True)
     except Exception as exc:
         state.update(due=time.time()+300, message='Ошибка синхронизации: '+type(exc).__name__)
         print('Ошибка синхронизации:', exc, flush=True)
@@ -107,6 +144,29 @@ def render(params):
     except ValueError:
         page = 1
     now = time.time()
+    exchange = export_v2.read_json(export_v2.ROOT/'export-status-v2.json') or {}
+    last_attempt = exchange.get('last_attempt') if isinstance(exchange.get('last_attempt'), dict) else {}
+    last_success = exchange.get('last_success') if isinstance(exchange.get('last_success'), dict) else {}
+    try:
+        exchange_size = (export_v2.ROOT/'snapshot-v2.jsonl.gz').stat().st_size
+    except OSError:
+        exchange_size = None
+    def exchange_text(value):
+        return str(value) if value is not None and value != '' else 'неизвестно'
+    exchange_rows = [('V1 · последняя публикация',stamp(v1_export['last_success'])),
+                     ('V1 · ошибка',v1_export['error'] or 'нет данных об ошибке'),
+                     ('V2 · последняя попытка',exchange_text(last_attempt.get('started_at'))),
+                     ('V2 · результат',exchange_text(last_attempt.get('state'))),
+                     ('V2 · причины',', '.join(str(x) for x in last_attempt.get('reason_codes',[]) if isinstance(x,str)) if isinstance(last_attempt.get('reason_codes'),list) else 'неизвестно'),
+                     ('V2 · последняя публикация',exchange_text(last_success.get('published_at'))),
+                     ('V2 · число документов',exchange_text(last_success.get('document_count'))),
+                     ('V2 · размер',f'{exchange_size/1048576:.2f} МиБ' if exchange_size is not None else 'неизвестно')]
+    try:
+        begin = datetime.fromisoformat(last_attempt['started_at'].replace('Z','+00:00'))
+        end = datetime.fromisoformat(last_attempt['finished_at'].replace('Z','+00:00'))
+        exchange_rows.append(('V2 · длительность',f'{(end-begin).total_seconds():.1f} с'))
+    except (KeyError,AttributeError,TypeError,ValueError):
+        pass
     with db() as c:
         c.execute('BEGIN')
         initialize(c)
@@ -168,7 +228,7 @@ def render(params):
             <p><b>Изготовитель:</b> {field('Наименование хозяйствующего субъекта','Изготовитель')}</p>
             {hint}<p><b>Наименование объекта:</b> {field('Наименование объекта оценки соответствия')}</p>
             <p><b>Вид объекта:</b> {field(KIND)}</p>
-            <p><b>Дата регистрации:</b> {e(data['headings'][0] or '—')} · <b>По:</b> {e(data['headings'][1] or '—')}</p>
+            <p><b>Начало действия:</b> {e(data['headings'][0] or '—')} · <b>По:</b> {e(data['headings'][1] or '—')}</p>
             <small>Список проверен {stamp(seen)}</small>{issue}{action}{histories[url]}</article>""")
             continue
         cards.append(f'''<article><h2><a href="{e(url, quote=True)}" target="_blank" rel="noopener">{field('Регистрационный номер', 'Сведения о документе')}</a></h2>
@@ -188,6 +248,7 @@ def render(params):
     <style>body{{font:16px system-ui;max-width:1000px;margin:auto;padding:20px;background:#f4f6f9;color:#203047}}h1{{font-size:28px}}form,.status,article{{background:white;padding:18px;border-radius:12px;margin:12px 0}}form{{display:flex;gap:12px;flex-wrap:wrap;align-items:end}}label{{display:grid;gap:5px;flex:1;min-width:180px}}input,select,button{{font:inherit;padding:10px;border:1px solid #aebaca;border-radius:6px;max-width:100%}}button{{background:#275f97;color:white;cursor:pointer}}article h2{{font-size:19px}}p{{line-height:1.4;overflow-wrap:anywhere}}small{{color:#586679}}dl{{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:12px}}dl div{{padding:10px;background:#f4f6f9;border-radius:8px}}dt{{font-size:14px;color:#44566a}}dd{{margin:6px 0 0;font-weight:bold}}*{{box-sizing:border-box}}.status{{font-size:13px;padding:10px 14px}}summary{{cursor:pointer;font-weight:600}}.status form{{margin:6px 0 0;padding:0}}.status dt,.status small{{font-size:12px}}.status dl{{gap:6px}}.status dl div{{padding:7px}}.filters{{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}}label,input,select{{min-width:0;width:100%}}.filters div{{display:flex;align-items:center;gap:15px}}.nav{{align-items:center;padding:10px 14px}}.nav span{{margin-right:auto}}button:disabled{{opacity:.45;cursor:default}}.active{{color:#166749}}.inactive{{color:#9e342b}}.unknown{{color:#845100}}article{{overflow-wrap:anywhere}}a{{color:#225d92}}@media(max-width:720px){{body{{padding:10px}}.filters{{grid-template-columns:1fr}}h1{{font-size:23px}}.nav span{{width:100%}}}}.urgent{{padding:0;margin:10px 0 0}}.urgent button{{font-size:14px}}.status dd{{overflow-wrap:anywhere}}.status dl>div:last-child{{grid-column:1/-1}}.filters div{{flex-wrap:wrap}}.match{{padding:8px 12px;background:#edf5ff;border-left:3px solid #275f97;font-size:14px}}</style>
     <h1>Реестр сертификатов НСПС</h1><a href="models?{e(urlencode(dict(model=model,brand=brand)))}">Справочник моделей и проверка применимости →</a><details class="status"><summary>Состояние синхронизации · загружено {count}</summary><p>{e(message)} {e(warning)}</p>
     <dl>{metrics_html}</dl><small>Время по Минску. Полных карточек: {count}. Пока идёт сверка, показатели могут быть неполными. Прогноз зависит от ограничений реестра.</small>
+    <details><summary>Обмен с «Закупкой»</summary><dl>{''.join('<div><dt>'+e(k)+'</dt><dd>'+e(v)+'</dd></div>' for k,v in exchange_rows)}</dl></details>
     <p><a href="notifications">Настроить уведомление о простое</a></p><form method="post" action="update"><button type="submit" {"disabled" if state['running'] else ""}>Обновить из реестра</button></form></details>
     <form method="get" class="filters">
     <label>Модель или часть модели<input name="model" value="{e(model)}"></label>
@@ -200,7 +261,7 @@ def render(params):
     <label>Наименование объекта<input name="name" value="{e(name)}" placeholder="Часть наименования"></label>
     <label>Статус<select name="status">{statuses}</select></label>
     <label>Номер документа<input name="number" value="{e(number)}" placeholder="Номер или часть номера"></label>
-    <label>Дата регистрации<input type="date" name="registered" value="{e(registered)}"></label>
+    <label>Начало действия<input type="date" name="registered" value="{e(registered)}"></label>
     <label>Действителен по<input type="date" name="valid_to" value="{e(valid_to)}"></label>
     <label>Карточки<select name="scope">{scope_options}</select></label>
     <datalist id="kinds">{kind_options}</datalist><div><button>Найти</button><a href="./">Сбросить</a></div></form>
@@ -301,11 +362,18 @@ def scheduler():
 
 def export_scheduler():
     last = 0
+    last_scan = None
     while True:
         try:
-            if not last or time.monotonic() - last >= export_v2.INTERVAL:
+            with db() as c:
+                row = c.execute('SELECT data FROM registry_control WHERE id=1').fetchone()
+                control = json.loads(row[0]) if row else {}
+            complete = control.get('last_complete_id')
+            elapsed = time.monotonic() - last
+            if not last or elapsed >= export_v2.INTERVAL or (complete and complete != last_scan and elapsed >= 300):
                 export_v2.publish(db)
                 last = time.monotonic()
+                last_scan = complete
         except Exception as exc:
             print('Обмен v2:', type(exc).__name__, getattr(exc, 'code', ''), flush=True)
             # Retry a failed export after five minutes without affecting collection.

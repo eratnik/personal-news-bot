@@ -19,6 +19,16 @@ def item(section, label, value):
 
 
 class RegistryTest(unittest.TestCase):
+    def test_v1_not_rewritten_after_each_collection_step(self):
+        state={'last_attempt':0,'last_success':0,'error':''}
+        with patch.object(app,'v1_export',state), patch.object(app,'options',return_value={'refresh_hours':24}), \
+             patch.object(app,'tick',return_value=(2000,'ok')), patch.object(app.procurement_export,'publish') as publish, \
+             patch.object(app.time,'monotonic',side_effect=[1000,1000,1001,22600,22600]):
+            app.run_collection()
+            app.run_collection()
+            app.run_collection()
+        self.assertEqual(publish.call_count,2)
+
     def test_scheduler_retries_after_rate_limit(self):
         class FakeEvent:
             calls = []

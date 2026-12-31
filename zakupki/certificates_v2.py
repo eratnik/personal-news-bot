@@ -36,6 +36,10 @@ def normalize(value):
 def pattern_matches(pattern, value):
     # Split before normalization: only the source ASCII asterisk is a mask.
     parts = [normalize(p) for p in re.sub(r'\*+', '*', pattern).split('*')]
+    # A bare '*' (or only separators and '*') is not a model: it would match
+    # every product. Keep the source record, but never offer it as a match.
+    if not any(ch.isalnum() for part in parts for ch in part):
+        return False
     if len(parts) == 1:
         return value == parts[0]
     if sum(map(len, parts)) > len(value) or not value.startswith(parts[0]) or not value.endswith(parts[-1]):
@@ -211,7 +215,8 @@ def _document(obj):
         # Contradictory or unrecognized kinds remain in the document for review.
         if kind == 'literal' and not any(x in raw for x in '*?'):
             yield ('literal', normalize(raw), raw, mention)
-        elif kind == 'asterisk_pattern' and '*' in raw and not any(x in raw for x in '?[]{}'):
+        elif (kind == 'asterisk_pattern' and '*' in raw and not any(x in raw for x in '?[]{}')
+              and any(ch.isalnum() for ch in normalize(raw.replace('*', '')))):
             yield ('pattern', normalize(raw.split('*', 1)[0])[:3], raw, mention)
         else:
             yield ('unclear', '', raw, mention)

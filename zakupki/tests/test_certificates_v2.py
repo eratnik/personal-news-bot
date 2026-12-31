@@ -120,6 +120,9 @@ class CertificatesV2Test(unittest.TestCase):
         self.assertEqual(v2.normalize('AB?12'), 'ab?12')
         self.assertTrue(v2.pattern_matches('AB**12*', 'ab12'))
         self.assertFalse(v2.pattern_matches('AB*12*Z', 'ab12'))
+        for value in ('*', '**', '- * /'):
+            self.assertFalse(v2.pattern_matches(value, 'мх282280'))
+        self.assertTrue(v2.pattern_matches('МХ-2822*', 'мх282280'))
 
     def test_reused_snapshot_id_rejected_without_overwriting_index(self):
         header, doc = fixture()
@@ -209,6 +212,29 @@ class CertificatesV2Test(unittest.TestCase):
             self.assertEqual(v2.candidates(db, 'ABX12'), [])
             count, rows = v2.unclear_mentions(db)
             self.assertEqual((count, rows[0][0]), (1, 'AB?12'))
+
+    def test_bare_star_is_not_a_candidate_even_in_a_preexisting_index(self):
+        header, doc = fixture()
+        mention = doc['model_recognition']['mentions'][0]
+        mention['raw'] = '*'
+        publish(self.root, header, [doc])
+        v2.import_snapshot(self.root/'prices.sqlite3', self.root)
+        with monitor.database() as db:
+            product = inventory.add_product(db, 'ATLANT МХ-2822-80', 'appliances')
+            db.execute('INSERT INTO inventory_certificates(product_id,url,number,confirmed,actor,document_id,migration_state) VALUES(?,?,?,?,?,?,?)',
+                       (product, doc['url'], 'CERT-123', 123, 'User', doc['document_id'], 'linked'))
+            path = v2._index_path(db)
+        import sqlite3
+        with closing(sqlite3.connect(path)) as index:
+            index.execute("UPDATE mentions SET kind='pattern',token='' WHERE raw='*'")
+            index.commit()
+        with monitor.database() as db:
+            self.assertEqual(v2.candidates(db, 'ATLANT МХ-2822-80'), [])
+            self.assertEqual(db.execute('SELECT confirmed,actor,document_id FROM inventory_certificates').fetchone()[:],
+                             (123, 'User', doc['document_id']))
+            with closing(v2._open_index(db)) as index:
+                original = json.loads(index.execute('SELECT data FROM documents').fetchone()[0])
+                self.assertEqual(original['model_recognition']['mentions'][0]['raw'], '*')
 
     def test_explicit_document_lookup_can_resolve_unmatched_without_losing_confirmation(self):
         old = 'https://example.test/no-longer-present'

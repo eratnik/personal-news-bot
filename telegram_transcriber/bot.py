@@ -90,9 +90,10 @@ def preserve_source_words(source, candidate):
     if not original or matcher.ratio() < 0.90:
         raise ValueError("Formatting differs too much from source")
     aligned = {}
-    for block in matcher.get_matching_blocks():
-        for offset in range(block.size):
-            aligned[block.a + offset] = block.b + offset
+    for tag, a_start, a_end, b_start, b_end in matcher.get_opcodes():
+        if tag == "equal" or (tag == "replace" and a_end - a_start == b_end - b_start):
+            for offset in range(a_end - a_start):
+                aligned[a_start + offset] = b_start + offset
     result = []
     for index, token in enumerate(original):
         proposed_index = aligned.get(index)

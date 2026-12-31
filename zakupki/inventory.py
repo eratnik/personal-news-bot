@@ -123,6 +123,8 @@ def update_product(db, product_id, name, category):
         raise InventoryError('Товар не найден.')
     if category == 'parts' and product['watch_item']:
         raise InventoryError('Сначала уберите связь товара с мониторингом цен.')
+    if category == 'parts' and db.execute('SELECT 1 FROM inventory_certificates WHERE product_id=? LIMIT 1', (product_id,)).fetchone():
+        raise InventoryError('Сначала снимите подтверждённые сертификаты в карточке товара.')
     if product['watch_item'] and len(name) > 120:
         raise InventoryError('Для товара мониторинга название должно быть не длиннее 120 символов.')
     db.execute('UPDATE inventory_products SET name=?,category=? WHERE id=?', (name, category, product_id))

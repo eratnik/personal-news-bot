@@ -75,6 +75,14 @@ class CertificateTests(unittest.TestCase):
         self.assertFalse(certificates.is_current(snapshot, readable))
         self.assertFalse(certificates.is_current({'generated_at': (datetime.now(timezone.utc)-timedelta(days=9)).isoformat()}, True))
 
+    def test_confirmed_appliance_cannot_be_moved_to_parts(self):
+        with monitor.database() as db:
+            product = inventory.add_product(db, 'BEKO B3RFNK292G', 'appliances', article='B3RFNK292G')
+            monitor.change_certificate(db, str(product), self.record['url'], 'certificate_confirm', 'User', self.snapshot, True)
+            with self.assertRaisesRegex(inventory.InventoryError, 'сертификаты'):
+                inventory.update_product(db, product, 'BEKO B3RFNK292G', 'parts')
+            self.assertEqual(db.execute('SELECT category FROM inventory_products WHERE id=?', (product,)).fetchone()[0], 'appliances')
+
     def test_confirmation_from_card_via_http(self):
         with monitor.database() as db:
             product = inventory.add_product(db, 'BEKO B3RFNK292G', 'appliances', article='B3RFNK292G')

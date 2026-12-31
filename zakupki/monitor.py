@@ -34,6 +34,7 @@ from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 from stock_import import LOCATIONS, parse_stock_workbook
 import inventory
 import certificates
+import certificates_v2
 import stock_norms as inventory_norms
 import inventory_views
 import registry_match
@@ -53,7 +54,7 @@ EDITOR_ACTIONS = frozenset({"add", "watch", "remove", "model_bind", "model_clear
                             "stock_bind", "stock_unbind", "stock_norms", "inventory_add", "inventory_bind",
                             "inventory_ignore", "inventory_restore", "inventory_unbind", "inventory_update",
                             "inventory_norm_save", "inventory_norm_save_all", "inventory_archive_products", "inventory_restore_products", "match_bind", "match_manual", "check_stock_mail", "stock_region_save",
-                            "stock_location_save", "stock_location_alias", "stock_structure_save_all", "inventory_update_all", "stock_aliases_save_all", "norm_import_apply", "watch_note_save", "stock_reports_save_all", "stock_report_retry", "price_mail_rule_save", "check_price_mail", "manual_purchase_save", "inventory_watch_attach", "certificate_confirm", "certificate_unlink"})
+                            "stock_location_save", "stock_location_alias", "stock_structure_save_all", "inventory_update_all", "stock_aliases_save_all", "norm_import_apply", "watch_note_save", "stock_reports_save_all", "stock_report_retry", "price_mail_rule_save", "check_price_mail", "manual_purchase_save", "inventory_watch_attach", "certificate_confirm", "certificate_unlink", "certificate_resolve"})
 IMPORT_LIMIT = 5 * 1024 * 1024
 XLSX_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 LOCK = threading.Lock()
@@ -63,6 +64,7 @@ TARGET_TYPES = {"buy": "Лимит закупки", "gap_amount": "Разниц�
                 "gap_percent": "Разница с конкурентом, %"}
 LAST_ERROR = ""
 MAIL_CHECK = {"checked": 0, "status": "Проверка ещё не проводилась.", "messages": []}
+CERT_IMPORT = {'message': 'Проверка выгрузки ещё не проводилась.', 'last_checked': 0}
 PRICE_MAIL_CHECK = {"checked": 0, "status": "Проверка ещё не проводилась."}
 URL_KEYS = ("competitor_url", "catalog_url")
 MODEL_LETTERS = str.maketrans("авексмнортху", "abekcmhoptxy")
@@ -460,6 +462,7 @@ def initialize():
             db.execute("INSERT OR IGNORE INTO stock_legacy_regions(region_id,code) "
                        "SELECT id,? FROM stock_regions WHERE name=?", (code, name))
         inventory.initialize(db)
+        certificates_v2.initialize(db)
         inventory_norms.initialize(db)
         established_prices.initialize(db)
         initialize_inventory_audit(db)
@@ -1703,6 +1706,23 @@ def maintain_database(now=None):
         db.execute("REPLACE INTO state VALUES('maintenance_error',0)")
 
 
+def certificate_import_worker():
+    last_signature = None
+    while True:
+        try:
+            root = certificates_v2.ROOT
+            s = (root / 'snapshot-v2.jsonl.gz').stat()
+            signature = (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns)
+            if signature != last_signature:
+                certificates_v2.import_snapshot(DATA / 'prices.sqlite3', root)
+                last_signature = signature
+            CERT_IMPORT.update(message='', last_checked=time.time())
+        except (OSError, sqlite3.Error, certificates_v2.ImportErrorV2, ValueError) as exc:
+            CERT_IMPORT.update(message='Импорт реестра: ' + (str(exc) if isinstance(exc, certificates_v2.ImportErrorV2) else type(exc).__name__),
+                               last_checked=time.time())
+        time.sleep(60)
+
+
 def worker():
     global LAST_ERROR
     last_attempt = 0
@@ -2903,31 +2923,75 @@ def product_summary(row):
     ) + '</dl>')
 
 
-def certificate_view(db, product_id, name, article, snapshot, current, render_form):
-    links = db.execute('SELECT url,number,confirmed FROM inventory_certificates WHERE product_id=? ORDER BY confirmed DESC',
+def certificate_view(db, product_id, name, article, snapshot, current, render_form, query=None):
+    query = query or {}
+    lookup = query.get('cert_find', [''])[0].strip()[:1024]
+    return_filters = query.get('return', [''])[0][:2000]
+    links = db.execute('SELECT url,number,confirmed,document_id,migration_state FROM inventory_certificates WHERE product_id=? ORDER BY confirmed DESC',
                        (product_id,)).fetchall()
     linked = {r['url'] for r in links}
+    linked_ids = {r['document_id'] for r in links if r['document_id']}
     docs = snapshot['documents'] if snapshot else {}
     labels = {'active': 'Действует', 'inactive': 'Не действует', 'unknown': 'Статус требует проверки'}
     lines = []
     for link in links:
         doc = docs.get(link['url'])
-        status = certificates.status(doc) if doc and current else 'unknown'
+        status = certificates_v2.status_info(doc, OPTIONS)[0] if doc and current else 'unknown'
         number = (doc.get('number') if doc else '') or link['number'] or 'Документ'
         fields = (f'<input type="hidden" name="product_id" value="{product_id}">'
                   f'<input type="hidden" name="url" value="{esc(link["url"])}">'
+                  f'<input type="hidden" name="return" value="{esc(return_filters)}">'
                   '<button class="quiet">Снять подтверждение</button>')
-        source = (f'<a href="{esc(link["url"])}" target="_blank" rel="noopener noreferrer">'
-                  f'{esc(number)}</a>') if certificates.safe_url(link['url']) else esc(number)
-        lines.append(f'<li>{source} · {labels[status]} {render_form("certificate_unlink", fields)}</li>')
-    found = [(record, pattern) for record, pattern in certificates.candidates(snapshot, name, article)
-             if record['url'] not in linked]
+        source_url = doc['url'] if doc else link['url']
+        source = (f'<a href="{esc(source_url)}" target="_blank" rel="noopener noreferrer">'
+                  f'{esc(number)}</a>') if certificates.safe_url(source_url) else esc(number)
+        checks = ''
+        if doc:
+            state, detail_warning, list_warning, observed_warning = certificates_v2.status_info(doc, OPTIONS)
+            def stamp(value):
+                try:
+                    return datetime.fromisoformat(value.replace('Z','+00:00')).astimezone(stock_delivery.MINSK).strftime('%d.%m.%Y %H:%M') if value else 'неизвестна'
+                except (ValueError, TypeError):
+                    return 'неизвестна'
+            source_label = {'active':'Действует', 'inactive':'Не действует', 'unknown':'Неизвестен'}.get(doc.get('status'), 'Неизвестен (' + str(doc.get('status')) + ')')
+            checks = (f'<span class="sub">Последний известный статус: {esc(source_label)} · '
+                      f'проверен: {esc(stamp(doc.get("observed_at")))} · карточка: {esc(stamp(doc.get("checked_at")))}'
+                      f'{" · " + esc(detail_warning) if detail_warning else ""} · '
+                      f'список: {esc(stamp(doc.get("listing_seen_at")))}'
+                      f'{" · " + esc(list_warning) if list_warning else ""} · '
+                      f'действует до: {esc(doc.get("valid_to") or "не указано")}</span>')
+            reasons = list(dict.fromkeys(doc['raw']['status']['reasons'] + doc['raw']['record']['reasons'] + doc['raw']['model_recognition']['reasons']))
+            if reasons:
+                checks += f'<span class="sub">Причины ограничений: {esc(", ".join(reasons))}</span>'
+            if doc.get('presence') == 'not_seen_in_complete_scan':
+                checks += '<span class="sub">Документ не найден при последнем полном обходе; это не означает отмену.</span>'
+        elif link['migration_state'] != 'linked':
+            checks = '<span class="sub">Связь требует ручной проверки: документ не сопоставлен однозначно.</span>'
+        else:
+            checks = '<span class="sub">Документ отсутствует в текущем снимке; это не означает отмену.</span>'
+        lines.append(f'<li>{source} · {labels[status]} {checks} {render_form("certificate_unlink", fields)}</li>')
+    found = [(record, pattern) for record, pattern in certificates_v2.candidates(db, name, article)
+             if record['url'] not in linked and record['document_id'] not in linked_ids] if snapshot else []
+    unresolved = [link for link in links if not link['document_id']]
+    found_ids = {record['document_id'] for record, _ in found}
+    if snapshot and unresolved:
+        for record, reason in certificates_v2.alias_candidates(db, [link['url'] for link in unresolved]):
+            if record['document_id'] not in found_ids and record['document_id'] not in linked_ids:
+                found.append((record, reason))
+                found_ids.add(record['document_id'])
+    if snapshot and lookup:
+        for record, reason in certificates_v2.find_document(db, lookup):
+            if record['document_id'] not in found_ids and record['document_id'] not in linked_ids:
+                found.append((record, reason))
+                found_ids.add(record['document_id'])
     suggestions = []
     for record, pattern in found[:50]:
         fields = (f'<input type="hidden" name="product_id" value="{product_id}">'
                   f'<input type="hidden" name="url" value="{esc(record["url"])}">'
+                  f'<input type="hidden" name="lookup" value="{esc(lookup)}">'
+                  f'<input type="hidden" name="return" value="{esc(return_filters)}">'
                   '<button>Подтвердить связь</button>')
-        status = certificates.status(record) if current else 'unknown'
+        status = certificates_v2.status_info(record, OPTIONS)[0] if current else 'unknown'
         evidence = str(record.get('evidence') or '')[:500]
         scope = {'series':'Серийное производство', 'batch':'Партия', 'unit':'Единичное изделие',
                  'unknown':'Требуется уточнение'}.get(record.get('type'), 'Не определена')
@@ -2940,23 +3004,55 @@ def certificate_view(db, product_id, name, article, snapshot, current, render_fo
                       f'<span class="sub">{esc(evidence)}</span>')
         if record.get('preliminary'):
             suggestion += '<span class="sub">Предварительные сведения: проверьте документ.</span>'
-        if current:
+        if record.get('association') != 'established_from_source':
+            suggestion += '<span class="sub">Связь модели с брендом и изготовителем требует проверки.</span>'
+        if snapshot and snapshot.get('integrity_ok'):
             suggestion += render_form('certificate_confirm', fields)
+            if unresolved:
+                options = ''.join(f'<option value="{esc(link["url"])}">{esc(link["number"] or link["url"])}</option>' for link in unresolved)
+                resolve_fields = (f'<input type="hidden" name="product_id" value="{product_id}">'
+                    f'<input type="hidden" name="document_id" value="{esc(record["document_id"])}">'
+                    f'<input type="hidden" name="lookup" value="{esc(lookup)}">'
+                    f'<input type="hidden" name="return" value="{esc(return_filters)}">'
+                    f'<label>Прежнее подтверждение<select name="old_url">{options}</select></label>'
+                    '<button>Сопоставить прежнее подтверждение</button>')
+                suggestion += render_form('certificate_resolve', resolve_fields)
         suggestions.append(suggestion + '</li>')
-    warning = '' if current else '<p class="sub">Свежая выгрузка реестра недоступна. Статус и новые связи требуют проверки.</p>'
+    warnings = list(snapshot.get('notices', [])) if snapshot else ['Данные реестра v2 ещё не импортированы.']
+    if CERT_IMPORT['message']:
+        warnings.append(CERT_IMPORT['message'])
+    warning = ('<details><summary>Состояние данных реестра</summary><ul>'
+               + ''.join(f'<li>{esc(text)}</li>' for text in warnings) + '</ul></details>') if warnings else ''
     extra = '<p class="sub">Показаны первые 50 вариантов.</p>' if len(found) > 50 else ''
-    empty = '<li>Совпадений не найдено.</li>' if snapshot else '<li>Данных реестра для поиска пока нет.</li>'
+    empty = ('<li>Совпадений не найдено в доступных данных.</li>' if snapshot and snapshot.get('index_available')
+             else '<li>Проверенный индекс для поиска пока недоступен.</li>')
+    unclear_count, unclear = certificates_v2.unclear_mentions(db) if snapshot else (0, [])
+    unclear_items = ''.join(f'<li><a href="{esc(record["url"])}" target="_blank" rel="noopener noreferrer">'
+                            f'{esc(record.get("number") or "Документ")}</a> · {esc(raw)}</li>'
+                            for raw, record in unclear)
+    unclear_view = (f'<details><summary>Неясные обозначения реестра · {unclear_count}</summary>'
+                    '<p class="sub">Эти обозначения не сопоставляются автоматически; проверьте документ вручную. '
+                    'Показаны первые 20 записей реестра, они могут относиться к другим товарам.</p>'
+                    f'<ul>{unclear_items}</ul></details>') if unclear_count else ''
+    watch = db.execute('SELECT watch_item FROM inventory_products WHERE id=?', (product_id,)).fetchone()
+    context = (f'<input type="hidden" name="item" value="{esc(watch["watch_item"])}">' if watch and watch['watch_item']
+               else f'<input type="hidden" name="stock_view" value="appliances"><input type="hidden" name="stock_item" value="{product_id}">')
+    if return_filters:
+        context += f'<input type="hidden" name="return" value="{esc(return_filters)}">'
+    search_form = (f'<form method="get" class="fields" action="#certificates">{context}'
+                   f'<label>Найти документ по номеру, ID или ссылке<input name="cert_find" value="{esc(lookup)}" maxlength="1024"></label>'
+                   '<button>Найти</button></form>')
     return ('<section id="certificates"><h3>Сертификаты и декларации</h3>' + warning
             + '<p class="sub">Связь подтверждается вручную. Проверьте модель, изготовителя и область действия документа.</p>'
             + f'<ul>{"".join(lines) or "<li>Подтверждённых документов нет.</li>"}</ul>'
-            + f'<details><summary>Возможные совпадения · {len(found)}</summary>'
-            + f'<ul>{"".join(suggestions) or empty}</ul>{extra}</details></section>')
+            + f'<details{" open" if lookup else ""}><summary>Возможные совпадения · {len(found)}</summary>'
+            + f'<ul>{"".join(suggestions) or empty}</ul>{extra}{search_form}</details>{unclear_view}</section>')
 
 
 def certificate_seal(links, snapshot, current, detail):
     if not links:
         return ''
-    states = [certificates.status(snapshot['documents'][r['url']])
+    states = [certificates_v2.status_info(snapshot['documents'][r['url']], OPTIONS)[0]
               if snapshot and current and r['url'] in snapshot['documents'] else 'unknown' for r in links]
     text = ('Есть подтверждённый действующий документ' if 'active' in states else
             'Подтверждённый документ: статус требует проверки' if 'unknown' in states else
@@ -2968,8 +3064,8 @@ def certificate_seal(links, snapshot, current, detail):
     return f' <a href="{esc(detail)}#certificates" title="{esc(text)}" aria-label="{esc(text)}">{icon}</a>'
 
 
-def change_certificate(db, product, url, action, actor, snapshot, current):
-    if not product.isascii() or not product.isdigit() or len(product) > 10 or len(url) > 2000:
+def change_certificate(db, product, url, action, actor, snapshot, current, lookup=''):
+    if not product.isascii() or not product.isdigit() or len(product) > 10 or len(url.encode('utf-8')) > certificates_v2.LINE_LIMIT:
         raise FormError('Проверьте товар и документ.')
     product_row = db.execute('''SELECT p.id,p.category,p.watch_item,
         coalesce(nullif(nullif(w.name,'ID ' || w.item),''),pn.name,ic.name,p.name) AS name,l.article FROM inventory_products p
@@ -2983,15 +3079,17 @@ def change_certificate(db, product, url, action, actor, snapshot, current):
     old = db.execute('SELECT number FROM inventory_certificates WHERE product_id=? AND url=?',
                      (int(product), url)).fetchone()
     if action == 'certificate_confirm':
-        if not current:
+        if not snapshot or not snapshot.get('integrity_ok', current):
             raise FormError('Актуальная выгрузка реестра недоступна. Повторите после её обновления.')
-        hits = certificates.candidates(snapshot, product_row['name'], product_row['article'])
+        hits = certificates_v2.candidates(db, product_row['name'], product_row['article']) + certificates_v2.find_document(db, lookup)
         record = next((record for record, _ in hits if record['url'] == url), None)
         if not record or not certificates.safe_url(url):
             raise FormError('Совпадение изменилось. Обновите карточку и проверьте документ.')
-        number = (record.get('number') or '')[:500]
-        db.execute('INSERT OR IGNORE INTO inventory_certificates VALUES(?,?,?,?,?)',
-                   (int(product), url, number, int(time.time()), actor))
+        number = record.get('number') or ''
+        if db.execute('SELECT 1 FROM inventory_certificates WHERE product_id=? AND document_id=?', (int(product), record['document_id'])).fetchone():
+            raise FormError('Связь с этим документом уже подтверждена.')
+        db.execute('''INSERT OR IGNORE INTO inventory_certificates(product_id,url,number,confirmed,actor,document_id,migration_state)
+                   VALUES(?,?,?,?,?,?,?)''', (int(product), url, number, int(time.time()), actor, record['document_id'], 'linked'))
         if not old:
             log_watch_changes(db, 'inventory:' + product, actor, {'Сертификат': ''}, {'Сертификат': number or url})
     else:
@@ -2999,6 +3097,28 @@ def change_certificate(db, product, url, action, actor, snapshot, current):
             db.execute('DELETE FROM inventory_certificates WHERE product_id=? AND url=?', (int(product), url))
             log_watch_changes(db, 'inventory:' + product, actor, {'Сертификат': old['number'] or url}, {'Сертификат': ''})
     return product_row['watch_item']
+
+
+def resolve_certificate(db, product, old_url, document_id, actor, snapshot, current, lookup=''):
+    if not product.isascii() or not product.isdigit() or len(product) > 10 or len(old_url.encode('utf-8')) > certificates_v2.LINE_LIMIT:
+        raise FormError('Проверьте товар и прежнюю связь.')
+    if not snapshot or not snapshot.get('integrity_ok', current):
+        raise FormError('Актуальная выгрузка реестра недоступна.')
+    row = db.execute('''SELECT coalesce(nullif(nullif(w.name,'ID ' || w.item),''),pn.name,ic.name,p.name) AS name,p.watch_item,l.article FROM inventory_products p
+        LEFT JOIN watch w ON w.item=p.watch_item LEFT JOIN product_names pn ON pn.item=p.watch_item
+        LEFT JOIN imported_catalog_names ic ON ic.item=p.watch_item
+        LEFT JOIN inventory_links l ON l.product_id=p.id LEFT JOIN inventory_archived a ON a.product_id=p.id
+        WHERE p.id=? AND p.category='appliances' AND a.product_id IS NULL''', (int(product),)).fetchone()
+    link = db.execute('SELECT document_id FROM inventory_certificates WHERE product_id=? AND url=?', (int(product), old_url)).fetchone()
+    if not row or not link or link['document_id']:
+        raise FormError('Прежняя связь изменилась. Обновите карточку.')
+    options = certificates_v2.candidates(db, row['name'], row['article']) + certificates_v2.alias_candidates(db, [old_url]) + certificates_v2.find_document(db, lookup)
+    if not any(record['document_id'] == document_id for record, _ in options):
+        raise FormError('Документ больше не найден среди вариантов. Обновите карточку.')
+    db.execute("UPDATE inventory_certificates SET document_id=?,migration_state='linked' WHERE product_id=? AND url=?",
+               (document_id, int(product), old_url))
+    log_watch_changes(db, 'inventory:' + product, actor, {'Сопоставление сертификата': old_url}, {'Сопоставление сертификата': document_id})
+    return row['watch_item']
 
 
 def watch_link_view(db, product_id, product_name, query, render_form):
@@ -3324,11 +3444,12 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
     )
     model_term = query.get("model_q", [""])[0].strip()[:120]
     on_dashboard = not (item or managing_shops or adding_product or managing_stock or managing_locations or managing_inventory or managing_settings or managing_prices or stock_category or matching)
-    cert_snapshot, cert_readable = certificates.read_snapshot() if on_dashboard or item or managing_prices or stock_category == 'appliances' else (None, False)
-    cert_current = certificates.is_current(cert_snapshot, cert_readable)
+    cert_snapshot, cert_current = None, False
     as_of = int(time.time())
     cutoff = as_of - 90 * 86400
     with database() as db:
+        if on_dashboard or item or managing_prices or managing_settings or stock_category == 'appliances':
+            cert_snapshot, cert_current = certificates_v2.load_view(db, options=OPTIONS)
         checked = state(db, "checked")
         market_checked = state(db, "market_checked")
         stock_checked = state(db, "stock_checked")
@@ -3409,7 +3530,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
         certificate_card = ''
         if selected and selected.get('inventory_product_id') and not choosing:
             certificate_card = certificate_view(db, selected['inventory_product_id'], selected['name'],
-                selected.get('stock_article'), cert_snapshot, cert_current, render_form)
+                selected.get('stock_article'), cert_snapshot, cert_current, render_form, query)
         price_section = established_monitor(db, query, rows, render_form, cert_snapshot, cert_current) if managing_prices else ''
         card_article = selected.get('stock_article') if selected else None
         price_card = established_card(db, card_article) if item else ''
@@ -3430,7 +3551,7 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
             manual_product = db.execute('SELECT name,watch_item FROM inventory_products WHERE id=? AND category=?', (int(stock_product), stock_category)).fetchone()
             if stock_category == 'appliances' and manual_product and not manual_product['watch_item']:
                 inventory_price_card += certificate_view(db, int(stock_product), manual_product['name'],
-                    article_row['article'] if article_row else '', cert_snapshot, cert_current, render_form)
+                    article_row['article'] if article_row else '', cert_snapshot, cert_current, render_form, query)
             if manual_product and not manual_product['watch_item']:
                 manual = db.execute('SELECT price,updated FROM manual_purchase_prices WHERE product_id=?', (int(stock_product),)).fetchone()
                 manual_history = db.execute('SELECT * FROM manual_purchase_history WHERE product_id=? ORDER BY id DESC LIMIT 100', (int(stock_product),)).fetchall()
@@ -3723,6 +3844,15 @@ def page(query, error="", addition=None, *, editor=False, csrf_token=TOKEN):
                      f'{location_settings}'
                      + ('' if editor else '<li><a href="?shops=1">Настроить магазины конкурентов</a></li>')
                      + f'</ul></section>{administration}')
+    if managing_settings:
+        cert_time = (datetime.fromtimestamp(cert_snapshot['imported_at'], stock_delivery.MINSK).strftime('%d.%m.%Y %H:%M')
+                     if cert_snapshot and cert_snapshot.get('imported_at') else 'ещё не импортированы')
+        cert_notes = list(cert_snapshot.get('notices', [])) if cert_snapshot else ['Данные реестра v2 ещё не импортированы.']
+        if CERT_IMPORT['message']:
+            cert_notes.append(CERT_IMPORT['message'])
+        settings_page += ('<section><h2>Реестр сертификатов</h2>'
+            f'<p>Последний успешный импорт · {esc(cert_time)}</p>'
+            + ''.join(f'<p class="sub">{esc(note)}</p>' for note in cert_notes) + '</section>')
     if managing_settings and not editor:
         event_rows = ''.join(f'<li>{esc(row["day"])} · {"ограничено" if row["result"] == "blocked" else "ошибка входа"}: {row["count"]}</li>' for row in login_events)
         settings_page += ('<section><h2>Попытки внешнего входа</h2><p class="sub">Счётчики за 7 дней без паролей и имён пользователей.</p>'
@@ -4498,14 +4628,20 @@ class Handler(BaseHTTPRequestHandler):
             if self.editor and action not in EDITOR_ACTIONS:
                 self.send_error(403)
                 return
-            if action in ('certificate_confirm', 'certificate_unlink'):
+            if action in ('certificate_confirm', 'certificate_unlink', 'certificate_resolve'):
                 product = data.get('product_id', '')
-                snapshot, readable = certificates.read_snapshot()
                 with database() as db:
                     db.execute('BEGIN IMMEDIATE')
-                    watch = change_certificate(db, product, data.get('url', ''), action,
-                        AUDIT_CONTEXT.actor, snapshot, certificates.is_current(snapshot, readable))
+                    snapshot, current = certificates_v2.load_view(db, options=OPTIONS)
+                    if action == 'certificate_resolve':
+                        watch = resolve_certificate(db, product, data.get('old_url', ''), data.get('document_id', ''),
+                                                    AUDIT_CONTEXT.actor, snapshot, current, data.get('lookup', ''))
+                    else:
+                        watch = change_certificate(db, product, data.get('url', ''), action,
+                            AUDIT_CONTEXT.actor, snapshot, current, data.get('lookup', ''))
                 query = {'item': watch} if watch else {'stock_view': 'appliances', 'stock_item': product}
+                if watch and data.get('return'):
+                    query['return'] = data['return'][:2000]
                 self.send_response(303)
                 self.send_header('Location', '?' + urllib.parse.urlencode(query) + '#certificates')
                 self.send_header('Cache-Control', 'no-store')
@@ -5014,7 +5150,7 @@ class Handler(BaseHTTPRequestHandler):
                 query['stock_item'] = [data.get('product_id', '')]
                 query['watch_match_q'] = [data.get('watch_item', '')]
                 query['watch_choice'] = [data.get('watch_item', '')]
-            if data.get('action') in ('certificate_confirm', 'certificate_unlink'):
+            if data.get('action') in ('certificate_confirm', 'certificate_unlink', 'certificate_resolve'):
                 query['stock_view'] = ['appliances']
                 query['stock_item'] = [data.get('product_id', '')]
             if data.get('action') == 'norm_import_apply':
@@ -5477,6 +5613,7 @@ def main():
     if args.bind != "127.0.0.1" and os.getenv("HA_INGRESS") != "1":
         parser.error("Non-local binding is reserved for Home Assistant Ingress")
     threading.Thread(target=worker, daemon=True).start()
+    threading.Thread(target=certificate_import_worker, daemon=True).start()
     with ThreadingHTTPServer((args.bind, args.port), Handler) as server:
         if os.getenv("HA_INGRESS") == "1":
             try:

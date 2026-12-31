@@ -1,5 +1,5 @@
 name: Монитор закупок
-version: "0.1.105"
+version: "0.1.106"
 slug: zakupki
 description: История цен и сводки по закупкам
 arch:
@@ -11,8 +11,6 @@ ports:
 ports_description:
   8100/tcp: Вход для коллег через HTTPS-прокси
 panel_icon: mdi:clipboard-list-outline
-map:
-  - share:ro
 startup: application
 boot: auto
 init: false
@@ -29,6 +27,10 @@ options:
   history_days: 90
   min_gap_percent: 15
   target_tolerance_percent: 5
+  cert_detail_stale_days: 30
+  cert_list_stale_hours: 48
+  cert_snapshot_stale_hours: 24
+  cert_snapshot_grace_hours: 2
   editor_accounts: []
   goal_telegram_destinations: []
 schema:
@@ -41,6 +43,10 @@ schema:
   history_days: int(7,365)
   min_gap_percent: int(1,99)
   target_tolerance_percent: int(0,100)
+  cert_detail_stale_days: int(1,3650)
+  cert_list_stale_hours: int(1,8760)
+  cert_snapshot_stale_hours: int(1,8760)
+  cert_snapshot_grace_hours: int(0,168)
   telegram_token: password?
   telegram_chat: str?
   goal_telegram_token: password?

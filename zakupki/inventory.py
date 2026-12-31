@@ -35,6 +35,11 @@ def initialize(db):
             FOREIGN KEY(product_id) REFERENCES inventory_products(id)
         );
     ''')
+    columns = {row[1] for row in db.execute('PRAGMA table_info(inventory_certificates)')}
+    if 'document_id' not in columns:
+        db.execute('ALTER TABLE inventory_certificates ADD COLUMN document_id TEXT')
+    if 'migration_state' not in columns:
+        db.execute("ALTER TABLE inventory_certificates ADD COLUMN migration_state TEXT NOT NULL DEFAULT 'pending'")
     synchronize_legacy(db)
 
 
@@ -146,6 +151,12 @@ def attach_watch(db, product_id, watch_item):
                        (watch_item, product_id)).fetchone()
     if other:
         other_id = other['id']
+        conflict = db.execute('''SELECT 1 FROM inventory_certificates a JOIN inventory_certificates b ON a.url=b.url
+            WHERE a.product_id=? AND b.product_id=? AND
+              (a.number<>b.number OR a.confirmed<>b.confirmed OR a.actor<>b.actor OR
+               coalesce(a.document_id,'')<>coalesce(b.document_id,'')) LIMIT 1''', (product_id, other_id)).fetchone()
+        if conflict:
+            raise InventoryError('В карточках разные подтверждения одного документа. Сначала проверьте связи с сертификатами.')
         new_article = db.execute('SELECT article FROM inventory_links WHERE product_id=?', (product_id,)).fetchone()
         old_article = db.execute('SELECT article FROM inventory_links WHERE product_id=?', (other_id,)).fetchone()
         if new_article and old_article and new_article['article'] != old_article['article']:
@@ -189,8 +200,8 @@ def attach_watch(db, product_id, watch_item):
         db.execute('''INSERT OR IGNORE INTO stock_deficit_alerts(destination,product_id)
             SELECT destination,? FROM stock_deficit_alerts WHERE product_id=?''', (product_id, other_id))
         db.execute('DELETE FROM stock_deficit_alerts WHERE product_id=?', (other_id,))
-        db.execute('''INSERT OR IGNORE INTO inventory_certificates(product_id,url,number,confirmed,actor)
-            SELECT ?,url,number,confirmed,actor FROM inventory_certificates WHERE product_id=?''', (product_id, other_id))
+        db.execute('''INSERT OR IGNORE INTO inventory_certificates(product_id,url,number,confirmed,actor,document_id,migration_state)
+            SELECT ?,url,number,confirmed,actor,document_id,migration_state FROM inventory_certificates WHERE product_id=?''', (product_id, other_id))
         db.execute('DELETE FROM inventory_certificates WHERE product_id=?', (other_id,))
         if has_manual:
             db.execute('UPDATE manual_purchase_history SET product_id=? WHERE product_id=?', (product_id, other_id))

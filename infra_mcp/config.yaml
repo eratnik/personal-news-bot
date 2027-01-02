@@ -1,0 +1,22 @@
+name: Home Infra MCP
+version: "0.3.0"
+slug: infra_mcp
+description: "Диагностика LibreELEC и Kodi по SSH с подтверждением операций"
+url: https://github.com/eratnik/personal-news-bot/tree/main/infra_mcp
+arch: [amd64]
+startup: application
+boot: manual
+init: true
+map:
+  - type: addon_config
+    read_only: true
+ports:
+  8765/tcp: null
+ports_description:
+  8765/tcp: "MCP HTTP — оставьте отключённым"
+options:
+  mode: read
+schema:
+  mode: list(read|operate|configure)
+  token: password?
+  decision: str?

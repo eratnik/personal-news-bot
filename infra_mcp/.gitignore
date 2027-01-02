@@ -1,0 +1,8 @@
+__pycache__/
+.pytest_cache/
+*.pem
+*.key
+id_*
+known_hosts*
+options.json
+.env*

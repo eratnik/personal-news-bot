@@ -2,7 +2,9 @@
 !app.py
 !control.py
 !device.py
+!approval.py
 !settings_kodi.py
 !diagnostics.py
 !requirements.txt
 !Dockerfile
+

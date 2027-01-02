@@ -60,6 +60,38 @@ def execute(plan):
     return {"status": "reboot_requested" if system("--no-block", "reboot") else "failed"}
 
 
+APPROVAL = "/storage/.ssh/infra-approval.json"
+
+
+def require_approval(request_id, plan):
+    """Consume an owner-created, exact plan approval before a write operation."""
+    if plan.get("action") == "preview":
+        return
+    validate(plan)
+    import stat
+    fd = os.open(APPROVAL, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
+            raise PermissionError("Unsafe approval file")
+        raw = os.read(fd, 4097)
+        if len(raw) > 4096:
+            raise PermissionError("Approval too large")
+        authorization = json.loads(raw)
+        expiry = authorization.get("expires")
+        if (set(authorization) != {"expires", "plan", "request_id"} or type(expiry) is not int
+                or not time.time() < expiry <= time.time()+300
+                or authorization.get("request_id") != request_id
+                or authorization.get("plan") != plan):
+            raise PermissionError("Approval invalid")
+        current = os.stat(APPROVAL, follow_symlinks=False)
+        if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+            raise PermissionError("Approval changed")
+        os.unlink(APPROVAL)
+    finally:
+        os.close(fd)
+
+
 if __name__ == "__main__":
     import fcntl
     os.umask(0o077)
@@ -72,4 +104,12 @@ if __name__ == "__main__":
         except BlockingIOError:
             print('{"status":"busy"}')
             raise SystemExit()
-        print(json.dumps(execute(json.loads(bytes.fromhex(cmd[6:])))))
+        request = json.loads(bytes.fromhex(cmd[6:]))
+        if set(request) == {"action", "setting", "value"} and request["action"] == "preview":
+            plan = request
+        elif set(request) == {"request_id", "plan"} and re.fullmatch(r"[0-9a-f]{32}", request["request_id"]):
+            plan = request["plan"]
+            require_approval(request["request_id"], plan)
+        else:
+            raise ValueError("Invalid request")
+        print(json.dumps(execute(plan)))

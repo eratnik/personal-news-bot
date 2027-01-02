@@ -6,7 +6,11 @@ import device
 
 
 def test_decisions(tmp_path, monkeypatch):
-    send = AsyncMock(return_value={"status": "active"})
+    async def dispatch(payload, key_file="control_ed25519", prefix="infra-"):
+        if key_file == "approval_ed25519":
+            return {"status": "authorized", "request_id": payload["request_id"]}
+        return {"status": "active"}
+    send = AsyncMock(side_effect=dispatch)
     monkeypatch.setattr(control, "remote", send)
     q = control.Queue("operate", tmp_path)
     run = asyncio.run
@@ -27,7 +31,8 @@ def test_decisions(tmp_path, monkeypatch):
         with pytest.raises(ValueError):
             run(q.decide(key, True))
         (tmp_path / "STOP").unlink(missing_ok=True)
-    send.assert_awaited_once_with({"action": "restart_kodi"})
+    assert send.await_count == 2
+    assert send.await_args.args[0]["plan"] == {"action": "restart_kodi"}
 
 
 def test_device(monkeypatch):
@@ -42,7 +47,11 @@ def test_device(monkeypatch):
 
 
 def test_supervisor_restart(tmp_path, monkeypatch):
-    send = AsyncMock(return_value={"status": "reboot_requested"})
+    async def dispatch(payload, key_file="control_ed25519", prefix="infra-"):
+        if key_file == "approval_ed25519":
+            return {"status": "authorized", "request_id": payload["request_id"]}
+        return {"status": "reboot_requested"}
+    send = AsyncMock(side_effect=dispatch)
     monkeypatch.setattr(control, "remote", send)
     q = control.Queue("operate", tmp_path)
     key = asyncio.run(q.propose("reboot_pi"))["id"]
@@ -52,7 +61,7 @@ def test_supervisor_restart(tmp_path, monkeypatch):
     options["mode"] = "operate"
     control.startup(options, tmp_path)
     control.startup(options, tmp_path)
-    send.assert_awaited_once()
+    assert send.await_count == 2
     assert q.show(key)["status"] == "reboot_requested"
 
 

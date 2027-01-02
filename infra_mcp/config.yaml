@@ -1,5 +1,5 @@
 name: Home Infra MCP
-version: "0.3.0"
+version: "0.3.1"
 slug: infra_mcp
 description: "Диагностика LibreELEC и Kodi по SSH с подтверждением операций"
 url: https://github.com/eratnik/personal-news-bot/tree/main/infra_mcp

@@ -16,10 +16,10 @@ DATA = Path("/data")
 LOG = logging.getLogger("infra.audit")
 
 
-async def remote(plan):
+async def remote(plan, key_file="control_ed25519", prefix="infra-"):
     args = pi.argv("system")
-    args[args.index("/config/id_ed25519")] = "/config/control_ed25519"
-    args[-1] = "infra-" + json.dumps(plan, separators=(",", ":")).encode().hex()
+    args[args.index("/config/id_ed25519")] = "/config/" + key_file
+    args[-1] = prefix + json.dumps(plan, separators=(",", ":")).encode().hex()
     proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE,
                                                stderr=asyncio.subprocess.DEVNULL, limit=4096)
     try:
@@ -97,7 +97,12 @@ class Queue:
             result = "unknown"
             try:
                 self.check(plan["action"])
-                reply = await remote(plan)
+                authorization = {"request_id": key, "plan": plan, "expires": job["expires"]}
+                acknowledged = await remote(authorization, "approval_ed25519", "approve-")
+                if acknowledged != {"status": "authorized", "request_id": key}:
+                    raise RuntimeError("Approval not acknowledged")
+                self.check(plan["action"])
+                reply = await remote({"request_id": key, "plan": plan})
                 if reply["status"] in device.RESULTS:
                     result = reply["status"]
             except Exception:

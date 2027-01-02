@@ -14,8 +14,10 @@ def local(tmp_path, monkeypatch):
     monkeypatch.setattr(cfg, "FILE", path)
     monkeypatch.setattr(cfg, "BACKUPS", path.parent / "backups")
     path.write_bytes(RAW)
-    async def transport(plan):
-        return device.execute(plan)
+    async def transport(plan, key_file="control_ed25519", prefix="infra-"):
+        if key_file == "approval_ed25519":
+            return {"status": "authorized", "request_id": plan["request_id"]}
+        return device.execute(plan.get("plan", plan))
     monkeypatch.setattr(control, "remote", transport)
     monkeypatch.setattr(device, "restart", Mock(return_value=True))
     return control.Queue("configure", tmp_path)
